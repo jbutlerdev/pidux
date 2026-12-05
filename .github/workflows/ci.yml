@@ -41,3 +41,13 @@ jobs:
       - name: assembleDebug
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Publish rolling main build
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: main
+          name: "pidux-android main (rolling build)"
+          prerelease: true
+          body: "Automatic debug build of main. Commit: ${{ github.sha }}"
+          files: android/app/build/outputs/apk/debug/app-debug.apk
+          token: ${{ secrets.GITHUB_TOKEN }}

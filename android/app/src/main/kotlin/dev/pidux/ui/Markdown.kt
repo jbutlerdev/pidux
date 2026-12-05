@@ -1,6 +1,7 @@
 package dev.pidux.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
@@ -19,6 +20,7 @@ fun SelectableText(
     monospace: Boolean = false,
 ) {
     val context = LocalContext.current
+    var applied = remember { "" }
     AndroidView(
         factory = { ctx ->
             TextView(ctx).apply {
@@ -28,8 +30,8 @@ fun SelectableText(
             }
         },
         update = { tv ->
-            if (tv.getTag(1) != text) {
-                tv.setTag(1, text)
+            if (applied != text) {
+                applied = text
                 tv.setTextColor(color.toArgb())
                 tv.typeface = if (monospace) android.graphics.Typeface.MONOSPACE
                               else android.graphics.Typeface.DEFAULT
@@ -52,7 +54,8 @@ fun MarkdownText(
     textSizeSp: Float = 15f,
 ) {
     val context = LocalContext.current
-    val markwon = androidx.compose.runtime.remember(context) { Markwon.create(context) }
+    val markwon = remember(context) { Markwon.create(context) }
+    var applied = remember { "" }
     AndroidView(
         factory = { ctx ->
             TextView(ctx).apply {
@@ -63,8 +66,8 @@ fun MarkdownText(
             }
         },
         update = { tv ->
-            if (tv.getTag(1) != text) {
-                tv.setTag(1, text)
+            if (applied != text) {
+                applied = text
                 tv.setTextColor(color.toArgb())
                 markwon.setMarkdown(tv, text)
             }

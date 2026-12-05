@@ -70,6 +70,25 @@ object UpdateCheck {
     }
 
     private fun checkMain(): UpdateInfo {
+        // CI publishes a rolling prerelease tagged "main" with the debug APK;
+        // its body carries the commit sha the APK was built from.
+        runCatching {
+            val rel = get("https://api.github.com/repos/${BuildConfig.GH_REPO}/releases/tags/main")
+            val body = rel["body"]?.jsonPrimitive?.contentOrNull ?: ""
+            val builtSha = Regex("[0-9a-f]{40}").find(body)?.value ?: ""
+            var url = rel["html_url"]?.jsonPrimitive?.contentOrNull
+                ?: "https://github.com/${BuildConfig.GH_REPO}/releases/tag/main"
+            val apk = runCatching {
+                rel["assets"]?.jsonArray?.mapNotNull {
+                    it.jsonObject["browser_download_url"]?.jsonPrimitive?.contentOrNull
+                }?.firstOrNull { it.endsWith(".apk", true) }
+            }.getOrNull()
+            if (apk != null) url = apk
+            val newer = builtSha.isNotEmpty() && BuildConfig.GIT_HASH != "unknown" &&
+                !builtSha.startsWith(BuildConfig.GIT_HASH)
+            return UpdateInfo(newer, CHANNEL_MAIN, "main @ ${builtSha.take(7)}", Uri.parse(url))
+        }
+        // fallback: compare against the head commit of main
         val commits = getEl("https://api.github.com/repos/${BuildConfig.GH_REPO}/commits?sha=main&per_page=1").jsonArray
         val first = commits.firstOrNull()?.jsonObject
         val sha = first?.get("sha")?.jsonPrimitive?.contentOrNull ?: ""
