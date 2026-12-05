@@ -50,7 +50,7 @@ func Load() (*Config, error) {
 	dataDir := filepath.Join(home(), ".local", "share", "pidux")
 
 	cfg := Config{
-		BindAddr:    "127.0.0.1:8790",
+		BindAddr:    "0.0.0.0:8790",
 		DBPath:      filepath.Join(dataDir, "pidux.db"),
 		SessionsDir: filepath.Join(home(), ".pi", "agent", "sessions"),
 	}

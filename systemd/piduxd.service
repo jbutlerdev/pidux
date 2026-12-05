@@ -12,7 +12,9 @@ RestartSec=3
 # Runs as the user, deliberately unsandboxed: the daemon hosts pi child
 # processes and must have the same full access as an interactive shell
 # (provider credentials, ssh, git, docker, …).
-Environment=PIDUX_ADDR=127.0.0.1:8790
+# Listens on all interfaces; the bearer token in ~/.config/pidux/config.json
+# is the sole gate — keep it secret. Override with PIDUX_ADDR.
+Environment=PIDUX_ADDR=0.0.0.0:8790
 
 [Install]
 WantedBy=default.target

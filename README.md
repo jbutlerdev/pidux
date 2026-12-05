@@ -58,6 +58,14 @@ Config lives in `~/.config/pidux/config.json`
 (`bind_addr`, `token`, `db_path`, `sessions_dir`). Environment overrides:
 `PIDUX_ADDR`, `PIDUX_TOKEN`, `PIDUX_DB`, `PI_SESSIONS_DIR`, `PIDUX_PI_BIN`.
 
+### Network binding
+
+By default the daemon listens on **`0.0.0.0:8790`** — reachable from your
+LAN/VPN clients (Android app on the phone, other machines). The bearer token
+is the sole authentication gate, so guard `~/.config/pidux/config.json`
+(mode `0600`) like an SSH key. Restrict to loopback with
+`systemctl --user edit piduxd` → `Environment=PIDUX_ADDR=127.0.0.1:8790`.
+
 The service runs as your user, deliberately unsandboxed: hosted pi children
 need the same full access as your shell (provider keys, ssh, git, …). A
 system-wide unit is in `systemd/piduxd-system.service`.
