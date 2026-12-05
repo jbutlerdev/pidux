@@ -8,6 +8,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.Icons
+import dev.pidux.BuildConfig
 import dev.pidux.repo.PiduxRepo
 import kotlinx.coroutines.launch
 
@@ -73,6 +74,22 @@ fun SettingsScreen(
                 }, enabled = !testing) { Text("Test") }
                 Button(onClick = { onSave(server.trim(), token.trim()) }) { Text("Save") }
             }
+
+            Spacer(Modifier.height(24.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "pidux v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · " +
+                    "git ${BuildConfig.GIT_HASH} · built ${BuildConfig.BUILD_TIME}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text(
+                "server: ${PiduxRepo.api.baseUrl.ifBlank { "—" }} · " +
+                    "ws: ${if (PiduxRepo.connected.value) "connected" else "offline"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline
+            )
         }
     }
 }

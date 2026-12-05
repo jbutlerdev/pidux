@@ -1,3 +1,6 @@
+import java.text.SimpleDateFormat
+import java.util.Date
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -13,8 +16,8 @@ android {
         applicationId = "dev.pidux"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.3"
     }
 
     buildTypes {
@@ -28,8 +31,25 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    defaultConfig {
+        buildConfigField("String", "GIT_HASH", gitHash())
+        buildConfigField("String", "BUILD_TIME", buildTime())
+    }
 }
+
+fun gitHash(): String = try {
+    val p = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+        .directory(rootDir).redirectErrorStream(true).start()
+    "\"" + p.inputStream.bufferedReader().readText().trim().ifBlank { "unknown" } + "\""
+} catch (_: Exception) { "\"unknown\"" }
+
+fun buildTime(): String =
+    "\"" + SimpleDateFormat("yyyy-MM-dd HH:mm").format(Date()) + "\""
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")

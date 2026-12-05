@@ -69,6 +69,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
 	mux.Handle("POST /api/sessions/{id}/archive", s.auth(s.handleArchive))
+	mux.Handle("POST /api/sessions/archive", s.auth(s.handleBulkArchive))
 	mux.Handle("POST /api/dirs", s.auth(s.handleMkdir))
 	mux.Handle("GET /api/fs/dirs", s.auth(s.handleListDirs))
 	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
@@ -307,6 +308,37 @@ func (s *Server) duplicatePrompt(sessionID, text string) bool {
 	}
 	s.lastPrompts[sessionID] = promptStamp{text: text, at: now}
 	return false
+}
+
+func (s *Server) handleBulkArchive(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IDs      []string `json:"ids"`
+		Archived bool     `json:"archived"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.IDs) == 0 {
+		writeErr(w, 400, "ids[] required")
+		return
+	}
+	if len(req.IDs) > 2000 {
+		writeErr(w, 400, "too many ids")
+		return
+	}
+	done := 0
+	for _, id := range req.IDs {
+		sess, err := s.db.GetSession(id)
+		if err != nil || sess == nil {
+			continue
+		}
+		if req.Archived && s.hosted.IsHosted(id) {
+			_ = s.hosted.Stop(id)
+		}
+		if err := s.db.SetArchived(id, req.Archived); err == nil {
+			done++
+			updated, _ := s.db.GetSession(id)
+			s.hub.Broadcast(hub.NewEvent("session", id, updated))
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "count": done})
 }
 
 // --- naming ---

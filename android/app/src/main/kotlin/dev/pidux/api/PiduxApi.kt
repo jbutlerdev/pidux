@@ -102,6 +102,12 @@ class PiduxApi(var baseUrl: String = "", var token: String = "") {
         json.decodeFromString<Session>(execute(req("/api/sessions/$id/archive", "{\"archived\":$archived}")))
     }
 
+    suspend fun bulkArchive(ids: List<String>, archived: Boolean): Int = call {
+        val body = "{\"archived\":$archived,\"ids\":[${ids.joinToString(","){ "\"" + it + "\"" }}]}"
+        val r = json.decodeFromString<kotlinx.serialization.json.JsonObject>(execute(req("/api/sessions/archive", body)))
+        r["count"]?.toString()?.toIntOrNull() ?: 0
+    }
+
     suspend fun sessionsArchived(): List<Session> = call {
         json.decodeFromString<List<Session>>(execute(req("/api/sessions?archived=1")))
     }

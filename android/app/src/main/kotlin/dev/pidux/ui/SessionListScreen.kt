@@ -2,14 +2,24 @@ package dev.pidux.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.ui.composed
+import kotlinx.coroutines.launch
+import androidx.compose.material3.SwipeToDismissBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -27,6 +37,8 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     val sessions by PiduxRepo.sessions.collectAsState()
     val archived by PiduxRepo.archivedSessions.collectAsState()
     var showArchived by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    val selected = remember { mutableStateListOf<String>() }
     val connected by PiduxRepo.connected.collectAsState()
     val previews by PiduxRepo.previews.collectAsState()
 
@@ -39,28 +51,52 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
         }
     }
 
+    val shown = if (showArchived) archived else sessions
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (showArchived) "Archived" else "pidux") },
+                title = {
+                    Text(if (selected.isNotEmpty()) "${selected.size} selected"
+                         else if (showArchived) "Archived" else "pidux")
+                },
                 actions = {
-                    if (!connected) {
-                        Text("offline", color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.labelMedium,
-                            modifier = Modifier.padding(end = 8.dp))
+                    if (selected.isNotEmpty()) {
+                        TextButton(onClick = { selected.clear(); selected.addAll(shown.map { it.id }) }) {
+                            Text("select all", color = MaterialTheme.colorScheme.primary)
+                        }
+                        IconButton(onClick = {
+                            val ids = selected.toList()
+                            val to = !showArchived
+                            scope.launch {
+                                runCatching { PiduxRepo.api.bulkArchive(ids, to) }
+                                selected.clear()
+                                PiduxRepo.refreshSessions()
+                            }
+                        }) {
+                            Icon(Icons.Filled.VisibilityOff, if (showArchived) "Unarchive" else "Archive",
+                                tint = MaterialTheme.colorScheme.primary)
+                        }
+                        IconButton(onClick = { selected.clear() }) {
+                            Icon(Icons.Filled.Close, "Cancel")
+                        }
+                    } else {
+                        if (!connected) {
+                            Text("offline", color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(end = 8.dp))
+                        }
+                        TextButton(onClick = { showArchived = !showArchived }) {
+                            Text(if (showArchived) "all" else "archived",
+                                color = if (showArchived) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        IconButton(onClick = onNew) { Icon(Icons.Filled.Add, "New session") }
+                        IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
                     }
-                    TextButton(onClick = { showArchived = !showArchived }) {
-                        Text(if (showArchived) "all" else "archived",
-                            color = if (showArchived) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    IconButton(onClick = onNew) { Icon(Icons.Filled.Add, "New session") }
-                    IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
                 }
             )
         }
     ) { pad ->
-        val shown = if (showArchived) archived else sessions
         if (shown.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -75,12 +111,51 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(pad)) {
                 items(shown, key = { it.id }) { s ->
-                    ConversationRow(
-                        s,
-                        previews[s.id] ?: s.cwd,
-                        unread = false,
-                        onClick = { onOpen(s.id) },
+                    val dismissState = rememberSwipeToDismissBoxState(
+                        confirmValueChange = { v ->
+                            if (v != SwipeToDismissBoxValue.Settled) {
+                                scope.launch {
+                                    runCatching { PiduxRepo.api.archive(s.id, !s.archived) }
+                                    PiduxRepo.refreshSessions()
+                                }
+                            }
+                            false // always snap back; the list itself updates
+                        }
                     )
+                    SwipeToDismissBox(
+                        state = dismissState,
+                        enableDismissFromStartToEnd = true,
+                        enableDismissFromEndToStart = true,
+                        backgroundContent = {
+                            Box(
+                                Modifier.fillMaxSize().padding(horizontal = 20.dp),
+                                contentAlignment = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart)
+                                    Alignment.CenterEnd else Alignment.CenterStart
+                            ) {
+                                Icon(
+                                    Icons.Filled.VisibilityOff,
+                                    if (s.archived) "Unarchive" else "Archive",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        },
+                    ) {
+                        Box {
+                            ConversationRow(
+                                s,
+                                previews[s.id] ?: s.cwd,
+                                unread = false,
+                                isSelected = selected.contains(s.id),
+                                onClick = {
+                                    if (selected.isNotEmpty()) {
+                                        if (!selected.remove(s.id)) selected.add(s.id)
+                                    } else onOpen(s.id)
+                                },
+                                onLongClick = { if (selected.isEmpty()) selected.add(s.id) },
+                            )
+
+                        }
+                    }
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                 }
             }
@@ -88,10 +163,17 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun ConversationRow(s: Session, preview: String, unread: Boolean, onClick: () -> Unit) {
+fun ConversationRow(s: Session, preview: String, unread: Boolean,
+                    isSelected: Boolean = false,
+                    onClick: () -> Unit, onLongClick: () -> Unit = {}) {
     Row(
-        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
+        Modifier.fillMaxWidth()
+            .background(if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        else MaterialTheme.colorScheme.surface)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val color = when {
