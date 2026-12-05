@@ -25,6 +25,8 @@ jobs:
   android:
     name: Build Android app (assembleDebug)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # publish the rolling 'main' prerelease
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
