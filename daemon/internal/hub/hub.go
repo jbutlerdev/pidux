@@ -73,7 +73,10 @@ func (h *Hub) readPump(cl *client) {
 		close(cl.send)
 	}()
 	cl.conn.SetReadLimit(1 << 20)
-	cl.conn.SetPongHandler(func(string) error { return nil })
+	cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	cl.conn.SetPongHandler(func(string) error {
+		return cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+	})
 	for {
 		if _, _, err := cl.conn.ReadMessage(); err != nil {
 			return
@@ -82,13 +85,25 @@ func (h *Hub) readPump(cl *client) {
 }
 
 func (h *Hub) writePump(cl *client) {
-	for msg := range cl.send {
-		if err := cl.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
-			return
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case msg, ok := <-cl.send:
+			if !ok {
+				cl.conn.WriteControl(websocket.CloseMessage,
+					websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+				return
+			}
+			if err := cl.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		case <-ticker.C:
+			if err := cl.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+				return
+			}
 		}
 	}
-	cl.conn.WriteControl(websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
 }
 
 // Broadcast sends an event to all connected clients.

@@ -98,14 +98,14 @@ object PiduxRepo {
     }
 
     private fun connectOnce() {
-        val client = OkHttpClient.Builder().pingInterval(20, java.util.concurrent.TimeUnit.SECONDS).build()
+        val client = OkHttpClient.Builder().pingInterval(10, java.util.concurrent.TimeUnit.SECONDS).build()
         okHttp = client
         val latch = java.util.concurrent.CountDownLatch(1)
         val request = Request.Builder().url(api.wsUrl()).build()
-        var opened = false
+        val opened = java.util.concurrent.atomic.AtomicBoolean(false)
         val handle = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                opened = true
+                opened.set(true)
                 ws = webSocket
                 _connected.value = true
                 scope.launch { refreshSessions() }
@@ -134,14 +134,15 @@ object PiduxRepo {
                 latch.countDown()
             }
         })
-        // watchdog: if the handshake stalls (half-open radio after sleep),
-        // cancel and let the loop redial instead of waiting on latch forever
+        // watchdog: fail fast on stalled handshakes, and hard-rotate even
+        // healthy sockets at 60s — guarantees recovery even if OkHttp never
+        // reports the failure (half-open TCP after radio sleep / NAT expiry)
         scope.launch {
-            delay(12_000)
-            if (!opened) {
-                runCatching { handle.cancel() }
-                latch.countDown()
-            }
+            var waited = 0L
+            while (!opened.get() && waited < 12_000) { delay(500); waited += 500 }
+            if (opened.get()) delay(60_000) // keep a healthy socket at most 60s
+            runCatching { handle.cancel() }
+            latch.countDown()
         }
         try {
             latch.await()
