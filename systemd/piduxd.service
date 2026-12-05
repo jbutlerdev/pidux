@@ -1,6 +1,6 @@
 [Unit]
 Description=pidux daemon — realtime pi session hub
-Documentation=https://github.com/jbutler/pidux
+Documentation=https://github.com/jbutlerdev/pidux
 After=network-online.target
 Wants=network-online.target
 

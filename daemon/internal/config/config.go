@@ -9,6 +9,16 @@ import (
 	"path/filepath"
 )
 
+// Build information, stamped at link time by the release build:
+//
+//	go build -ldflags "-X github.com/jbutlerdev/pidux/daemon/internal/config.Version=v1.3.0
+//	  -X ...Commit=$(git rev-parse --short HEAD) -X ...BuildDate=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+var (
+	Version   = "dev"
+	Commit    = "unknown"
+	BuildDate = "unknown"
+)
+
 // Config is the daemon configuration, loaded from ~/.config/pidux/config.json
 // with environment overrides (PIDUX_ADDR, PIDUX_TOKEN, PIDUX_DB, PI_SESSIONS_DIR).
 type Config struct {

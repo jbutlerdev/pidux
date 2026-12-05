@@ -17,13 +17,13 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/jbutler/pidux/daemon/internal/config"
-	"github.com/jbutler/pidux/daemon/internal/db"
-	"github.com/jbutler/pidux/daemon/internal/hosted"
-	"github.com/jbutler/pidux/daemon/internal/hub"
-	"github.com/jbutler/pidux/daemon/internal/ingest"
-	"github.com/jbutler/pidux/daemon/internal/namegen"
-	"github.com/jbutler/pidux/daemon/internal/tail"
+	"github.com/jbutlerdev/pidux/daemon/internal/config"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
+	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
+	"github.com/jbutlerdev/pidux/daemon/internal/namegen"
+	"github.com/jbutlerdev/pidux/daemon/internal/tail"
 )
 
 type Server struct {
@@ -57,7 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": s.hub.ClientCount()})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": s.hub.ClientCount(), "version": config.Version, "commit": config.Commit, "build_date": config.BuildDate})
 	})
 
 	mux.Handle("GET /api/sessions", s.auth(s.handleListSessions))

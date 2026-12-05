@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
-	"github.com/jbutler/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
 )
 
 // Entry is a parsed session jsonl line.

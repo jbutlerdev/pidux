@@ -3,8 +3,8 @@ package ingest
 import (
 	"encoding/json"
 
-	"github.com/jbutler/pidux/daemon/internal/db"
-	"github.com/jbutler/pidux/daemon/internal/hub"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 )
 
 // OnNewMessage, when set, is called for every freshly stored message

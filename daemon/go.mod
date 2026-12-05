@@ -1,4 +1,4 @@
-module github.com/jbutler/pidux/daemon
+module github.com/jbutlerdev/pidux/daemon
 
 go 1.24.0
 

@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jbutler/pidux/daemon/internal/db"
-	"github.com/jbutler/pidux/daemon/internal/hub"
-	"github.com/jbutler/pidux/daemon/internal/ingest"
-	"github.com/jbutler/pidux/daemon/internal/tail"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
+	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
+	"github.com/jbutlerdev/pidux/daemon/internal/tail"
 )
 
 // Manager owns daemon-hosted `pi --mode rpc` child processes.

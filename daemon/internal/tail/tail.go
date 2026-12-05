@@ -6,9 +6,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jbutler/pidux/daemon/internal/db"
-	"github.com/jbutler/pidux/daemon/internal/hub"
-	"github.com/jbutler/pidux/daemon/internal/ingest"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
+	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
 )
 
 // Manager follows session jsonl files for live sessions (attached pi

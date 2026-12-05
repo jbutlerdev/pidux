@@ -14,14 +14,14 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jbutler/pidux/daemon/internal/api"
-	"github.com/jbutler/pidux/daemon/internal/config"
-	"github.com/jbutler/pidux/daemon/internal/db"
-	"github.com/jbutler/pidux/daemon/internal/hosted"
-	"github.com/jbutler/pidux/daemon/internal/hub"
-	"github.com/jbutler/pidux/daemon/internal/ingest"
-	"github.com/jbutler/pidux/daemon/internal/namegen"
-	"github.com/jbutler/pidux/daemon/internal/tail"
+	"github.com/jbutlerdev/pidux/daemon/internal/api"
+	"github.com/jbutlerdev/pidux/daemon/internal/config"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
+	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
+	"github.com/jbutlerdev/pidux/daemon/internal/namegen"
+	"github.com/jbutlerdev/pidux/daemon/internal/tail"
 )
 
 //go:embed all:webui
@@ -67,6 +67,11 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Print(cfg.Token)
+		return
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Printf("piduxd %s (commit %s, built %s)\n", config.Version, config.Commit, config.BuildDate)
 		return
 	}
 
