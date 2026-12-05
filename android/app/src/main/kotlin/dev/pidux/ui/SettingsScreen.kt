@@ -35,7 +35,7 @@ fun SettingsScreen(
         }
     ) { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).padding(24.dp),
+            Modifier.fillMaxSize().padding(pad).padding(24.dp).imePadding(),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             if (onBack == null) {

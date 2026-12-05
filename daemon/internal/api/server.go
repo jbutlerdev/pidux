@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"sync"
 	"strconv"
 	"strings"
 	"time"
@@ -32,11 +33,21 @@ type Server struct {
 	web    fs.FS
 
 	extUpgrader websocket.Upgrader
+
+	// prompt double-submit guard: session id -> last accepted prompt
+	promptMu    sync.Mutex
+	lastPrompts map[string]promptStamp
+}
+
+type promptStamp struct {
+	text string
+	at   time.Time
 }
 
 func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, web fs.FS) *Server {
 	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, web: web,
-		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}}
+		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		lastPrompts: map[string]promptStamp{}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -192,6 +203,11 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "text required")
 		return
 	}
+	// swallow accidental double-submits (double click / client retry)
+	if req.DeliverAs == "" && s.duplicatePrompt(id, req.Text) {
+		writeJSON(w, 200, map[string]any{"ok": true, "duplicate": true})
+		return
+	}
 	sess, _ := s.db.GetSession(id)
 	if sess == nil {
 		writeErr(w, 404, "session not found")
@@ -242,6 +258,18 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "session is not live")
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) duplicatePrompt(sessionID, text string) bool {
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+	now := time.Now()
+	last, ok := s.lastPrompts[sessionID]
+	if ok && last.text == text && now.Sub(last.at) < 1500*time.Millisecond {
+		return true
+	}
+	s.lastPrompts[sessionID] = promptStamp{text: text, at: now}
+	return false
 }
 
 // --- filesystem handlers ---

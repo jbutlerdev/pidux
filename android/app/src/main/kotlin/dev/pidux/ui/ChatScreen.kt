@@ -2,6 +2,7 @@ package dev.pidux.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -45,6 +46,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     var streaming by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf("") }
     var loadingOlder by remember { mutableStateOf(false) }
+    var sending by remember { mutableStateOf(false) }
     var oldestRowid by remember { mutableStateOf(0L) }
     var noMoreOlder by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -197,7 +199,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
             )
         }
     ) { pad ->
-        Column(Modifier.fillMaxSize().padding(pad)) {
+        Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
             LazyColumn(
                 state = listState,
                 reverseLayout = true,
@@ -232,7 +234,14 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1f).onFocusEvent { state ->
+                        if (state.hasFocus) {
+                            val info = listState.layoutInfo
+                            val nearBottom = info.totalItemsCount <= 10 ||
+                                info.visibleItemsInfo.any { it.index >= info.totalItemsCount - 10 }
+                            if (nearBottom) scope.launch { listState.animateScrollToItem(0) }
+                        }
+                    },
                     placeholder = {
                         Text(if (live) "Steer the agent…" else "Message…", maxLines = 1)
                     },
@@ -241,16 +250,19 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 )
                 Spacer(Modifier.width(8.dp))
                 FilledIconButton(
+                    enabled = !sending,
                     onClick = {
                         val text = input.trim()
-                        if (text.isEmpty()) return@FilledIconButton
+                        if (text.isEmpty() || sending) return@FilledIconButton
                         input = ""
+                        sending = true
                         scope.launch {
                             try {
                                 api.sendPrompt(sessionId, text, if (live) "steer" else null)
                             } catch (e: Exception) {
                                 error = e.message
                             }
+                            sending = false
                         }
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }

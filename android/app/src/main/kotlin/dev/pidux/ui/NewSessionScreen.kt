@@ -43,7 +43,7 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
         }
     ) { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).padding(16.dp),
+            Modifier.fillMaxSize().padding(pad).padding(16.dp).imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             OutlinedTextField(
