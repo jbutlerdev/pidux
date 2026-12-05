@@ -39,7 +39,7 @@ function renderSessions() {
     const live = s.status === 'running';
     li.innerHTML = `<div class="sess-title"><span class="dot ${live?'running':''}"></span>${esc(s.name || s.id.slice(0,8))}</div>
       <div class="sess-sub">${esc(s.cwd)} · ${s.message_count} msgs · ${fmtTime(s.last_active_at)} · ${s.mode}${s.model? ' · '+esc(s.model):''}</div>`;
-    li.onclick = () => openSession(s.id);
+    li.onclick = () => { openSession(s.id); document.body.classList.remove('sidebar-open'); };
     ul.appendChild(li);
   }
 }
@@ -55,6 +55,8 @@ function upsertSession(s) {
 
 // ---------- chat ----------
 function esc(t) { const d = document.createElement('div'); d.textContent = t ?? ''; return d.innerHTML; }
+// entry/data arrive as raw JSON objects; tolerate strings from older daemons
+function obj(v) { return typeof v === 'string' ? JSON.parse(v) : v; }
 function textOf(msg) {
   const c = msg.content;
   if (typeof c === 'string') return c;
@@ -93,7 +95,7 @@ function renderMessages(msgs) {
   const stream = $('#messages');
   stream.innerHTML = '';
   streamEl = null;
-  for (const m of msgs) appendEntry(JSON.parse(m.entry));
+  for (const m of msgs) appendEntry(obj(m.entry));
   if (!msgs.length) stream.innerHTML = '<p class="empty">No messages yet.</p>';
   stream.scrollTop = stream.scrollHeight;
 }
@@ -106,7 +108,7 @@ async function loadOlder() {
   const frag = document.createDocumentFragment();
   for (const m of msgs) {
     if (seen.has(m.entry_id)) continue;
-    const entry = JSON.parse(m.entry);
+    const entry = obj(m.entry);
     const el = document.createElement('div');
     if (entry.type === 'message') {
       const role = entry.message?.role;
@@ -146,7 +148,7 @@ function connect() {
       return;
     }
     switch (ev.type) {
-      case 'message': appendEntry(JSON.parse(ev.data)); loadSessions(); break;
+      case 'message': appendEntry(obj(ev.data)); loadSessions(); break;
       case 'delta':
         if (!streamEl) {
           streamEl = document.createElement('div');
@@ -162,7 +164,7 @@ function connect() {
         if (s) { s.status = ev.data.status; renderSessions(); }
         if (ev.session_id === current) $('#chat-status').textContent = ev.data.status;
         break; }
-      case 'session': upsertSession(JSON.parse(ev.data)); break;
+      case 'session': upsertSession(obj(ev.data)); break;
       case 'user_prompt': break; // user message arrives via `message` entry
       case 'agent_settled': loadSessions(); break;
     }
@@ -209,4 +211,5 @@ $('#nd-go').onclick = async (e) => {
 
 loadSessions();
 connect();
+$('#menu-toggle').onclick = () => document.body.classList.toggle('sidebar-open');
 })();

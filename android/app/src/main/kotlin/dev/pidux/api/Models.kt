@@ -28,7 +28,7 @@ data class ChatMessage(
     @SerialName("entry_id") val entryId: String = "",
     val role: String = "",
     val text: String = "",
-    val entry: String = "{}",
+    val entry: JsonElement? = null,
     val ts: String = "",
     val rowid: Long = 0,
 )

@@ -73,11 +73,9 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
             if (ev.sessionId != sessionId) return@collect
             when (ev.type) {
                 "message" -> {
-                    val entry = ev.data?.toString() ?: return@collect
-                    val entryId = try {
-                        kotlinx.serialization.json.Json.parseToJsonElement(entry).jsonObject["id"]
-                            ?.jsonPrimitive?.contentOrNull ?: entry.hashCode().toString()
-                    } catch (_: Exception) { entry.hashCode().toString() }
+                    val entry = ev.data ?: return@collect
+                    val entryId = entry.obj()?.get("id")?.jsonPrimitive?.contentOrNull
+                        ?: entry.toString().hashCode().toString()
                     val role = roleOf(entry)
                     if (role == "system") return@collect
                     if (seen.add(entryId)) {
