@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pidux — multiplayer, always-on pi agent hub</title>
+<meta name="description" content="pidux is a self-hosted daemon that turns pi into a multiplayer, always-on agent hub: realtime session mirroring, an embedded web UI, a native Android client, and a clean REST + WebSocket API.">
+<meta property="og:title" content="pidux — multiplayer, always-on pi agent hub">
+<meta property="og:description" content="Self-hosted daemon that mirrors every pi session in realtime. Web UI, Android app, REST + WS API.">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%236366f1'/%3E%3Ctext x='16' y='23' font-size='19' text-anchor='middle' fill='white' font-family='monospace'%3Ep%3C/text%3E%3C/svg%3E">
+<style>
+  /* ---------- theme tokens ---------- */
+  :root{
+    --bg: #f7f8fb;
+    --bg-elev: #ffffff;
+    --bg-code: #eef0f6;
+    --fg: #171a21;
+    --fg-muted: #5b6472;
+    --border: #dfe3ec;
+    --accent: #4f46e5;
+    --accent-2: #0891b2;
+    --accent-fg: #ffffff;
+    --glow: rgba(79,70,229,.14);
+    --ok: #15803d;
+    --shadow: 0 1px 2px rgba(23,26,33,.06), 0 8px 24px -12px rgba(23,26,33,.18);
+    color-scheme: light;
+  }
+  :root[data-theme="dark"]{
+    --bg: #0b0e14;
+    --bg-elev: #121722;
+    --bg-code: #171d2a;
+    --fg: #e8ecf4;
+    --fg-muted: #9aa5b5;
+    --border: #232b3a;
+    --accent: #818cf8;
+    --accent-2: #22d3ee;
+    --accent-fg: #0b0e14;
+    --glow: rgba(129,140,248,.16);
+    --ok: #4ade80;
+    --shadow: 0 1px 2px rgba(0,0,0,.4), 0 12px 32px -12px rgba(0,0,0,.55);
+    color-scheme: dark;
+  }
+
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth; scroll-padding-top:72px}
+  body{
+    margin:0; background:var(--bg); color:var(--fg);
+    font:16px/1.65 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  h1,h2,h3{line-height:1.2; letter-spacing:-.02em; margin:0 0 .5em}
+  h1{font-size:clamp(2rem,5.4vw,3.3rem)}
+  h2{font-size:clamp(1.4rem,3.4vw,2rem); margin-top:0}
+  h3{font-size:1.06rem}
+  p{margin:.4em 0 1em}
+  a{color:var(--accent); text-decoration:none}
+  a:hover{text-decoration:underline}
+  code,pre{font-family:ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; font-size:.92em}
+  code{background:var(--bg-code); padding:.12em .38em; border-radius:6px}
+  pre{margin:0; overflow:auto}
+  pre code{background:none; padding:0}
+  .wrap{max-width:1060px; margin:0 auto; padding:0 20px}
+  .muted{color:var(--fg-muted)}
+  .grad{background:linear-gradient(92deg,var(--accent),var(--accent-2)); -webkit-background-clip:text; background-clip:text; color:transparent}
+
+  /* ---------- nav ---------- */
+  header{
+    position:sticky; top:0; z-index:50;
+    background:color-mix(in srgb, var(--bg) 82%, transparent);
+    backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--border);
+  }
+  .nav{display:flex; align-items:center; gap:18px; height:58px}
+  .logo{display:flex; align-items:center; gap:9px; font-weight:800; font-size:1.15rem; color:var(--fg)}
+  .logo:hover{text-decoration:none}
+  .logo .mark{width:26px; height:26px; border-radius:8px; display:grid; place-items:center;
+    background:linear-gradient(135deg,var(--accent),var(--accent-2)); color:#fff; font-family:ui-monospace,monospace; font-weight:700; font-size:15px}
+  .nav nav{margin-left:auto; display:flex; align-items:center; gap:4px}
+  .nav nav a{color:var(--fg-muted); padding:7px 10px; border-radius:8px; font-size:.93rem; white-space:nowrap}
+  .nav nav a:hover{color:var(--fg); background:var(--bg-code); text-decoration:none}
+  .nav nav a.active{color:var(--fg)}
+  .icon-btn{all:unset; cursor:pointer; width:34px; height:34px; border-radius:8px; display:grid; place-items:center; border:1px solid var(--border); color:var(--fg-muted)}
+  .icon-btn:hover{color:var(--fg); background:var(--bg-code)}
+  .burger{display:none}
+  @media (max-width:840px){
+    .burger{display:grid}
+    .nav nav{
+      position:absolute; top:58px; left:0; right:0; display:none; flex-direction:column; align-items:stretch;
+      background:var(--bg-elev); border-bottom:1px solid var(--border); padding:10px 16px 14px; gap:2px;
+      box-shadow:var(--shadow);
+    }
+    .nav nav.open{display:flex}
+    .nav nav a{padding:12px 10px}
+  }
+
+  /* ---------- buttons ---------- */
+  .btn{
+    display:inline-flex; align-items:center; gap:8px; padding:10px 18px; border-radius:11px;
+    font-weight:650; font-size:.95rem; border:1px solid transparent; cursor:pointer; transition:transform .06s ease;
+  }
+  .btn:hover{text-decoration:none; transform:translateY(-1px)}
+  .btn-primary{background:linear-gradient(92deg,var(--accent),var(--accent-2)); color:#fff; box-shadow:0 8px 24px -10px var(--glow)}
+  :root[data-theme="dark"] .btn-primary{color:#0b0e14}
+  .btn-ghost{border-color:var(--border); color:var(--fg); background:var(--bg-elev)}
+  .btn-ghost:hover{background:var(--bg-code)}
+  .btn small{font-weight:500; opacity:.85}
+
+  /* ---------- hero ---------- */
+  .hero{padding:72px 0 44px; position:relative; overflow:hidden}
+  .hero::before{
+    content:""; position:absolute; inset:-40% -20% auto; height:520px; pointer-events:none;
+    background:radial-gradient(600px 260px at 30% 30%, var(--glow), transparent 70%),
+               radial-gradient(520px 240px at 70% 10%, var(--glow), transparent 70%);
+  }
+  .hero .wrap{position:relative}
+  .eyebrow{display:inline-flex; align-items:center; gap:8px; font-size:.8rem; font-weight:700; letter-spacing:.09em;
+    text-transform:uppercase; color:var(--fg-muted); border:1px solid var(--border); background:var(--bg-elev);
+    padding:6px 12px; border-radius:999px; margin-bottom:18px}
+  .eyebrow .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .hero p.lead{font-size:clamp(1.02rem,2.2vw,1.22rem); color:var(--fg-muted); max-width:640px}
+  .cta{display:flex; flex-wrap:wrap; gap:12px; margin:26px 0 8px}
+  .rel-meta{font-size:.86rem; color:var(--fg-muted); min-height:1.4em}
+
+  /* ---------- sections ---------- */
+  section{padding:52px 0}
+  section > .wrap > .kicker{font-size:.78rem; font-weight:800; letter-spacing:.12em; text-transform:uppercase; color:var(--accent); margin-bottom:6px}
+  .section-head{max-width:660px; margin-bottom:28px}
+
+  .grid{display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+  .card{
+    background:var(--bg-elev); border:1px solid var(--border); border-radius:16px; padding:20px 20px 16px;
+    box-shadow:var(--shadow);
+  }
+  .card .ico{font-size:20px; width:38px; height:38px; border-radius:10px; display:grid; place-items:center;
+    background:var(--bg-code); margin-bottom:12px}
+  .card h3{margin-bottom:.25em}
+  .card p{font-size:.93rem; color:var(--fg-muted); margin-bottom:.4em}
+
+  /* diagram */
+  .diagram{background:var(--bg-elev); border:1px solid var(--border); border-radius:16px; box-shadow:var(--shadow); overflow:hidden}
+  .diagram .bar{display:flex; gap:6px; padding:10px 14px; border-bottom:1px solid var(--border)}
+  .diagram .bar i{width:11px;height:11px;border-radius:50%;background:var(--border);display:block}
+  .diagram pre{padding:18px 18px 20px; font-size:12.5px; line-height:1.5; color:var(--fg-muted); overflow-x:auto}
+  .diagram pre b{color:var(--fg); font-weight:650}
+
+  /* code blocks with copy */
+  .code{position:relative; margin:14px 0 20px}
+  .code pre{background:var(--bg-code); border:1px solid var(--border); border-radius:12px; padding:14px 16px}
+  .copy{position:absolute; top:8px; right:8px; font-size:.72rem; font-weight:700; padding:5px 10px; border-radius:8px;
+    border:1px solid var(--border); background:var(--bg-elev); color:var(--fg-muted); cursor:pointer; opacity:0; transition:opacity .15s}
+  .code:hover .copy, .copy:focus{opacity:1}
+  .copy.done{color:var(--ok)}
+
+  /* tabs */
+  .tabs{display:flex; gap:6px; border:1px solid var(--border); background:var(--bg-elev); border-radius:12px; padding:5px; width:max-content; max-width:100%; flex-wrap:wrap}
+  .tabs button{all:unset; cursor:pointer; padding:8px 16px; border-radius:9px; font-size:.9rem; font-weight:650; color:var(--fg-muted)}
+  .tabs button[aria-selected="true"]{background:var(--bg-code); color:var(--fg)}
+  .panel[hidden]{display:none}
+
+  /* steps */
+  .steps{counter-reset:step; padding-left:0; list-style:none}
+  .steps > li{counter-increment:step; position:relative; padding:0 0 26px 52px}
+  .steps > li::before{
+    content:counter(step); position:absolute; left:0; top:0; width:34px; height:34px; border-radius:10px;
+    display:grid; place-items:center; font-weight:800; font-size:.95rem;
+    background:linear-gradient(135deg,var(--accent),var(--accent-2)); color:#fff;
+  }
+  :root[data-theme="dark"] .steps > li::before{color:#0b0e14}
+  .steps > li::after{content:""; position:absolute; left:17px; top:40px; bottom:6px; width:2px; background:var(--border)}
+  .steps > li:last-child::after{display:none}
+  .steps h3{margin-bottom:.2em}
+
+  /* api table */
+  .table{overflow-x:auto; border:1px solid var(--border); border-radius:12px; background:var(--bg-elev); box-shadow:var(--shadow)}
+  table{border-collapse:collapse; width:100%; font-size:.9rem}
+  th,td{text-align:left; padding:10px 14px; border-bottom:1px solid var(--border); white-space:nowrap}
+  td:last-child{white-space:normal}
+  tr:last-child td{border-bottom:none}
+  th{font-size:.76rem; text-transform:uppercase; letter-spacing:.07em; color:var(--fg-muted); background:var(--bg-code)}
+  .m-get,.m-post,.m-delete,.m-ws{font-weight:800; font-size:.78rem; font-family:ui-monospace,monospace}
+  .m-get{color:var(--accent-2)} .m-post{color:var(--ok)} .m-delete{color:#f87171} .m-ws{color:var(--accent)}
+
+  footer{border-top:1px solid var(--border); padding:30px 0 44px; margin-top:30px; color:var(--fg-muted); font-size:.9rem}
+  footer .wrap{display:flex; flex-wrap:wrap; gap:14px; align-items:center}
+  footer a{color:var(--fg-muted)} footer a:hover{color:var(--fg)}
+
+  .reveal{opacity:0; transform:translateY(14px); transition:opacity .5s ease, transform .5s ease}
+  .reveal.in{opacity:1; transform:none}
+  @media (prefers-reduced-motion: reduce){ .reveal{opacity:1; transform:none; transition:none} html{scroll-behavior:auto} }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap nav">
+    <a class="logo" href="#top"><span class="mark">p</span>pidux</a>
+    <nav id="menu">
+      <a href="#overview">Overview</a>
+      <a href="#features">Features</a>
+      <a href="#install">Getting started</a>
+      <a href="#android">Android</a>
+      <a href="#api">API</a>
+      <a href="https://github.com/jbutlerdev/pidux">GitHub</a>
+      <a class="btn btn-primary" id="nav-release" href="https://github.com/jbutlerdev/pidux/releases/latest" style="margin-left:8px; padding:8px 14px">Latest release</a>
+      <button class="icon-btn" id="theme-auto" title="Theme: follow system (click to cycle auto → light → dark)" aria-label="Cycle theme"></button>
+    </nav>
+    <button class="icon-btn burger" id="burger" aria-label="Menu" aria-expanded="false">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="top">
+  <!-- hero -->
+  <div class="hero">
+    <div class="wrap">
+      <span class="eyebrow"><span class="dot"></span> self-hosted · single Go binary · MIT</span>
+      <h1>Your <span class="grad">pi</span> agents,<br>everywhere at once.</h1>
+      <p class="lead"><b>pidux</b> is a self-hosted daemon that turns <a href="https://github.com/earendil-works/pi">pi</a>
+        into a multiplayer, always-on agent hub. Every pi session on the machine lands in one SQLite database,
+        mirrored in realtime over WebSockets — watch it, prompt it, and spawn new agents from the web,
+        your phone, or your own scripts.</p>
+      <div class="cta">
+        <a class="btn btn-primary" id="btn-apk" href="https://github.com/jbutlerdev/pidux/releases/latest">⬇&nbsp; Android APK</a>
+        <a class="btn btn-ghost" id="btn-tar" href="https://github.com/jbutlerdev/pidux/releases/latest">⬇&nbsp; Daemon tarball</a>
+        <a class="btn btn-ghost" href="https://github.com/jbutlerdev/pidux">View on GitHub</a>
+      </div>
+      <div class="rel-meta" id="rel-meta">Loading latest release info…</div>
+    </div>
+  </div>
+
+  <!-- overview -->
+  <section id="overview">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <div class="kicker">Overview</div>
+        <h2>Two kinds of sessions, one realtime hub</h2>
+        <p class="muted">All message content is ingested from pi's own session JSONL files, so the database is
+          always exactly what pi itself persisted — including history from before pidux existed.</p>
+      </div>
+      <div class="grid">
+        <div class="card reveal"><div class="ico">🤖</div><h3>Hosted sessions</h3>
+          <p>Create an agent through the API. The daemon spawns <code>pi --mode rpc</code>, drives it over the
+          JSONL RPC pipe, and streams token-level <code>delta</code> events to every connected client.</p></div>
+        <div class="card reveal"><div class="ico">🔌</div><h3>Attached sessions</h3>
+          <p>Any interactive <code>pi</code> you open in a terminal registers itself via a small pi extension.
+          Remote prompts appear in your TUI <em>immediately</em>, as if you typed them.</p></div>
+        <div class="card reveal"><div class="ico">👥</div><h3>Multiplayer realtime</h3>
+          <p>Multiple clients watch the same session simultaneously — desktop web, phone, scripts. Live token
+          streaming for hosted agents, per-message mirror for attached ones.</p></div>
+      </div>
+      <div style="height:18px"></div>
+      <div class="diagram reveal">
+        <div class="bar"><i></i><i></i><i></i></div>
+<pre><code>┌────────────┐  events   ┌────────────────<b>─ piduxd (Go, systemd) ─</b>─────────────────────┐
+│ pi (TUI)   │◄─────────►│  WS /ext/ws      SQLite DB        WS /ws  ──► webui / Android │
+│ + extension│  prompts  │  session tailer  (sessions,       REST /api      / your clients│
+└────────────┘           │  RPC host mgr    messages, files)                              │
+┌────────────┐  stdin/   │                                                                │
+│ pi --mode  │◄─stdout──►│  hosted: piduxd spawns &amp; drives `pi --mode rpc` children       │
+│ rpc (child)│  pipe     └────────────────────────────────────────────────────────────────┘
+└────────────┘</code></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- features -->
+  <section id="features">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <div class="kicker">Why pidux</div>
+        <h2>Small footprint, full control</h2>
+      </div>
+      <div class="grid">
+        <div class="card reveal"><div class="ico">📦</div><h3>One static binary</h3>
+          <p>Pure-Go (no CGO) with <code>modernc.org/sqlite</code> + <code>gorilla/websocket</code>. Cross-built for
+          linux/amd64 &amp; arm64. systemd units included.</p></div>
+        <div class="card reveal"><div class="ico">🖥️</div><h3>Embedded web UI</h3>
+          <p>Dependency-free vanilla JS served by the daemon itself: session list, chat with live streaming,
+          tool-call chips, directory picker, archive/restore.</p></div>
+        <div class="card reveal"><div class="ico">📱</div><h3>Native Android app</h3>
+          <p>Jetpack Compose chat-app UX with foreground-service WebSocket, notifications when an agent finishes,
+          steer-mode composer, abort, scrollback.</p></div>
+        <div class="card reveal"><div class="ico">🔑</div><h3>Token-gated, LAN-friendly</h3>
+          <p>One bearer token gates REST and WebSockets, so your phone on the LAN/VPN can drive agents on your
+          box. Bind to <code>127.0.0.1</code> if you prefer.</p></div>
+        <div class="card reveal"><div class="ico">🧠</div><h3>LLM session naming</h3>
+          <p>Sessions auto-name from the first message, or ask the model to name them — propagated back into pi
+          itself.</p></div>
+        <div class="card reveal"><div class="ico">🛠️</div><h3>Batteries-included API</h3>
+          <p>Everything the UI does is a plain REST call or WS subscription: spawn, prompt, steer, abort, archive,
+          browse directories, create directories.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- getting started -->
+  <section id="install">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <div class="kicker">Getting started</div>
+        <h2>Running in five minutes</h2>
+        <p class="muted">You need <a href="https://github.com/earendil-works/pi">pi</a> installed and working on the
+          daemon host. Then pick an install path:</p>
+      </div>
+
+      <div class="tabs reveal" role="tablist" aria-label="Install method">
+        <button role="tab" id="tab-rel" aria-controls="p-rel" aria-selected="true">Release tarball</button>
+        <button role="tab" id="tab-src" aria-controls="p-src" aria-selected="false">From source</button>
+        <button role="tab" id="tab-run" aria-controls="p-run" aria-selected="false">Try it now</button>
+      </div>
+
+      <div class="panel" id="p-rel" role="tabpanel" aria-labelledby="tab-rel">
+        <p class="muted" style="margin-top:16px">Each release ships two artifacts: a <b>daemon tarball</b>
+          (<code>piduxd-&lt;version&gt;.tar.gz</code> — linux amd64 + arm64 binaries, systemd units, pi extension)
+          and the <b>Android app</b> (<code>pidux-android-&lt;version&gt;.apk</code>).</p>
+<div class="code"><button class="copy">Copy</button><pre><code># grab the two assets from the latest release (buttons above link straight to them)
+VER=$(curl -s https://api.github.com/repos/jbutlerdev/pidux/releases/latest \
+        | grep -o '"tag_name": *"[^"]*"' | cut -d'"' -f4)   # e.g. v1.3.0
+curl -sL "https://github.com/jbutlerdev/pidux/releases/latest/download/piduxd-$VER.tar.gz" -o piduxd.tar.gz
+tar xzf piduxd.tar.gz &amp;&amp; cd piduxd-*
+mkdir -p ~/.local/bin ~/.pi/agent/extensions ~/.config/systemd/user
+install -m 0755 bin/piduxd-linux-amd64 ~/.local/bin/piduxd   # or bin/piduxd-linux-arm64
+install -m 0644 extension/pidux.ts ~/.pi/agent/extensions/pidux.ts
+install -m 0644 systemd/piduxd.service ~/.config/systemd/user/piduxd.service
+systemctl --user daemon-reload &amp;&amp; systemctl --user enable --now piduxd</code></pre></div>
+      </div>
+
+      <div class="panel" id="p-src" role="tabpanel" aria-labelledby="tab-src" hidden>
+        <p class="muted" style="margin-top:16px">Requires Go 1.24+ on the build machine.</p>
+        <div class="code"><button class="copy">Copy</button><pre><code>git clone https://github.com/jbutlerdev/pidux &amp;&amp; cd pidux
+./scripts/install.sh        # builds the daemon, installs the pi extension + user service
+systemctl --user status piduxd</code></pre></div>
+      </div>
+
+      <div class="panel" id="p-run" role="tabpanel" aria-labelledby="tab-run" hidden>
+        <p class="muted" style="margin-top:16px">The daemon listens on <code>0.0.0.0:8790</code> by default — the
+          bearer token below is the only gate, so keep <code>~/.config/pidux/config.json</code> (mode 0600) like an
+          SSH key. Config: <code>~/.config/pidux/config.json</code>, overridable with <code>PIDUX_ADDR</code>,
+          <code>PIDUX_TOKEN</code>, <code>PIDUX_DB</code>, <code>PI_SESSIONS_DIR</code>, <code>PIDUX_PI_BIN</code>.</p>
+        <div class="code"><button class="copy">Copy</button><pre><code>piduxd token                                        # print the API token
+piduxd version                                      # version / commit / build date
+# open the web UI:
+open "http://127.0.0.1:8790/?token=$(piduxd token)"  # or just browse to it</code></pre></div>
+        <p class="muted">Any <code>pi</code> you start in a terminal now shows up in the session list automatically
+          (the pi extension carries lifecycle events and injects remote prompts via
+          <code>pi.sendUserMessage()</code>). Inside pi, <code>/pidux</code> shows the connection state.</p>
+      </div>
+
+      <h3 style="margin-top:34px" class="reveal">Your first hosted agent</h3>
+      <ol class="steps reveal">
+        <li>
+          <h3>Open the web UI</h3>
+          <p class="muted">Browse to <code>http://&lt;host&gt;:8790/?token=&lt;token&gt;</code> — sessions appear in a
+          sidebar; live status, streaming replies, tool calls, archive and restore are built in.</p>
+        </li>
+        <li>
+          <h3>Spawn an agent in any directory</h3>
+          <p class="muted">Hit <b>➕ New session</b>, pick a working directory (browse or create one), optionally set
+          provider/model, and send a first prompt. Or from a shell:</p>
+          <div class="code"><button class="copy">Copy</button><pre><code>TOKEN=$(piduxd token)
+curl -s -X POST http://HOST:8790/api/sessions \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"cwd":"~/src/myproject","prompt":"summarize this repo"}'</code></pre></div>
+        </li>
+        <li>
+          <h3>Follow it from anywhere</h3>
+          <p class="muted">Subscribe to <code>ws://&lt;host&gt;:8790/ws?token=&lt;token&gt;</code> — every client gets
+          every event: <code>session</code>, <code>status</code>, <code>message</code>, token-level
+          <code>delta</code>, and <code>agent_settled</code> (the cue for a notification).</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- android -->
+  <section id="android">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <div class="kicker">Android</div>
+        <h2>Agents in your pocket</h2>
+        <p class="muted">A native Jetpack Compose client with Google-Messages-style conversations: streaming chat
+          bubbles, collapsible tool-call chips, steer-mode composer, abort, history scrollback, and notifications
+          when an agent finishes (a foreground-service WebSocket keeps receiving while backgrounded).</p>
+      </div>
+      <div class="card reveal" style="max-width:560px">
+        <h3>Install &amp; connect</h3>
+        <ol class="steps" style="margin-top:10px">
+          <li><h3>Grab the APK</h3>
+            <p class="muted">Download <code>pidux-android-&lt;version&gt;.apk</code> from
+              <a href="https://github.com/jbutlerdev/pidux/releases/latest">the latest release</a> and sideload it
+              (Android 8.0+).</p></li>
+          <li><h3>Point it at your daemon</h3>
+            <p class="muted">In the app's <b>Settings</b>, enter <code>http://&lt;daemon-host&gt;:8790</code> and the
+              token from <code>piduxd token</code>. Same LAN/VPN as the daemon.</p></li>
+          <li><h3>Go</h3>
+            <p class="muted">Pull to refresh the list, ➕ to launch a new agent (directory browser includes
+              create-new-directory-then-launch), and get notified when an agent settles.</p></li>
+        </ol>
+        <p class="muted" style="font-size:.85rem; margin-top:14px">Release APKs are debug-signed by default
+          (installable, not author-verified). Want to build it yourself?
+          <code>cd android &amp;&amp; ./gradlew :app:assembleRelease</code> — see the repo README for production signing.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- api -->
+  <section id="api">
+    <div class="wrap">
+      <div class="section-head reveal">
+        <div class="kicker">Reference</div>
+        <h2>The whole product is an API</h2>
+        <p class="muted">All endpoints require <code>Authorization: Bearer &lt;token&gt;</code>
+          (or <code>?token=</code> for WebSockets).</p>
+      </div>
+      <div class="table reveal">
+        <table>
+          <thead><tr><th>Method</th><th>Path</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td class="m-get">GET</td><td><code>/api/health</code></td><td>Liveness + version (no auth)</td></tr>
+            <tr><td class="m-get">GET</td><td><code>/api/sessions</code></td><td>Sessions, newest activity first (<code>?archived=1</code> for archived)</td></tr>
+            <tr><td class="m-post">POST</td><td><code>/api/sessions</code></td><td>Start a hosted agent <code>{cwd, name?, model?, provider?, prompt?}</code></td></tr>
+            <tr><td class="m-get">GET</td><td><code>/api/sessions/{id}</code></td><td>One session</td></tr>
+            <tr><td class="m-delete">DEL</td><td><code>/api/sessions/{id}</code></td><td>Stop / close; <code>?purge=true</code> also deletes history</td></tr>
+            <tr><td class="m-get">GET</td><td><code>/api/sessions/{id}/messages</code></td><td>History page (<code>limit</code>, <code>before</code> rowid cursor)</td></tr>
+            <tr><td class="m-post">POST</td><td><code>/api/sessions/{id}/prompt</code></td><td>Prompt hosted &amp; attached sessions; <code>deliverAs: steer | followUp</code></td></tr>
+            <tr><td class="m-post">POST</td><td><code>/api/sessions/{id}/abort</code></td><td>Abort the current run</td></tr>
+            <tr><td class="m-post">POST</td><td><code>/api/sessions/{id}/archive</code></td><td>Hide / restore; archiving a hosted session stops its agent</td></tr>
+            <tr><td class="m-post">POST</td><td><code>/api/sessions/{id}/name</code></td><td>Rename, or <code>{generate:true}</code> for an LLM name</td></tr>
+            <tr><td class="m-get">GET</td><td><code>/api/fs/dirs?path=</code></td><td>Browse directories (client pickers)</td></tr>
+            <tr><td class="m-post">POST</td><td><code>/api/dirs</code></td><td>Create a directory (mkdir -p, <code>~</code> expanded)</td></tr>
+            <tr><td class="m-ws">WS</td><td><code>/ws?token=</code></td><td>Realtime stream: <code>session</code> · <code>status</code> · <code>message</code> · <code>delta</code> · <code>agent_settled</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="muted reveal" style="margin-top:16px">Full docs — message/session object shapes, event payloads, and
+        the pi extension — live in the
+        <a href="https://github.com/jbutlerdev/pidux#readme">repository README</a>.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span class="logo" style="font-size:1rem"><span class="mark" style="width:20px;height:20px;font-size:12px;border-radius:6px">p</span>pidux</span>
+    <span>MIT licensed · built by <a href="https://github.com/jbutlerdev">jbutlerdev</a></span>
+    <span style="margin-left:auto; display:flex; gap:16px">
+      <a href="https://github.com/jbutlerdev/pidux">GitHub</a>
+      <a href="https://github.com/jbutlerdev/pidux/releases">Releases</a>
+      <a href="https://github.com/jbutlerdev/pidux/issues">Issues</a>
+    </span>
+  </div>
+</footer>
+
+<script>
+(function(){
+  "use strict";
+  var REPO = "jbutlerdev/pidux";
+
+  /* ---------- theme: follow system, click to cycle auto → light → dark ---------- */
+  var KEY = "pidux-…heme";
+  var btn = document.getElementById("theme-auto");
+  var mq  = window.matchMedia("(prefers-color-scheme: dark)");
+  function applyTheme(){
+    var saved = localStorage.getItem(KEY) || "auto";
+    var dark = saved === "auto" ? mq.matches : saved === "dark";
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    btn.textContent = saved === "auto" ? "◐" : (dark ? "☾" : "☀");
+    btn.title = "Theme: " + saved + " (click to cycle auto → light → dark)";
+  }
+  btn.addEventListener("click", function(){
+    var cur = localStorage.getItem(KEY) || "auto";
+    localStorage.setItem(KEY, cur === "auto" ? "light" : cur === "light" ? "dark" : "auto");
+    applyTheme();
+  });
+  mq.addEventListener("change", function(){ if((localStorage.getItem(KEY)||"auto")==="auto") applyTheme(); });
+  applyTheme();
+
+  /* ---------- mobile menu ---------- */
+  var burger = document.getElementById("burger"), menu = document.getElementById("menu");
+  burger.addEventListener("click", function(){
+    var open = menu.classList.toggle("open");
+    burger.setAttribute("aria-expanded", open);
+  });
+  menu.addEventListener("click", function(e){ if(e.target.tagName === "A") menu.classList.remove("open"); });
+
+  /* ---------- copy buttons ---------- */
+  document.querySelectorAll(".copy").forEach(function(b){
+    b.addEventListener("click", function(){
+      var code = b.parentElement.querySelector("code").innerText;
+      (navigator.clipboard ? navigator.clipboard.writeText(code) : Promise.reject())
+        .then(done).catch(function(){
+          var t = document.createElement("textarea");
+          t.value = code; document.body.appendChild(t); t.select();
+          try { document.execCommand("copy"); done(); } catch(_){}
+          t.remove();
+        });
+      function done(){ b.textContent = "Copied ✓"; b.classList.add("done");
+        setTimeout(function(){ b.textContent = "Copy"; b.classList.remove("done"); }, 1600); }
+    });
+  });
+
+  /* ---------- tabs ---------- */
+  var tabs = Array.prototype.slice.call(document.querySelectorAll('[role="tab"]'));
+  tabs.forEach(function(t){
+    t.addEventListener("click", function(){
+      tabs.forEach(function(o){
+        var sel = o === t;
+        o.setAttribute("aria-selected", sel);
+        document.getElementById(o.getAttribute("aria-controls")).hidden = !sel;
+      });
+    });
+  });
+
+  /* ---------- scroll reveal ---------- */
+  if ("IntersectionObserver" in window){
+    var io = new IntersectionObserver(function(es){
+      es.forEach(function(e){ if(e.isIntersecting){ e.target.classList.add("in"); io.unobserve(e.target); } });
+    }, {rootMargin: "0px 0px -8% 0px"});
+    document.querySelectorAll(".reveal").forEach(function(el){ io.observe(el); });
+  } else {
+    document.querySelectorAll(".reveal").forEach(function(el){ el.classList.add("in"); });
+  }
+
+  /* ---------- active nav highlight ---------- */
+  var links = {}; document.querySelectorAll('.nav nav a[href^="#"]').forEach(function(a){ links[a.hash.slice(1)] = a; });
+  if ("IntersectionObserver" in window){
+    var spy = new IntersectionObserver(function(es){
+      es.forEach(function(e){
+        var l = links[e.target.id];
+        if (l && e.isIntersecting){
+          Object.keys(links).forEach(function(k){ links[k].classList.remove("active"); });
+          l.classList.add("active");
+        }
+      });
+    }, {rootMargin: "-45% 0px -50% 0px"});
+    Object.keys(links).forEach(function(id){ var s = document.getElementById(id); if (s) spy.observe(s); });
+  }
+
+  /* ---------- latest release (version, dates, wired download buttons) ---------- */
+  function fmtSize(n){ return n > 1<<20 ? (n/1048576).toFixed(1)+" MB" : (n/1024).toFixed(0)+" KB"; }
+  fetch("https://api.github.com/repos/" + REPO + "/releases/latest", {headers:{Accept:"application/vnd.github+json"}})
+    .then(function(r){ if(!r.ok) throw 0; return r.json(); })
+    .then(function(rel){
+      var v = rel.tag_name || "";
+      var when = rel.published_at ? new Date(rel.published_at).toDateString() : "";
+      var meta = document.getElementById("rel-meta");
+      var apk = (rel.assets||[]).find(function(a){ return /\.apk$/.test(a.name); });
+      var tgz = (rel.assets||[]).find(function(a){ return a.name.indexOf("piduxd-") === 0 && /\.tar\.gz$/.test(a.name); });
+      var bits = ["Latest release " + v];
+      if (when) bits.push("published " + when);
+      if (tgz) bits.push("daemon " + fmtSize(tgz.size));
+      if (apk) bits.push("APK " + fmtSize(apk.size));
+      meta.textContent = bits.join("  ·  ");
+      var nav = document.getElementById("nav-release");
+      if (v) nav.textContent = "Download " + v;
+      if (tgz){ var b1 = document.getElementById("btn-tar"); b1.href = tgz.browser_download_url;
+                b1.innerHTML = "⬇&nbsp; " + tgz.name; }
+      if (apk){ var b2 = document.getElementById("btn-apk"); b2.href = apk.browser_download_url;
+                b2.innerHTML = "⬇&nbsp; " + apk.name; }
+    })
+    .catch(function(){
+      document.getElementById("rel-meta").textContent =
+        "Latest release → github.com/" + REPO + "/releases/latest";
+    });
+})();
+</script>
+</body>
+</html>
