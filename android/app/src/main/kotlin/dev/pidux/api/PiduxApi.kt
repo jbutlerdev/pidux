@@ -98,6 +98,14 @@ class PiduxApi(var baseUrl: String = "", var token: String = "") {
 
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
+    suspend fun archive(id: String, archived: Boolean): Session = call {
+        json.decodeFromString<Session>(execute(req("/api/sessions/$id/archive", "{\"archived\":$archived}")))
+    }
+
+    suspend fun sessionsArchived(): List<Session> = call {
+        json.decodeFromString<List<Session>>(execute(req("/api/sessions?archived=1")))
+    }
+
     suspend fun renameSession(id: String, name: String): Session = call {
         json.decodeFromString<Session>(execute(req("/api/sessions/$id/name", "{\"name\":${js(name)}}")))
     }

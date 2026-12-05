@@ -13,6 +13,7 @@ localStorage.setItem('pidux-token', token);
 const H = { Authorization: 'Bearer ' + token };
 
 let sessions = [];
+let showArchived = false;
 let current = null;      // session id
 let oldestRowid = 0;     // pagination cursor
 let streamEl = null;     // live streaming bubble
@@ -44,7 +45,7 @@ function renderSessions() {
   }
 }
 async function loadSessions() {
-  sessions = await api('/api/sessions');
+  sessions = await api('/api/sessions' + (showArchived ? '?archived=1' : ''));
   renderSessions();
 }
 function upsertSession(s) {
@@ -212,6 +213,23 @@ $('#nd-go').onclick = async (e) => {
 loadSessions();
 connect();
 $('#menu-toggle').onclick = () => document.body.classList.toggle('sidebar-open');
+
+$('#arch-toggle').onclick = () => {
+  showArchived = !showArchived;
+  $('#arch-toggle').style.background = showArchived ? 'var(--accent)' : '';
+  loadSessions();
+};
+$('#archive').onclick = async () => {
+  if (!current) return;
+  const s = sessions.find(x => x.id === current);
+  const to = !(s && s.archived);
+  try {
+    const updated = await api(`/api/sessions/${current}/archive`, { method: 'POST', body: JSON.stringify({ archived: to }) });
+    upsertSession(updated);
+    if (to) { current = null; $('#messages').innerHTML = '<p class="empty">Archived.</p>'; $('#chat-title').textContent = 'Select a session'; }
+    loadSessions();
+  } catch (e) { alert('Archive failed: ' + e.message); }
+};
 
 // ---------- rename / generate name ----------
 $('#rename').onclick = async () => {

@@ -68,6 +68,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
+	mux.Handle("POST /api/sessions/{id}/archive", s.auth(s.handleArchive))
 	mux.Handle("POST /api/dirs", s.auth(s.handleMkdir))
 	mux.Handle("GET /api/fs/dirs", s.auth(s.handleListDirs))
 	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
@@ -114,7 +115,12 @@ func (s *Server) authWS(h http.HandlerFunc) http.Handler {
 // --- session handlers ---
 
 func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
-	list, err := s.db.ListSessions()
+	var archived *bool
+	if v := r.URL.Query().Get("archived"); v == "1" || v == "true" {
+		t := true
+		archived = &t
+	}
+	list, err := s.db.ListSessions(archived)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -123,6 +129,32 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		list = []db.Session{}
 	}
 	writeJSON(w, 200, list)
+}
+
+func (s *Server) handleArchive(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Archived *bool `json:"archived"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Archived == nil {
+		writeErr(w, 400, "archived (bool) required")
+		return
+	}
+	sess, _ := s.db.GetSession(id)
+	if sess == nil {
+		writeErr(w, 404, "session not found")
+		return
+	}
+	if *req.Archived && s.hosted.IsHosted(id) {
+		_ = s.hosted.Stop(id) // an archived conversation shouldn't keep an agent running
+	}
+	if err := s.db.SetArchived(id, *req.Archived); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	updated, _ := s.db.GetSession(id)
+	s.hub.Broadcast(hub.NewEvent("session", id, updated))
+	writeJSON(w, 200, updated)
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {

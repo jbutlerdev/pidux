@@ -18,6 +18,7 @@ data class Session(
     @SerialName("created_at") val createdAt: String = "",
     @SerialName("last_active_at") val lastActiveAt: String = "",
     @SerialName("message_count") val messageCount: Int = 0,
+    val archived: Boolean = false,
 ) {
     val title: String get() = name?.takeIf { it.isNotBlank() } ?: id.take(8)
     val live: Boolean get() = status == "running"

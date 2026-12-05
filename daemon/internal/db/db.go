@@ -61,6 +61,7 @@ type Session struct {
 	CreatedAt    string  `json:"created_at"`
 	LastActiveAt string  `json:"last_active_at"`
 	MessageCount int64   `json:"message_count"`
+	Archived   bool    `json:"archived"`
 }
 
 type Message struct {
@@ -85,6 +86,16 @@ func Open(path string) (*DB, error) {
 		}
 		if _, err := d.Exec(stmt); err != nil {
 			return nil, fmt.Errorf("schema: %w", err)
+		}
+	}
+	// migration: archived flag
+	var n int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name='archived'`).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		if _, err := d.Exec(`ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return nil, err
 		}
 	}
 	return &DB{d}, nil
@@ -117,13 +128,19 @@ func (d *DB) UpsertSession(s *Session) error {
 
 func (d *DB) GetSession(id string) (*Session, error) {
 	row := d.QueryRow(`SELECT s.id,s.mode,s.name,s.cwd,s.status,s.model,s.provider,s.pid,s.session_file,s.created_at,s.last_active_at,
-		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id) FROM sessions s WHERE s.id=?`, id)
+		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id),s.archived FROM sessions s WHERE s.id=?`, id)
 	return scanSession(row)
 }
 
-func (d *DB) ListSessions() ([]Session, error) {
+// ListSessions returns sessions newest-first. archived=nil -> non-archived only,
+// archived=&true -> archived only, archived=&false same as nil.
+func (d *DB) ListSessions(archived *bool) ([]Session, error) {
+	where := "WHERE s.archived=0"
+	if archived != nil && *archived {
+		where = "WHERE s.archived=1"
+	}
 	rows, err := d.Query(`SELECT s.id,s.mode,s.name,s.cwd,s.status,s.model,s.provider,s.pid,s.session_file,s.created_at,s.last_active_at,
-		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id) FROM sessions s ORDER BY s.last_active_at DESC`)
+		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id),s.archived FROM sessions s ` + where + ` ORDER BY s.last_active_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +160,9 @@ type scanner interface{ Scan(dest ...any) error }
 
 func scanSession(row scanner) (*Session, error) {
 	var s Session
-	err := row.Scan(&s.ID, &s.Mode, &s.Name, &s.Cwd, &s.Status, &s.Model, &s.Provider, &s.Pid, &s.SessionFile, &s.CreatedAt, &s.LastActiveAt, &s.MessageCount)
+	var arch int
+	err := row.Scan(&s.ID, &s.Mode, &s.Name, &s.Cwd, &s.Status, &s.Model, &s.Provider, &s.Pid, &s.SessionFile, &s.CreatedAt, &s.LastActiveAt, &s.MessageCount, &arch)
+	s.Archived = arch != 0
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -162,6 +181,15 @@ func (d *DB) TouchSession(id string) error {
 
 func (d *DB) SetSessionName(id, name string) error {
 	_, err := d.Exec(`UPDATE sessions SET name=?, last_active_at=? WHERE id=?`, name, now(), id)
+	return err
+}
+
+func (d *DB) SetArchived(id string, archived bool) error {
+	v := 0
+	if archived {
+		v = 1
+	}
+	_, err := d.Exec(`UPDATE sessions SET archived=?, last_active_at=? WHERE id=?`, v, now(), id)
 	return err
 }
 

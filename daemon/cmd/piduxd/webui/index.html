@@ -11,13 +11,14 @@
   <aside id="sidebar">
     <header>
       <span class="logo">pidux</span>
-      <button id="new-session" title="New session">+</button>
+      <span><button id="arch-toggle" title="Show archived">🗃</button>
+      <button id="new-session" title="New session">+</button></span>
     </header>
     <ul id="sessions"></ul>
   </aside>
   <main id="chat-pane">
     <header id="chat-header"><button id="menu-toggle" aria-label="Sessions">☰</button><span id="chat-title">Select a session</span>
-      <span id="chat-status"><button id="gen-name" title="Generate name with LLM">✨</button><button id="rename" title="Rename session">✎</button> <span id="status-text"></span></span></header>
+      <span id="chat-status"><button id="gen-name" title="Generate name with LLM">✨</button><button id="rename" title="Rename session">✎</button><button id="archive" title="Archive session">🗃</button> <span id="status-text"></span></span></header>
     <div id="messages"><p class="empty">No session selected.</p></div>
     <footer id="composer">
       <textarea id="prompt" rows="1" placeholder="Message…"></textarea>

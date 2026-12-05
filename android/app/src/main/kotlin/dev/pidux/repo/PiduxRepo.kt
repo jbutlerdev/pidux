@@ -38,6 +38,9 @@ object PiduxRepo {
     private val _sessions = MutableStateFlow<List<Session>>(emptyList())
     val sessions: StateFlow<List<Session>> = _sessions.asStateFlow()
 
+    private val _archived = MutableStateFlow<List<Session>>(emptyList())
+    val archivedSessions: StateFlow<List<Session>> = _archived.asStateFlow()
+
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
@@ -202,16 +205,26 @@ object PiduxRepo {
     }
 
     fun upsert(s: Session) {
-        val list = _sessions.value.toMutableList()
-        val i = list.indexOfFirst { it.id == s.id }
-        if (i >= 0) list[i] = s else list.add(0, s)
-        _sessions.value = list.sortedByDescending { it.lastActiveAt }
+        if (s.archived) {
+            _sessions.value = _sessions.value.filterNot { it.id == s.id }
+            val list = _archived.value.toMutableList()
+            val i = list.indexOfFirst { it.id == s.id }
+            if (i >= 0) list[i] = s else list.add(0, s)
+            _archived.value = list.sortedByDescending { it.lastActiveAt }
+        } else {
+            _archived.value = _archived.value.filterNot { it.id == s.id }
+            val list = _sessions.value.toMutableList()
+            val i = list.indexOfFirst { it.id == s.id }
+            if (i >= 0) list[i] = s else list.add(0, s)
+            _sessions.value = list.sortedByDescending { it.lastActiveAt }
+        }
     }
 
     suspend fun refreshSessions() {
         try {
             val list = api.sessions()
-            _sessions.value = list.sortedByDescending { it.lastActiveAt }
+            _sessions.value = list.filter { !it.archived }.sortedByDescending { it.lastActiveAt }
+            try { _archived.value = api.sessionsArchived().sortedByDescending { it.lastActiveAt } } catch (_: Exception) {}
             val known = list.filter { it.messageCount > 0 }.take(12)
             val pv = _previews.value.toMutableMap()
             for (s in known) if (!pv.containsKey(s.id)) {

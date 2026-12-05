@@ -83,7 +83,8 @@ websockets). JSON everywhere.
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/api/health` | liveness (no auth) |
-| GET | `/api/sessions` | all sessions, newest activity first |
+| GET | `/api/sessions` | sessions, newest activity first (archived hidden; `?archived=1` to list them) |
+| POST | `/api/sessions/{id}/archive` | `{archived: true\|false}` — hide/restore in clients; archiving a hosted session also stops its agent |
 | POST | `/api/sessions` | start hosted session `{cwd, name?, model?, provider?, prompt?}` |
 | GET | `/api/sessions/{id}` | one session |
 | DELETE | `/api/sessions/{id}` | stop/close; `?purge=true` also deletes history |

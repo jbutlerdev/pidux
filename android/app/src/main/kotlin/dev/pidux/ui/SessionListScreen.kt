@@ -25,6 +25,8 @@ import dev.pidux.repo.PiduxRepo
 @Composable
 fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit) {
     val sessions by PiduxRepo.sessions.collectAsState()
+    val archived by PiduxRepo.archivedSessions.collectAsState()
+    var showArchived by remember { mutableStateOf(false) }
     val connected by PiduxRepo.connected.collectAsState()
     val previews by PiduxRepo.previews.collectAsState()
 
@@ -40,12 +42,17 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("pidux") },
+                title = { Text(if (showArchived) "Archived" else "pidux") },
                 actions = {
                     if (!connected) {
                         Text("offline", color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(end = 8.dp))
+                    }
+                    TextButton(onClick = { showArchived = !showArchived }) {
+                        Text(if (showArchived) "all" else "archived",
+                            color = if (showArchived) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     IconButton(onClick = onNew) { Icon(Icons.Filled.Add, "New session") }
                     IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
@@ -53,10 +60,11 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
             )
         }
     ) { pad ->
-        if (sessions.isEmpty()) {
+        val shown = if (showArchived) archived else sessions
+        if (shown.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(if (connected) "No conversations yet" else "Connecting…",
+                    Text(if (showArchived) "Nothing archived" else if (connected) "No conversations yet" else "Connecting…",
                         style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(8.dp))
                     Text("Tap + to start a pi session, or open pi on this machine.",
@@ -66,7 +74,7 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
             }
         } else {
             LazyColumn(Modifier.fillMaxSize().padding(pad)) {
-                items(sessions, key = { it.id }) { s ->
+                items(shown, key = { it.id }) { s ->
                     ConversationRow(
                         s,
                         previews[s.id] ?: s.cwd,
