@@ -78,3 +78,17 @@ fun toolNameOf(entry: JsonElement?): String =
 /** Whether a toolResult entry is an error. */
 fun isErrorOf(entry: JsonElement?): Boolean =
     entry.obj()?.get("message")?.obj()?.get("isError")?.jsonPrimitive?.contentOrNull == "true"
+
+/** Timestamp (ISO) of a raw session entry, or null. */
+fun tsOf(entry: JsonElement?): String? =
+    entry.obj()?.get("timestamp")?.jsonPrimitive?.contentOrNull
+
+/** Format an ISO timestamp as a short clock time (e.g. 9:41 AM). */
+fun fmtClock(iso: String): String = try {
+    val instant = java.time.Instant.parse(iso)
+    java.time.LocalDateTime.ofInstant(instant, java.time.ZoneId.systemDefault())
+        .format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))
+        .lowercase()
+} catch (_: Exception) {
+    ""
+}

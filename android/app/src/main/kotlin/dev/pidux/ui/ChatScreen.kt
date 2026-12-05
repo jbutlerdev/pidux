@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import dev.pidux.api.ChatMessage
 import dev.pidux.api.Session
 import dev.pidux.repo.PiduxRepo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -55,6 +56,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     var sending by remember { mutableStateOf(false) }
     var loadingOlder by remember { mutableStateOf(false) }
     var oldestRowid by remember { mutableStateOf(0L) }
+    var lastRowid by remember { mutableStateOf(0L) }
     var noMoreOlder by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
@@ -75,6 +77,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
             messages.clear(); seen.clear()
             for (m in page) if (seen.add(m.entryId)) messages.add(m)
             oldestRowid = page.firstOrNull()?.rowid ?: 0
+            lastRowid = page.maxOfOrNull { it.rowid } ?: 0
             noMoreOlder = page.size < 100
             listState.scrollToItem(0)
         } catch (e: Exception) {
@@ -83,6 +86,22 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     }
 
     LaunchedEffect(sessionId) { loadInitial() }
+
+    // periodic resync: guarantees convergence even if a websocket event is lost
+    LaunchedEffect(sessionId) {
+        while (true) {
+            delay(3500)
+            try {
+                val s = api.session(sessionId)
+                session = s
+                if (s.status != "running" && streaming != null) streaming = null
+                val page = api.messages(sessionId, limit = 50, after = lastRowid)
+                for (m in page) if (seen.add(m.entryId)) messages.add(m)
+                if (page.isNotEmpty()) lastRowid = maxOf(lastRowid, page.maxOf { it.rowid })
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     // follow the conversation tail as content arrives
     LaunchedEffect(messages.size, streaming) {
@@ -107,6 +126,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                                 role = role,
                                 text = textOf(entry),
                                 entry = entry,
+                                ts = tsOf(entry) ?: java.time.Instant.now().toString(),
                                 rowid = System.currentTimeMillis(),
                             )
                         )
@@ -237,7 +257,8 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                         "toolResult" -> ToolBubble(m)
                         "custom", "model_change", "thinking_level_change" ->
                             CenterHint(m.text.ifBlank { m.role })
-                        else -> Bubble(role = m.role, text = m.text, entry = m.entry)
+                        else -> Bubble(role = m.role, text = m.text, entry = m.entry,
+                                       time = fmtClock(m.ts))
                     }
                 }
                 if (loadingOlder) item { CenterHint("Loading older…") }
@@ -308,6 +329,7 @@ private fun CenterHint(text: String) {
 /** Assistant/user bubble. Tool calls (if any) render as chips inside the assistant bubble. */
 @Composable
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
+                   time: String = "",
                    entry: kotlinx.serialization.json.JsonElement? = null) {
     val shown = text.trim()
     val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
@@ -345,6 +367,14 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                 calls.forEach { ToolCallChip(it) }
                 if (streaming) {
                     Text("▍", color = MaterialTheme.colorScheme.primary)
+                }
+                if (time.isNotBlank()) {
+                    Text(
+                        time,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        modifier = Modifier.align(Alignment.End).padding(top = 2.dp),
+                    )
                 }
             }
         }
@@ -461,6 +491,15 @@ private fun ToolBubble(m: ChatMessage) {
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                val clock = fmtClock(m.ts)
+                if (clock.isNotBlank()) {
+                    Text(
+                        clock,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                        modifier = Modifier.align(Alignment.End),
                     )
                 }
             }

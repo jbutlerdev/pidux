@@ -121,43 +121,43 @@ object PiduxRepo {
     }
 
     private fun handle(ev: ServerEvent) {
-        scope.launch {
-            when (ev.type) {
-                "session" -> {
-                    val s = (ev.data as? JsonObject)?.let { json.decodeFromJsonElement(Session.serializer(), it) }
-                    if (s != null) upsert(s)
-                }
-                "status" -> {
-                    val st = (ev.data as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
-                    val id = ev.sessionId ?: return@launch
-                    _sessions.value = _sessions.value.map {
-                        if (it.id == id) it.copy(status = st ?: it.status) else it
-                    }
-                }
-                "message" -> {
-                    val id = ev.sessionId ?: return@launch
-                    val entry = ev.data?.jsonObject
-                    val role = entry?.get("message")?.jsonObject?.get("role")?.jsonPrimitive?.contentOrNull ?: ""
-                    val text = extractText(entry)
-                    if (role == "user" || role == "assistant") {
-                        _previews.value = _previews.value + (id to text)
-                    }
-                    _sessions.value = _sessions.value.map {
-                        if (it.id == id) it.copy(messageCount = it.messageCount + 1) else it
-                    }
-                }
-                "agent_settled" -> {
-                    val id = ev.sessionId ?: return@launch
-                    val s = _sessions.value.find { it.id == id } ?: return@launch
-                    _sessions.value = _sessions.value.map {
-                        if (it.id == id) it.copy(status = "idle", lastActiveAt = java.time.Instant.now().toString()) else it
-                    }
-                    onAgentSettled?.invoke(s)
-                }
-                else -> Unit
+        // Process synchronously on the websocket thread: preserves event order
+        // and guarantees delivery ordering to collectors.
+        when (ev.type) {
+            "session" -> {
+                val s = (ev.data as? JsonObject)?.let { json.decodeFromJsonElement(Session.serializer(), it) }
+                if (s != null) upsert(s)
             }
-            events.tryEmit(ev)
+            "status" -> {
+                val st = (ev.data as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
+                val id = ev.sessionId ?: return
+                _sessions.value = _sessions.value.map {
+                    if (it.id == id) it.copy(status = st ?: it.status) else it
+                }
+            }
+            "message" -> {
+                val id = ev.sessionId ?: return
+                val entry = ev.data?.jsonObject
+                val role = entry?.get("message")?.jsonObject?.get("role")?.jsonPrimitive?.contentOrNull ?: ""
+                val text = extractText(entry)
+                if (role == "user" || role == "assistant") {
+                    _previews.value = _previews.value + (id to text)
+                }
+                _sessions.value = _sessions.value.map {
+                    if (it.id == id) it.copy(messageCount = it.messageCount + 1) else it
+                }
+            }
+            "agent_settled" -> {
+                val id = ev.sessionId ?: return
+                val s = _sessions.value.find { it.id == id } ?: return
+                _sessions.value = _sessions.value.map {
+                    if (it.id == id) it.copy(status = "idle", lastActiveAt = java.time.Instant.now().toString()) else it
+                }
+                onAgentSettled?.invoke(s)
+            }
+            else -> Unit
         }
+        events.tryEmit(ev)
     }
 
     fun upsert(s: Session) {

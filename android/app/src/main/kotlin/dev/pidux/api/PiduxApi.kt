@@ -65,8 +65,10 @@ class PiduxApi(var baseUrl: String = "", var token: String = "") {
         json.decodeFromString<Session>(execute(req("/api/sessions/$id")))
     }
 
-    suspend fun messages(id: String, limit: Int = 100, before: Long = 0): List<ChatMessage> = call {
-        val q = "/api/sessions/$id/messages?limit=$limit" + if (before > 0) "&before=$before" else ""
+    suspend fun messages(id: String, limit: Int = 100, before: Long = 0, after: Long = 0): List<ChatMessage> = call {
+        var q = "/api/sessions/$id/messages?limit=$limit"
+        if (before > 0) q += "&before=$before"
+        if (after > 0) q += "&after=$after"
         json.decodeFromString<List<ChatMessage>>(execute(req(q)))
     }
 

@@ -186,17 +186,22 @@ func (d *DB) InsertMessage(sessionID, entryID, role, text, ts string, entry []by
 
 // ListMessages returns messages ordered chronologically. If before > 0, returns
 // the `limit` messages strictly older than that rowid (for chat scrollback,
-// re-reversed by caller semantics: always returned ascending).
-func (d *DB) ListMessages(sessionID string, limit int, before int64) ([]Message, error) {
+// re-reversed by caller semantics: always returned ascending). If after > 0,
+// returns the newest `limit` messages with rowid > after (live tail sync).
+func (d *DB) ListMessages(sessionID string, limit int, before, after int64) ([]Message, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	var rows *sql.Rows
 	var err error
-	if before > 0 {
+	switch {
+	case before > 0:
 		rows, err = d.Query(`SELECT entry_id,role,text,entry,ts,rowid FROM messages
 			WHERE session_id=? AND rowid<? ORDER BY rowid DESC LIMIT ?`, sessionID, before, limit)
-	} else {
+	case after > 0:
+		rows, err = d.Query(`SELECT entry_id,role,text,entry,ts,rowid FROM messages
+			WHERE session_id=? AND rowid>? ORDER BY rowid ASC LIMIT ?`, sessionID, after, limit)
+	default:
 		rows, err = d.Query(`SELECT entry_id,role,text,entry,ts,rowid FROM messages
 			WHERE session_id=? ORDER BY rowid DESC LIMIT ?`, sessionID, limit)
 	}

@@ -182,7 +182,8 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	msgs, err := s.db.ListMessages(r.PathValue("id"), limit, before)
+	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
+	msgs, err := s.db.ListMessages(r.PathValue("id"), limit, before, after)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
