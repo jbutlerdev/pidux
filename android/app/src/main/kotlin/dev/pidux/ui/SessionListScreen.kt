@@ -17,6 +17,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import dev.pidux.api.Session
 import dev.pidux.repo.PiduxRepo
 
@@ -26,6 +27,15 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     val sessions by PiduxRepo.sessions.collectAsState()
     val connected by PiduxRepo.connected.collectAsState()
     val previews by PiduxRepo.previews.collectAsState()
+
+    // keep the list fresh even if the websocket is down
+    LaunchedEffect(Unit) {
+        PiduxRepo.ensureConnected()
+        while (true) {
+            PiduxRepo.refreshSessions()
+            delay(5000)
+        }
+    }
 
     Scaffold(
         topBar = {

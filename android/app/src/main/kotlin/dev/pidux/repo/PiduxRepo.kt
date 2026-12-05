@@ -32,7 +32,8 @@ object PiduxRepo {
 
     val api = PiduxApi()
     private val json = Json { ignoreUnknownKeys = true }
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
+        kotlinx.coroutines.CoroutineExceptionHandler { _, t -> android.util.Log.w("PiduxRepo", t) })
 
     private val _sessions = MutableStateFlow<List<Session>>(emptyList())
     val sessions: StateFlow<List<Session>> = _sessions.asStateFlow()
@@ -53,6 +54,7 @@ object PiduxRepo {
     private var ws: WebSocket? = null
     private var okHttp: OkHttpClient? = null
     private var connectJob: kotlinx.coroutines.Job? = null
+    private var refreshJob: kotlinx.coroutines.Job? = null
 
     fun configure(baseUrl: String, token: String) {
         api.baseUrl = baseUrl
@@ -68,7 +70,15 @@ object PiduxRepo {
                 delay(2000)
             }
         }
-        scope.launch { refreshSessions() }
+        // refresh the session list on a heartbeat — never rely solely on the
+        // websocket or the one-shot startup fetch
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            while (true) {
+                refreshSessions()
+                delay(10_000)
+            }
+        }
     }
 
     /** Force liveness checks (call on app resume / network change). */
@@ -184,7 +194,7 @@ object PiduxRepo {
                 _sessions.value = _sessions.value.map {
                     if (it.id == id) it.copy(status = "idle", lastActiveAt = java.time.Instant.now().toString()) else it
                 }
-                onAgentSettled?.invoke(s)
+                runCatching { onAgentSettled?.invoke(s) }
             }
             else -> Unit
         }
