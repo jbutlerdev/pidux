@@ -32,7 +32,16 @@ jobs:
       version: ${{ steps.v.outputs.version }}
     steps:
       - id: v
-        run: echo "version=${GITHUB_REF_NAME:-${{ inputs.version }}}" >> "$GITHUB_OUTPUT"
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            V="${{ inputs.version }}"
+          else
+            V="${GITHUB_REF_NAME}"
+          fi
+          if ! echo "$V" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+.*$'; then
+            echo "::error::invalid version '$V' (expected e.g. v1.3.0)"; exit 1
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
 
   daemon:
     name: Build daemon
