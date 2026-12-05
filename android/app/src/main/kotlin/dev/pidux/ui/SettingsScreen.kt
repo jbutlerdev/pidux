@@ -5,7 +5,12 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.foundation.clickable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import dev.pidux.KEY_CHANNEL
+import dev.pidux.dataStore
+import androidx.datastore.preferences.core.edit
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.Icons
 import dev.pidux.BuildConfig
@@ -23,6 +28,7 @@ fun SettingsScreen(
     var status by remember { mutableStateOf<String?>(null) }
     var testing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     Scaffold(
         topBar = {
@@ -90,6 +96,63 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.outline
             )
+
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+
+            // --- updates ---
+            val info by PiduxRepo.updateInfo.collectAsState()
+            val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+            Text("Updates", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Track tagged releases, or every new build from main.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = PiduxRepo.updateChannel == "releases",
+                    onClick = {
+                        PiduxRepo.updateChannel = "releases"
+                        scope.launch {
+                            context.dataStore.edit { it[KEY_CHANNEL] = "releases" }
+                            PiduxRepo.checkForUpdate(force = true)
+                        }
+                    },
+                    label = { Text("releases") }
+                )
+                FilterChip(
+                    selected = PiduxRepo.updateChannel == "main",
+                    onClick = {
+                        PiduxRepo.updateChannel = "main"
+                        scope.launch {
+                            context.dataStore.edit { it[KEY_CHANNEL] = "main" }
+                            PiduxRepo.checkForUpdate(force = true)
+                        }
+                    },
+                    label = { Text("main") }
+                )
+                OutlinedButton(onClick = { scope.launch { PiduxRepo.checkForUpdate(force = true) } }) {
+                    Text("check now")
+                }
+            }
+            info?.let { u ->
+                if (u.available) {
+                    Text(
+                        "${if (u.channel == "main") "New build" else "New version"} ${u.label} available — tap to open",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.clickable { uriHandler.openUri(u.url.toString()) }
+                    )
+                } else {
+                    Text(
+                        "up to date (${BuildConfig.VERSION_NAME} · git ${BuildConfig.GIT_HASH})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            }
         }
     }
 }

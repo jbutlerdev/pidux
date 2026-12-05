@@ -59,6 +59,24 @@ object PiduxRepo {
     private var connectJob: kotlinx.coroutines.Job? = null
     private var refreshJob: kotlinx.coroutines.Job? = null
 
+    // --- app updates + markdown preference ---
+    var updateChannel = "releases"
+    private var updateChecked = false
+    private val _updateInfo = MutableStateFlow<dev.pidux.update.UpdateInfo?>(null)
+    val updateInfo: StateFlow<dev.pidux.update.UpdateInfo?> = _updateInfo.asStateFlow()
+    private val _mdRender = MutableStateFlow(true)
+    val mdRender: StateFlow<Boolean> = _mdRender.asStateFlow()
+
+    suspend fun checkForUpdate(force: Boolean = false) {
+        if (updateChecked && !force) return
+        updateChecked = true
+        _updateInfo.value = dev.pidux.update.UpdateCheck.check(updateChannel)
+    }
+
+    fun dismissUpdate() { _updateInfo.value = null }
+
+    fun setMdDefault(on: Boolean) { _mdRender.value = on }
+
     fun configure(baseUrl: String, token: String) {
         api.baseUrl = baseUrl
         api.token = token

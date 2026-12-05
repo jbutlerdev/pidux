@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package dev.pidux.ui
 
 import androidx.compose.animation.core.RepeatMode
@@ -46,6 +48,8 @@ import dev.pidux.api.Session
 import dev.pidux.repo.PiduxRepo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.datastore.preferences.core.edit
+import dev.pidux.dataStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -73,6 +77,8 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     var renameOpen by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
     var generating by remember { mutableStateOf(false) }
+    var renderMd by remember(sessionId) { mutableStateOf(PiduxRepo.mdRender.value) }
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     val listState = rememberLazyListState()
     // reverseLayout: index 0 is the bottom of the chat
@@ -290,6 +296,23 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                             )
                             HorizontalDivider()
                             DropdownMenuItem(
+                                text = { Text(if (renderMd) "View raw" else "Render markdown") },
+                                onClick = {
+                                    menuOpen = false
+                                    renderMd = !renderMd
+                                    PiduxRepo.setMdDefault(renderMd)
+                                    scope.launch {
+                                        context.dataStore.edit { it[dev.pidux.KEY_MD] = renderMd }
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.VisibilityOff, null,
+                                        tint = if (renderMd) MaterialTheme.colorScheme.primary
+                                               else MaterialTheme.colorScheme.outline)
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
                                 text = { Text("Abort run") },
                                 onClick = {
                                     menuOpen = false
@@ -334,7 +357,8 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                         "custom", "model_change", "thinking_level_change" ->
                             CenterHint(m.text.ifBlank { m.role })
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
-                                       time = fmtClock(m.ts))
+                                       time = fmtClock(m.ts),
+                                       markdown = renderMd && m.role == "assistant")
                     }
                 }
                 if (loadingOlder) item { CenterHint("Loading older…") }
@@ -465,6 +489,7 @@ private fun CenterHint(text: String) {
 @Composable
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    time: String = "",
+                   markdown: Boolean = false,
                    entry: kotlinx.serialization.json.JsonElement? = null) {
     val shown = text.trim()
     val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
@@ -497,7 +522,20 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                     )
                 }
                 if (shown.isNotBlank()) {
-                    Text(shown, style = MaterialTheme.typography.bodyMedium)
+                    if (markdown && !streaming) {
+                        MarkdownText(
+                            shown,
+                            color = if (user) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 2.dp),
+                        )
+                    } else {
+                        SelectableText(
+                            shown,
+                            color = if (user) MaterialTheme.colorScheme.onPrimary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 calls.forEach { ToolCallChip(it) }
                 if (streaming) {
@@ -558,11 +596,11 @@ private fun ToolCallChip(call: ToolCall) {
             }
             if (expanded && call.args.isNotBlank()) {
                 Spacer(Modifier.height(3.dp))
-                Text(
+                SelectableText(
                     call.args,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textSizeSp = 12f,
+                    monospace = true,
                 )
             }
         }
@@ -621,11 +659,11 @@ private fun ToolBubble(m: ChatMessage) {
                 }
                 if (expanded) {
                     Spacer(Modifier.height(3.dp))
-                    Text(
+                    SelectableText(
                         m.text.trim().take(4000).ifBlank { "(no output)" },
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textSizeSp = 12f,
+                        monospace = true,
                     )
                 }
                 val clock = fmtClock(m.ts)

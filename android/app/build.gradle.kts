@@ -16,8 +16,8 @@ android {
         applicationId = "dev.pidux"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.3"
+        versionCode = 4
+        versionName = "1.4"
     }
 
     signingConfigs {
@@ -56,6 +56,7 @@ android {
     defaultConfig {
         buildConfigField("String", "GIT_HASH", gitHash())
         buildConfigField("String", "BUILD_TIME", buildTime())
+        buildConfigField("String", "GH_REPO", "\"jbutlerdev/pidux\"")
     }
 }
 
@@ -90,4 +91,5 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     implementation("androidx.work:work-runtime-ktx:2.10.0")
+    implementation("io.noties.markwon:core:4.6.2")
 }

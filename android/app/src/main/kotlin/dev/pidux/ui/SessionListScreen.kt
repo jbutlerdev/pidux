@@ -52,6 +52,7 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     }
 
     val shown = if (showArchived) archived else sessions
+    val updateInfo by PiduxRepo.updateInfo.collectAsState()
     Scaffold(
         topBar = {
             TopAppBar(
@@ -97,8 +98,30 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
             )
         }
     ) { pad ->
+        val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+        Column(Modifier.fillMaxSize().padding(pad)) {
+        updateInfo?.takeIf { it.available }?.let { u ->
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (u.channel == "main") "New build ${u.label} on main"
+                        else "pidux ${u.label} available",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = {
+                        uriHandler.openUri(u.url.toString())
+                    }) { Text("view") }
+                    TextButton(onClick = { PiduxRepo.dismissUpdate() }) { Text("x") }
+                }
+            }
+        }
         if (shown.isEmpty()) {
-            Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(if (showArchived) "Nothing archived" else if (connected) "No conversations yet" else "Connecting…",
                         style = MaterialTheme.typography.titleMedium)
@@ -109,7 +132,7 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
                 }
             }
         } else {
-            LazyColumn(Modifier.fillMaxSize().padding(pad)) {
+            LazyColumn(Modifier.fillMaxSize()) {
                 items(shown, key = { it.id }) { s ->
                     val dismissState = rememberSwipeToDismissBoxState(
                         confirmValueChange = { v ->
@@ -159,6 +182,7 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                 }
             }
+        }
         }
     }
 }

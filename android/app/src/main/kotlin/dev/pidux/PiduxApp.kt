@@ -4,12 +4,15 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 
 val Context.dataStore by preferencesDataStore(name = "pidux_settings")
 val KEY_SERVER = stringPreferencesKey("server")
 val KEY_TOKEN = stringPreferencesKey("token")
+val KEY_CHANNEL = stringPreferencesKey("update_channel")
+val KEY_MD = booleanPreferencesKey("md_render")
 
 class PiduxApp : Application() {
     override fun onCreate() {

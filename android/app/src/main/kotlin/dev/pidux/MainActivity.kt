@@ -58,9 +58,15 @@ class MainActivity : ComponentActivity() {
                     val server = prefs[KEY_SERVER] ?: ""
                     val token = prefs[KEY_TOKEN] ?: ""
                     PiduxRepo.configure(server, token)
+                    PiduxRepo.updateChannel = prefs[KEY_CHANNEL] ?: "releases"
+                    PiduxRepo.setMdDefault(prefs[KEY_MD] ?: true)
                     configured = server.isNotBlank() && token.isNotBlank()
                     startAt = intent?.getStringExtra("open_session")
                     if (configured == true) startService(Intent(this@MainActivity, PiduxService::class.java))
+                }
+
+                LaunchedEffect(configured) {
+                    if (configured == true) PiduxRepo.checkForUpdate()
                 }
 
                 val notifPermission = rememberLauncherForActivityResult(
