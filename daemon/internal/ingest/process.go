@@ -7,6 +7,10 @@ import (
 	"github.com/jbutler/pidux/daemon/internal/hub"
 )
 
+// OnNewMessage, when set, is called for every freshly stored message
+// (live sessions only). Used for auto-naming.
+var OnNewMessage func(sessionID, role, mode string)
+
 // ProcessEntries stores parsed entries and broadcasts realtime events.
 // The session row is created on the fly from the header entry if missing.
 // Returns the number of new messages stored.
@@ -41,6 +45,9 @@ func ProcessEntries(d *db.DB, h *hub.Hub, sessionID, path, mode string, entries 
 			_ = d.TouchSession(sessionID)
 			if h != nil {
 				h.Broadcast(hub.NewEvent("message", sessionID, json.RawMessage(e.Raw())))
+			}
+			if OnNewMessage != nil && mode != "history" {
+				OnNewMessage(sessionID, role, mode)
 			}
 		case "model_change":
 			if sessionID == "" {

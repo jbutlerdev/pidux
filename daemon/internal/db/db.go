@@ -226,6 +226,32 @@ func (d *DB) ListMessages(sessionID string, limit int, before, after int64) ([]M
 	return out, rows.Err()
 }
 
+// UserTexts returns the plain-text preview of the oldest `n` user messages.
+func (d *DB) UserTexts(sessionID string, n int) ([]string, error) {
+	rows, err := d.Query(`SELECT text FROM messages WHERE session_id=? AND role='user' ORDER BY rowid ASC LIMIT ?`, sessionID, n)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var t sql.NullString
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		if t.String != "" {
+			out = append(out, t.String)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) CountRole(sessionID, role string) (int, error) {
+	var c int
+	err := d.QueryRow(`SELECT COUNT(*) FROM messages WHERE session_id=? AND role=?`, sessionID, role).Scan(&c)
+	return c, err
+}
+
 func (d *DB) GetFileOffset(path string) (int64, error) {
 	var off int64
 	err := d.QueryRow(`SELECT offset FROM files WHERE path=?`, path).Scan(&off)

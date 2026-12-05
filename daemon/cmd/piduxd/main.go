@@ -20,6 +20,7 @@ import (
 	"github.com/jbutler/pidux/daemon/internal/hosted"
 	"github.com/jbutler/pidux/daemon/internal/hub"
 	"github.com/jbutler/pidux/daemon/internal/ingest"
+	"github.com/jbutler/pidux/daemon/internal/namegen"
 	"github.com/jbutler/pidux/daemon/internal/tail"
 )
 
@@ -85,12 +86,14 @@ func main() {
 	h := hub.New()
 	tails := tail.NewManager(d, h)
 	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, os.Getenv("PIDUX_PI_BIN"))
+	ng := namegen.New(os.Getenv("PIDUX_PI_BIN"), os.Getenv("PIDUX_NAMEGEN_MODEL"))
 
 	web, err := fs.Sub(webFS, "webui")
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := api.New(cfg, d, h, tails, hm, web)
+	srv := api.New(cfg, d, h, tails, hm, ng, web)
+	ingest.OnNewMessage = srv.MaybeAutoName
 
 	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: srv.Handler()}
 	go func() {

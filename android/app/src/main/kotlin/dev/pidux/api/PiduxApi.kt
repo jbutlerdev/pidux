@@ -98,6 +98,14 @@ class PiduxApi(var baseUrl: String = "", var token: String = "") {
 
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
+    suspend fun renameSession(id: String, name: String): Session = call {
+        json.decodeFromString<Session>(execute(req("/api/sessions/$id/name", "{\"name\":${js(name)}}")))
+    }
+
+    suspend fun generateName(id: String): Session = call {
+        json.decodeFromString<Session>(execute(req("/api/sessions/$id/name", "{\"generate\":true}")))
+    }
+
     suspend fun deleteSession(id: String, purge: Boolean = false) = call {
         execute(req("/api/sessions/$id${if (purge) "?purge=true" else ""}", method = "DELETE"))
         Unit

@@ -20,7 +20,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
@@ -67,6 +69,9 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     var noMoreOlder by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
+    var renameOpen by remember { mutableStateOf(false) }
+    var renameText by remember { mutableStateOf("") }
+    var generating by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     // reverseLayout: index 0 is the bottom of the chat
@@ -257,6 +262,33 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                         IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, "More") }
                         DropdownMenu(menuOpen, { menuOpen = false }) {
                             DropdownMenuItem(
+                                text = { Text("Rename…") },
+                                onClick = {
+                                    menuOpen = false
+                                    renameText = session?.name ?: ""
+                                    renameOpen = true
+                                },
+                                leadingIcon = { Icon(Icons.Filled.Edit, null) }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (generating) "Generating…" else "Generate name") },
+                                enabled = !generating,
+                                onClick = {
+                                    menuOpen = false
+                                    generating = true
+                                    scope.launch {
+                                        try {
+                                            session = api.generateName(sessionId)
+                                        } catch (e: Exception) {
+                                            error = "name generation failed: ${e.message}"
+                                        }
+                                        generating = false
+                                    }
+                                },
+                                leadingIcon = { Icon(Icons.Filled.AutoAwesome, null) }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
                                 text = { Text("Abort run") },
                                 onClick = {
                                     menuOpen = false
@@ -383,6 +415,37 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 )
             }
         }
+    }
+
+    if (renameOpen) {
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            title = { Text("Rename session") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val n = renameText.trim()
+                    if (n.isNotEmpty()) {
+                        scope.launch {
+                            try {
+                                session = api.renameSession(sessionId, n)
+                                renameOpen = false
+                            } catch (e: Exception) {
+                                error = e.message
+                            }
+                        }
+                    }
+                }) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renameOpen = false }) { Text("Cancel") } },
+        )
     }
 }
 

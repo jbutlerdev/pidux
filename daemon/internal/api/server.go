@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -21,6 +22,7 @@ import (
 	"github.com/jbutler/pidux/daemon/internal/hosted"
 	"github.com/jbutler/pidux/daemon/internal/hub"
 	"github.com/jbutler/pidux/daemon/internal/ingest"
+	"github.com/jbutler/pidux/daemon/internal/namegen"
 	"github.com/jbutler/pidux/daemon/internal/tail"
 )
 
@@ -31,6 +33,7 @@ type Server struct {
 	tails  *tail.Manager
 	hosted *hosted.Manager
 	web    fs.FS
+	nameg  *namegen.Generator
 
 	extUpgrader websocket.Upgrader
 
@@ -44,8 +47,8 @@ type promptStamp struct {
 	at   time.Time
 }
 
-func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, web fs.FS) *Server {
-	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, web: web,
+func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, web fs.FS) *Server {
+	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, web: web,
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}}
 }
@@ -64,6 +67,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/sessions/{id}/messages", s.auth(s.handleMessages))
 	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
+	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
 	mux.Handle("POST /api/dirs", s.auth(s.handleMkdir))
 	mux.Handle("GET /api/fs/dirs", s.auth(s.handleListDirs))
 	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
@@ -272,6 +276,97 @@ func (s *Server) duplicatePrompt(sessionID, text string) bool {
 	s.lastPrompts[sessionID] = promptStamp{text: text, at: now}
 	return false
 }
+
+// --- naming ---
+
+// propagateName pushes the new name into pi itself when the session is live.
+func (s *Server) propagateName(id, name string) {
+	if s.hosted.IsHosted(id) {
+		_, _ = s.hosted.Command(id, map[string]any{"type": "set_session_name", "name": name}, 5*time.Second)
+		return
+	}
+	if s.hub.HasExt(id) {
+		_ = s.hub.SendToExt(id, map[string]any{"type": "set_name", "name": name})
+	}
+}
+
+func (s *Server) applyName(id, name string) {
+	_ = s.db.SetSessionName(id, name)
+	s.propagateName(id, name)
+	s.hub.Broadcast(hub.NewEvent("session", id, func() any {
+		sess, _ := s.db.GetSession(id)
+		return sess
+	}()))
+}
+
+type nameRequest struct {
+	Name     string `json:"name"`
+	Generate bool   `json:"generate"`
+}
+
+func (s *Server) handleName(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req nameRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	sess, _ := s.db.GetSession(id)
+	if sess == nil {
+		writeErr(w, 404, "session not found")
+		return
+	}
+
+	if name := strings.TrimSpace(req.Name); name != "" && !req.Generate {
+		s.applyName(id, name)
+		updated, _ := s.db.GetSession(id)
+		writeJSON(w, 200, updated)
+		return
+	}
+
+	// LLM-generated name
+	if s.nameg == nil {
+		writeErr(w, 501, "name generation not available")
+		return
+	}
+	texts, _ := s.db.UserTexts(id, 3)
+	if len(texts) == 0 {
+		writeErr(w, 422, "no user messages to name")
+		return
+	}
+	name, ok := s.nameg.Generate(r.Context(), "gen:"+id, sess.Cwd, texts)
+	if !ok || name == "" {
+		writeErr(w, 502, "name generation failed")
+		return
+	}
+	s.applyName(id, name)
+	updated, _ := s.db.GetSession(id)
+	writeJSON(w, 200, updated)
+}
+
+// MaybeAutoName generates a name for live sessions still without one as
+// soon as their first user message lands.
+func (s *Server) MaybeAutoName(sessionID, role, mode string) {
+	if role != "user" || s.nameg == nil {
+		return
+	}
+	go func() {
+		sess, err := s.db.GetSession(sessionID)
+		if err != nil || sess == nil || (sess.Name != nil && *sess.Name != "") {
+			return
+		}
+		if n, _ := s.db.CountRole(sessionID, "user"); n != 1 {
+			return // only auto-name on the very first message
+		}
+		texts, _ := s.db.UserTexts(sessionID, 3)
+		if len(texts) == 0 {
+			return
+		}
+		name, ok := s.nameg.Generate(contextBackground(), "auto:"+sessionID, sess.Cwd, texts)
+		if ok && name != "" {
+			s.applyName(sessionID, name)
+		}
+	}()
+}
+
+func contextBackground() context.Context { return context.Background() }
 
 // --- filesystem handlers ---
 

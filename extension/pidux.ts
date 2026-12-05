@@ -98,6 +98,13 @@ export default function (pi: ExtensionAPI) {
         } catch (err: any) {
           ctx.ui.notify(`pidux: prompt failed: ${err?.message ?? err}`, "error");
         }
+      } else if (msg.type === "set_name") {
+        try {
+          pi.setSessionName(String(msg.name ?? ""));
+          ctx.ui.notify(`pidux: session renamed to "${msg.name}"`, "info");
+        } catch (err: any) {
+          ctx.ui.notify(`pidux: rename failed: ${err?.message ?? err}`, "error");
+        }
       } else if (msg.type === "abort") {
         try {
           ctx.abort();

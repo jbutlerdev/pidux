@@ -90,6 +90,7 @@ websockets). JSON everywhere.
 | GET | `/api/sessions/{id}/messages?limit=&before=` | history page (chronological; `before` = rowid cursor for scrollback) |
 | POST | `/api/sessions/{id}/prompt` | `{text, deliverAs?}` — works on hosted (RPC) and attached (extension → `pi.sendUserMessage`) sessions; `deliverAs`: `steer` \| `followUp` while streaming |
 | POST | `/api/sessions/{id}/abort` | abort the current run |
+| POST | `/api/sessions/{id}/name` | `{name}` to rename, or `{generate:true}` to have the LLM name it (propagates into pi itself). Unnamed live sessions are auto-named from the first user message. Model override: `PIDUX_NAMEGEN_MODEL` |
 | POST | `/api/dirs` | `{path}` → create directory (mkdir -p, `~` expanded) |
 | GET | `/api/fs/dirs?path=` | browse directories (client directory pickers) |
 | WS | `/ws?token=` | realtime event stream |

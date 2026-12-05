@@ -126,7 +126,7 @@ async function openSession(id) {
   current = id;
   const s = sessions.find(x => x.id === id);
   $('#chat-title').textContent = (s?.name || id.slice(0,8)) + '  ·  ' + (s?.cwd || '');
-  $('#chat-status').textContent = s?.status || '';
+  $('#status-text').textContent = s?.status || '';
   const msgs = await api(`/api/sessions/${id}/messages?limit=100`);
   oldestRowid = msgs.length ? msgs[0].rowid : 0;
   renderMessages(msgs);
@@ -162,7 +162,7 @@ function connect() {
       case 'status': {
         const s = sessions.find(x => x.id === ev.session_id);
         if (s) { s.status = ev.data.status; renderSessions(); }
-        if (ev.session_id === current) $('#chat-status').textContent = ev.data.status;
+        if (ev.session_id === current) $('#status-text').textContent = ev.data.status;
         break; }
       case 'session': upsertSession(obj(ev.data)); break;
       case 'user_prompt': break; // user message arrives via `message` entry
@@ -212,4 +212,20 @@ $('#nd-go').onclick = async (e) => {
 loadSessions();
 connect();
 $('#menu-toggle').onclick = () => document.body.classList.toggle('sidebar-open');
+
+// ---------- rename / generate name ----------
+$('#rename').onclick = async () => {
+  if (!current) return;
+  const name = prompt('Session name:');
+  if (!name || !name.trim()) return;
+  try { const s = await api(`/api/sessions/${current}/name`, { method: 'POST', body: JSON.stringify({ name: name.trim() }) }); upsertSession(s); }
+  catch (e) { alert('Rename failed: ' + e.message); }
+};
+$('#gen-name').onclick = async () => {
+  if (!current) return;
+  const btn = $('#gen-name'); btn.disabled = true; btn.textContent = '…';
+  try { const s = await api(`/api/sessions/${current}/name`, { method: 'POST', body: JSON.stringify({ generate: true }) }); upsertSession(s); }
+  catch (e) { alert('Generation failed: ' + e.message); }
+  finally { btn.disabled = false; btn.textContent = '✨'; }
+};
 })();
