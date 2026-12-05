@@ -1,5 +1,9 @@
 # pidux
 
+[![CI](https://github.com/jbutlerdev/pidux/actions/workflows/ci.yml/badge.svg)](https://github.com/jbutlerdev/pidux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jbutlerdev/pidux?label=release)](https://github.com/jbutlerdev/pidux/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 **pidux** is a self-hosted daemon that turns [pi](https://github.com/earendil-works/pi)
 into a multiplayer, always-on agent hub. It tracks every pi session on the
 machine in a SQLite database, mirrors them in realtime over WebSockets, and
@@ -38,20 +42,55 @@ including full history from before pidux existed, imported at first startup.
 | `daemon/` | Go daemon (`piduxd`) — API, WS hub, tailer, RPC host manager, embedded webui |
 | `extension/pidux.ts` | pi extension for attached sessions |
 | `systemd/` | user + system service units |
-| `scripts/install.sh` | installs binary, extension, and user service |
+| `scripts/install.sh` | installs binary, extension, and user service (from a source checkout) |
 | `android/` | Kotlin / Jetpack Compose client (chat-app UX) |
+| `.github/workflows/` | CI (`ci.yml`) and release pipeline (`release.yml`) |
 
 Only two third-party Go libraries are used: `modernc.org/sqlite` (pure-Go
 SQLite, no CGo) and `gorilla/websocket`. The web UI is dependency-free
 vanilla JS.
 
+## Requirements
+
+* **[pi](https://github.com/earendil-works/pi)** installed and working on the
+  daemon host (`pi` on PATH) — pidux hosts and tails pi sessions.
+* Any Linux machine (the daemon is a single static Go binary; systemd is
+  optional but recommended). Android 8.0+ (API 26) for the mobile client.
+
 ## Install
 
+### Option A — from a release (no toolchains needed)
+
+Download the latest release
+([Releases page](https://github.com/jbutlerdev/pidux/releases/latest)) — it
+ships **two artifacts**:
+
+* `piduxd-<version>.tar.gz` — the daemon: `bin/piduxd-linux-amd64`,
+  `bin/piduxd-linux-arm64`, the systemd units (`systemd/`), and the pi
+  extension (`extension/pidux.ts`).
+* `pidux-android-<version>.apk` — the Android app; sideload it on your phone
+  (Settings → allow install from unknown sources).
+
 ```bash
-./scripts/install.sh
-# prints the webui URL with your token; daemon runs as a systemd user service
+tar xzf piduxd-<version>.tar.gz && cd piduxd-<version>
+mkdir -p ~/.local/bin ~/.pi/agent/extensions ~/.config/systemd/user
+install -m 0755 bin/piduxd-$(uname -m | sed 's/x86_64/linux-amd64/;s/aarch64/linux-arm64/') ~/.local/bin/piduxd
+install -m 0644 extension/pidux.ts ~/.pi/agent/extensions/pidux.ts
+install -m 0644 systemd/piduxd.service ~/.config/systemd/user/piduxd.service
+systemctl --user daemon-reload && systemctl --user enable --now piduxd
+
+~/.local/bin/piduxd token    # print the API token
+```
+
+Then open the webui: **`http://<host>:8790/?token=<token>`**.
+
+### Option B — from a source checkout
+
+```bash
+git clone https://github.com/jbutlerdev/pidux && cd pidux
+./scripts/install.sh          # requires Go; builds, installs extension + user service
 systemctl --user status piduxd
-piduxd token            # print the API token
+piduxd token                  # print the API token
 ```
 
 Config lives in `~/.config/pidux/config.json`
@@ -70,10 +109,45 @@ The service runs as your user, deliberately unsandboxed: hosted pi children
 need the same full access as your shell (provider keys, ssh, git, …). A
 system-wide unit is in `systemd/piduxd-system.service`.
 
+### Wiring up the Android app
+
+Install the APK, open it, and in **Settings** enter:
+
+* **Server** — `http://<daemon-host>:8790` (or `host:port`)
+* **Token** — output of `piduxd token`
+
+Then pull down on the session list to sync. You can start a new session from
+the ➕ button: pick a working directory (browse or create one), optionally set
+provider/model, and type a first prompt — the daemon spawns `pi --mode rpc`
+in that directory and streams the reply live.
+
+### The pi extension (attached sessions)
+
 The extension is installed to `~/.pi/agent/extensions/pidux.ts` and activates
 only in interactive TUI sessions. It finds the daemon via `PIDUX_URL` /
 `PIDUX_TOKEN` (defaults: `http://127.0.0.1:8790`, token from the config file).
 Use `/pidux` inside pi to check or refresh the connection.
+
+Any pi you start in a terminal then shows up in the webui/Android list
+automatically; prompts you send remotely appear in your TUI as if you typed
+them.
+
+## Using pidux
+
+* **Webui** — `http://<host>:8790/?token=<token>`: session list with live
+  status, chat view with token streaming, tool-call rendering, new-session
+  dialog with directory browser, archive/restore, prompt + steer + abort.
+* **Android** — same experience in a native chat-app UX (see below).
+* **Your own scripts** — everything the UI does is a plain REST call or a
+  WebSocket subscription (see [API](#api)).
+
+```bash
+# example: spawn an agent and watch it
+TOKEN=$(piduxd token)
+curl -s -X POST http://HOST:8790/api/sessions \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"cwd":"~/src/myproject","prompt":"summarize this repo"}'
+```
 
 ## API
 
@@ -139,12 +213,45 @@ mode, abort, history scrollback, notifications when an agent finishes
 screen with directory browser **and** create-new-directory-then-launch, plus
 server/token settings.
 
-Open `android/` in Android Studio (or `gradle :app:assembleDebug`) — deps:
-Compose, OkHttp, kotlinx-serialization, DataStore, Navigation.
+Build it yourself:
+
+```bash
+cd android
+./gradlew :app:assembleDebug            # or :app:assembleRelease
+# APK: app/build/outputs/apk/{debug,release}/app-release.apk
+```
+
+`assembleRelease` signs with the debug key by default (installable, but not
+author-verified). For a production signature, create a keystore and pass:
+
+```bash
+./gradlew :app:assembleRelease \
+  -PpiduxKeystore=/path/to/pidux.keystore \
+  -PpiduxKeystorePassword=… -PpiduxKeyAlias=… -PpiduxKeyPassword=…
+```
+
+Or set the `PIDUX_KEYSTORE_BASE64`, `PIDUX_KEYSTORE_PASSWORD`,
+`PIDUX_KEY_ALIAS`, `PIDUX_KEY_PASSWORD` repository secrets and CI will sign
+its releases with your key.
+
+Deps: Compose, OkHttp, kotlinx-serialization, DataStore, Navigation.
+
+## Releases & CI
+
+* **CI** (`.github/workflows/ci.yml`) runs on every push/PR: `go vet` +
+  `go build` for the daemon, `assembleDebug` for the app.
+* **Release** (`.github/workflows/release.yml`) runs on a tag push
+  (`git tag v1.4.0 && git push origin v1.4.0`) or manually via *Run workflow*.
+  It produces the two release artifacts described above — the daemon tarball
+  (version-stamped `piduxd version` output baked in via `-ldflags`) and the
+  release APK — and publishes them to a GitHub Release with auto-generated
+  notes.
 
 ## Development notes
 
 * `daemon`: `go build ./...` · run: `go run ./cmd/piduxd`
+* `piduxd version` prints the stamped version/commit/build date (`dev` for
+  unstamped local builds); `/api/health` reports the same.
 * The tailer is the single source of truth for message content; extensions
   only carry lifecycle events and prompt injection, so a lost extension
   connection can never corrupt the DB.

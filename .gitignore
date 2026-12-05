@@ -1,17 +1,23 @@
 # go
 daemon/piduxd
+daemon/dist/
 *.db
 *.db-wal
 *.db-shm
 
 # android
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 android/local.properties
+android/keystore.properties
+android/app/*.apk
+android/app/*.aab
 *.apk
 *.aab
 
 # misc
 .DS_Store
 .idea/
+.vscode/
