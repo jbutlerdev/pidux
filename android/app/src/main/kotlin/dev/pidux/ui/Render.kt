@@ -5,7 +5,6 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 private val json = Json { ignoreUnknownKeys = true }
@@ -16,7 +15,7 @@ fun JsonElement?.obj(): JsonObject? = this as? JsonObject
 fun roleOf(entry: JsonElement?): String =
     entry.obj()?.get("message")?.obj()?.get("role")?.jsonPrimitive?.contentOrNull ?: ""
 
-/** Extract plain text from a raw session entry element. */
+/** Extract plain text from a raw session entry element (tool calls excluded — see toolCallsOf). */
 fun textOf(entry: JsonElement?): String = extractText(entry.obj())
 
 fun extractText(entry: JsonObject?): String {
@@ -28,7 +27,6 @@ fun extractText(entry: JsonObject?): String {
                 when (o["type"]?.jsonPrimitive?.contentOrNull) {
                     "text" -> o["text"]?.jsonPrimitive?.contentOrNull ?: ""
                     "thinking" -> ""
-                    "toolCall", "toolUse" -> "⟨tool:${o["name"]?.jsonPrimitive?.contentOrNull ?: "?"}⟩"
                     "image" -> "⟨image⟩"
                     else -> ""
                 }
@@ -39,6 +37,44 @@ fun extractText(entry: JsonObject?): String {
     }
 }
 
+data class ToolCall(val name: String, val args: String)
+
+/** Tool calls made by an assistant message. */
+fun toolCallsOf(entry: JsonElement?): List<ToolCall> {
+    val content = entry.obj()?.get("message")?.obj()?.get("content") ?: return emptyList()
+    if (content !is JsonArray) return emptyList()
+    val out = mutableListOf<ToolCall>()
+    for (el in content) {
+        val o = el.obj() ?: continue
+        val t = o["type"]?.jsonPrimitive?.contentOrNull
+        if (t == "toolCall" || t == "toolUse") {
+            val name = o["name"]?.jsonPrimitive?.contentOrNull ?: "?"
+            val args = (o["arguments"] ?: o["input"])?.toString() ?: ""
+            out.add(ToolCall(name, prettifyArgs(args)))
+        }
+    }
+    return out
+}
+
+/** Compact one-line-ish rendering of tool call arguments. */
+fun prettifyArgs(argsJson: String): String {
+    return try {
+        val o = json.parseToJsonElement(argsJson).obj()
+        if (o == null) argsJson
+        else o.entries.joinToString(" ") { (k, v) ->
+            val s = v.jsonPrimitive.contentOrNull
+                ?: v.toString()
+            "$k=${s.take(240)}"
+        }
+    } catch (_: Exception) {
+        argsJson
+    }
+}
+
 /** Tool name for toolResult entries. */
 fun toolNameOf(entry: JsonElement?): String =
     entry.obj()?.get("message")?.obj()?.get("toolName")?.jsonPrimitive?.contentOrNull ?: ""
+
+/** Whether a toolResult entry is an error. */
+fun isErrorOf(entry: JsonElement?): Boolean =
+    entry.obj()?.get("message")?.obj()?.get("isError")?.jsonPrimitive?.contentOrNull == "true"

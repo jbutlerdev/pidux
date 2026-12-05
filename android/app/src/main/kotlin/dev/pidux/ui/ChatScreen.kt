@@ -1,26 +1,34 @@
 package dev.pidux.ui
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -31,7 +39,6 @@ import dev.pidux.repo.PiduxRepo
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,14 +52,21 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     val seen = remember { mutableSetOf<String>() }
     var streaming by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf("") }
-    var loadingOlder by remember { mutableStateOf(false) }
     var sending by remember { mutableStateOf(false) }
+    var loadingOlder by remember { mutableStateOf(false) }
     var oldestRowid by remember { mutableStateOf(0L) }
     var noMoreOlder by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
+    // reverseLayout: index 0 is the bottom of the chat
+    val nearBottom by remember {
+        derivedStateOf {
+            listState.firstVisibleItemIndex <= 1 &&
+                (listState.layoutInfo.visibleItemsInfo.firstOrNull()?.offset ?: 0) >= -200
+        }
+    }
 
     suspend fun loadInitial() {
         try {
@@ -62,12 +76,18 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
             for (m in page) if (seen.add(m.entryId)) messages.add(m)
             oldestRowid = page.firstOrNull()?.rowid ?: 0
             noMoreOlder = page.size < 100
+            listState.scrollToItem(0)
         } catch (e: Exception) {
             error = e.message
         }
     }
 
     LaunchedEffect(sessionId) { loadInitial() }
+
+    // follow the conversation tail as content arrives
+    LaunchedEffect(messages.size, streaming) {
+        if (nearBottom) listState.animateScrollToItem(0)
+    }
 
     // realtime events for this session
     LaunchedEffect(sessionId) {
@@ -94,18 +114,16 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                     }
                 }
                 "delta" -> {
-                    val t = (ev.data as? kotlinx.serialization.json.JsonObject)
-                        ?.get("text")?.jsonPrimitive?.contentOrNull ?: ""
-                    streaming = (streaming ?: "") + t
+                    val t = (ev.data as? JsonObject)?.get("text")?.jsonPrimitive?.contentOrNull ?: ""
+                    streaming = ((streaming ?: "") + t)
                 }
                 "status" -> {
-                    val st = (ev.data as? kotlinx.serialization.json.JsonObject)
-                        ?.get("status")?.jsonPrimitive?.contentOrNull
+                    val st = (ev.data as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
                     session = session?.copy(status = st ?: session!!.status)
                 }
                 "agent_settled" -> streaming = null
                 "session" -> {
-                    (ev.data as? kotlinx.serialization.json.JsonObject)?.let {
+                    (ev.data as? JsonObject)?.let {
                         session = api.json.decodeFromJsonElement(Session.serializer(), it)
                     }
                 }
@@ -113,7 +131,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
         }
     }
 
-    // load older messages when scrolled to the bottom (reverseLayout: bottom = end)
+    // load older messages when scrolled to the end (reverseLayout: end = oldest)
     LaunchedEffect(listState) {
         snapshotFlow {
             val info = listState.layoutInfo
@@ -124,8 +142,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 loadingOlder = true
                 try {
                     val page = api.messages(sessionId, limit = 100, before = oldestRowid)
-                    var added = 0
-                    for (m in page) if (seen.add(m.entryId)) { messages.add(m); added++ }
+                    for (m in page) if (seen.add(m.entryId)) messages.add(m)
                     oldestRowid = page.firstOrNull()?.rowid ?: oldestRowid
                     if (page.size < 100) noMoreOlder = true
                 } catch (_: Exception) {
@@ -153,16 +170,19 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            listOfNotNull(
-                                session?.status,
-                                session?.model,
-                                session?.cwd?.substringAfterLast('/')?.ifBlank { session!!.cwd }
-                            ).joinToString(" · "),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (live) WorkingDots(color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                listOfNotNull(
+                                    if (live) "working…" else session?.status,
+                                    session?.model,
+                                    session?.cwd?.substringAfterLast('/')?.ifBlank { session!!.cwd }
+                                ).joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -172,7 +192,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                         }
                     }
                     Box {
-                        IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.Close, "More") }
+                        IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, "More") }
                         DropdownMenu(menuOpen, { menuOpen = false }) {
                             DropdownMenuItem(
                                 text = { Text("Abort run") },
@@ -206,22 +226,23 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 modifier = Modifier.weight(1f).fillMaxWidth()
                     .background(MaterialTheme.colorScheme.surface),
                 contentPadding = PaddingValues(12.dp),
-                verticalArrangement = Arrangement.Top,
             ) {
-                if (loadingOlder) item { CenterHint("Loading older…") }
-                if (noMoreOlder && messages.isNotEmpty()) item { CenterHint("Beginning of session") }
+                // declared first = rendered lowest (bottom) in reverseLayout
+                if (live && streaming == null) item(key = "working") { WorkingBubble() }
                 streaming?.let { s ->
-                    item(key = "stream") { Bubble("assistant", s, streaming = true) }
+                    item(key = "stream") { Bubble(role = "assistant", text = s, streaming = true) }
                 }
                 items(messages.asReversed(), key = { it.entryId }) { m ->
                     when (m.role) {
                         "toolResult" -> ToolBubble(m)
                         "custom", "model_change", "thinking_level_change" ->
                             CenterHint(m.text.ifBlank { m.role })
-                        else -> Bubble(m.role, m.text)
+                        else -> Bubble(role = m.role, text = m.text, entry = m.entry)
                     }
                 }
-                if (messages.isEmpty() && streaming == null) item {
+                if (loadingOlder) item { CenterHint("Loading older…") }
+                if (noMoreOlder && messages.isNotEmpty()) item { CenterHint("Beginning of session") }
+                if (messages.isEmpty() && streaming == null && !live) item {
                     CenterHint(if (error != null) "Error: $error" else "No messages yet — send one below")
                 }
             }
@@ -235,12 +256,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                     value = input,
                     onValueChange = { input = it },
                     modifier = Modifier.weight(1f).onFocusEvent { state ->
-                        if (state.hasFocus) {
-                            val info = listState.layoutInfo
-                            val nearBottom = info.totalItemsCount <= 10 ||
-                                info.visibleItemsInfo.any { it.index >= info.totalItemsCount - 10 }
-                            if (nearBottom) scope.launch { listState.animateScrollToItem(0) }
-                        }
+                        if (state.hasFocus && nearBottom) scope.launch { listState.animateScrollToItem(0) }
                     },
                     placeholder = {
                         Text(if (live) "Steer the agent…" else "Message…", maxLines = 1)
@@ -284,14 +300,18 @@ private fun CenterHint(text: String) {
         Text(
             text, style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.outline,
-            fontStyle = if (text.startsWith("⟨")) FontStyle.Normal else FontStyle.Italic
+            fontStyle = FontStyle.Italic
         )
     }
 }
 
+/** Assistant/user bubble. Tool calls (if any) render as chips inside the assistant bubble. */
 @Composable
-private fun Bubble(role: String, text: String, streaming: Boolean = false) {
-    if (text.isBlank() && !streaming) return
+private fun Bubble(role: String, text: String, streaming: Boolean = false,
+                   entry: kotlinx.serialization.json.JsonElement? = null) {
+    val shown = text.trim()
+    val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
+    if (shown.isBlank() && !streaming && calls.isEmpty()) return
     val user = role == "user"
     Row(
         Modifier.fillMaxWidth().padding(vertical = 3.dp),
@@ -307,21 +327,23 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false) {
                 bottomStart = if (user) 18.dp else 4.dp,
                 bottomEnd = if (user) 4.dp else 18.dp,
             ),
-            modifier = Modifier.widthIn(max = 320.dp),
+            modifier = Modifier.widthIn(max = 340.dp),
         ) {
-            Column(Modifier.padding(12.dp)) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 if (!user) {
                     Text(
                         role,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        lineHeight = MaterialTheme.typography.labelSmall.lineHeight,
                     )
-                    Spacer(Modifier.height(2.dp))
                 }
-                Text(text.ifBlank { "…" }, style = MaterialTheme.typography.bodyMedium)
+                if (shown.isNotBlank()) {
+                    Text(shown, style = MaterialTheme.typography.bodyMedium)
+                }
+                calls.forEach { ToolCallChip(it) }
                 if (streaming) {
-                    Spacer(Modifier.height(4.dp))
                     Text("▍", color = MaterialTheme.colorScheme.primary)
                 }
             }
@@ -329,35 +351,172 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false) {
     }
 }
 
+/** Compact chip for a tool call made by the assistant; expands to show arguments. */
+@Composable
+private fun ToolCallChip(call: ToolCall) {
+    var expanded by remember(call.name + call.args.take(32)) { mutableStateOf(false) }
+    Surface(
+        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp)
+            .clickable { expanded = !expanded },
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 5.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Filled.Build, null,
+                    modifier = Modifier.size(13.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    call.name,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.width(6.dp))
+                if (!expanded) {
+                    Text(
+                        call.args.replace('\n', ' '),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                } else {
+                    Text("args ▾", style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.outline)
+                }
+            }
+            if (expanded && call.args.isNotBlank()) {
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    call.args,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** Collapsible tool-result bubble with error state. */
 @Composable
 private fun ToolBubble(m: ChatMessage) {
     var expanded by remember(m.entryId) { mutableStateOf(false) }
     val name = toolNameOf(m.entry).ifBlank { "tool" }
+    val failed = isErrorOf(m.entry)
+    val preview = m.text.trim().lineSequence().firstOrNull()?.take(80) ?: ""
     Row(
         Modifier.fillMaxWidth().padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.Start
     ) {
         Surface(
-            color = Color(0x11888888),
+            color = if (failed) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
-                .widthIn(max = 340.dp)
+                .widthIn(max = 360.dp)
+                .border(
+                    width = if (failed) 1.dp else 0.dp,
+                    color = if (failed) MaterialTheme.colorScheme.error.copy(alpha = 0.6f) else Color.Transparent,
+                    shape = RoundedCornerShape(12.dp),
+                )
                 .clickable { expanded = !expanded },
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                Text(
-                    "⚙ $name${if (expanded) " ▾" else " ▸"}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.outline
-                )
-                if (expanded) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        m.text.take(4000),
+                        "⚙ $name",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = if (failed) FontWeight.Bold else FontWeight.Normal,
+                        color = if (failed) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.outline
+                    )
+                    if (!expanded && preview.isNotBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            preview,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (expanded) "▾" else "▸",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+                if (expanded) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        m.text.trim().take(4000).ifBlank { "(no output)" },
                         style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
+        }
+    }
+}
+
+/** "Agent is working" bubble with animated dots. */
+@Composable
+private fun WorkingBubble() {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp),
+        ) {
+            Row(
+                Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                WorkingDots(color = MaterialTheme.colorScheme.primary, size = 7.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "working…",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkingDots(color: Color, size: androidx.compose.ui.unit.Dp = 5.dp) {
+    val transition = rememberInfiniteTransition(label = "dots")
+    Row(verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(end = 4.dp)) {
+        repeat(3) { i ->
+            val alpha by transition.animateFloat(
+                initialValue = 0.25f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(500, i * 180, androidx.compose.animation.core.EaseInOut),
+                    repeatMode = RepeatMode.Reverse,
+                ),
+                label = "dot$i",
+            )
+            Box(
+                Modifier
+                    .padding(horizontal = 1.5.dp)
+                    .size(size)
+                    .clip(CircleShape)
+                    .background(color.copy(alpha = alpha))
+            )
         }
     }
 }

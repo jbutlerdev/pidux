@@ -61,7 +61,7 @@ function textOf(msg) {
   const c = msg.content;
   if (typeof c === 'string') return c;
   if (!Array.isArray(c)) return '';
-  return c.filter(b => b.type === 'text').map(b => b.text).join('\n');
+  return c.filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
 }
 function appendEntry(entry) {
   const el = document.createElement('div');
