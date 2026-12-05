@@ -20,10 +20,27 @@ android {
         versionName = "1.3"
     }
 
+    signingConfigs {
+        // Production signing is optional: pass -PpiduxKeystore=<path>
+        // -PpiduxKeystorePassword=... -PpiduxKeyAlias=... -PpiduxKeyPassword=...
+        // (CI wires these from repository secrets). Without them the release
+        // APK is signed with the debug key so it stays installable.
+        val ks = providers.gradleProperty("piduxKeystore").orNull
+        if (ks != null) {
+            create("release") {
+                storeFile = file(ks)
+                storePassword = providers.gradleProperty("piduxKeystorePassword").get()
+                keyAlias = providers.gradleProperty("piduxKeyAlias").get()
+                keyPassword = providers.gradleProperty("piduxKeyPassword").get()
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }
     }
     compileOptions {
