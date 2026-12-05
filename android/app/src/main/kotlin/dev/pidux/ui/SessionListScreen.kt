@@ -28,12 +28,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import dev.pidux.api.Session
 import dev.pidux.repo.PiduxRepo
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit) {
+fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit) {
     val sessions by PiduxRepo.sessions.collectAsState()
     val archived by PiduxRepo.archivedSessions.collectAsState()
     var showArchived by remember { mutableStateOf(false) }
@@ -41,17 +43,25 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     val selected = remember { mutableStateListOf<String>() }
     val connected by PiduxRepo.connected.collectAsState()
     val previews by PiduxRepo.previews.collectAsState()
+    val configs by PiduxRepo.serverConfigs.collectAsState()
+    val connStates by PiduxRepo.connStates.collectAsState()
+    var serverFilter by remember { mutableStateOf<Set<String>?>(null) } // null = all servers
 
     // keep the list fresh even if the websocket is down
     LaunchedEffect(Unit) {
         PiduxRepo.ensureConnected()
         while (true) {
-            PiduxRepo.refreshSessions()
+            PiduxRepo.refreshAll()
             delay(5000)
         }
     }
 
-    val shown = if (showArchived) archived else sessions
+    val activeServers = configs.filter { it.usable }
+    val multi = activeServers.size > 1
+    val allShown = if (showArchived) archived else sessions
+    val filter = serverFilter
+    val shown = allShown.filter { filter == null || it.serverId in filter }
+    val onlineCount = activeServers.count { connStates[it.id] == true }
     val updateInfo by PiduxRepo.updateInfo.collectAsState()
     Scaffold(
         topBar = {
@@ -68,10 +78,14 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
                         IconButton(onClick = {
                             val ids = selected.toList()
                             val to = !showArchived
+                            val owner = allShown.associate { it.id to it.serverId }
                             scope.launch {
-                                runCatching { PiduxRepo.api.bulkArchive(ids, to) }
+                                ids.groupBy { owner[it] ?: "" }.forEach { (sid, group) ->
+                                    if (sid.isNotEmpty())
+                                        runCatching { PiduxRepo.apiFor(sid).bulkArchive(group, to) }
+                                }
                                 selected.clear()
-                                PiduxRepo.refreshSessions()
+                                PiduxRepo.refreshAll()
                             }
                         }) {
                             Icon(Icons.Filled.VisibilityOff, if (showArchived) "Unarchive" else "Archive",
@@ -83,6 +97,11 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
                     } else {
                         if (!connected) {
                             Text("offline", color = MaterialTheme.colorScheme.error,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(end = 8.dp))
+                        } else if (multi && onlineCount < activeServers.size) {
+                            Text("$onlineCount/${activeServers.size} online",
+                                color = MaterialTheme.colorScheme.error,
                                 style = MaterialTheme.typography.labelMedium,
                                 modifier = Modifier.padding(end = 8.dp))
                         }
@@ -100,6 +119,42 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
     ) { pad ->
         val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
         Column(Modifier.fillMaxSize().padding(pad)) {
+        if (multi && selected.isEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = serverFilter == null,
+                    onClick = { serverFilter = null },
+                    label = { Text("all", style = MaterialTheme.typography.labelMedium) },
+                )
+                activeServers.forEach { c ->
+                    val on = serverFilter?.contains(c.id) == true
+                    FilterChip(
+                        selected = on,
+                        onClick = {
+                            serverFilter = if (on) (serverFilter?.minus(c.id))
+                                           else (serverFilter ?: emptySet()) + c.id
+                            if (serverFilter?.isEmpty() == true) serverFilter = null
+                        },
+                        label = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (connStates[c.id] == true) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(7.dp),
+                                ) {}
+                                Spacer(Modifier.width(5.dp))
+                                Text(c.shortName, style = MaterialTheme.typography.labelMedium)
+                            }
+                        },
+                    )
+                }
+            }
+        }
         updateInfo?.takeIf { it.available }?.let { u ->
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
@@ -138,8 +193,8 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
                         confirmValueChange = { v ->
                             if (v != SwipeToDismissBoxValue.Settled) {
                                 scope.launch {
-                                    runCatching { PiduxRepo.api.archive(s.id, !s.archived) }
-                                    PiduxRepo.refreshSessions()
+                                    runCatching { PiduxRepo.apiFor(s.serverId).archive(s.id, !s.archived) }
+                                    PiduxRepo.refreshAll()
                                 }
                             }
                             false // always snap back; the list itself updates
@@ -166,13 +221,16 @@ fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: (
                         Box {
                             ConversationRow(
                                 s,
-                                previews[s.id] ?: s.cwd,
+                                (previews[s.id] ?: s.cwd) +
+                                    if (multi && s.serverId.isNotBlank())
+                                        "  ·  ${configs.firstOrNull { it.id == s.serverId }?.shortName ?: "?"}"
+                                    else "",
                                 unread = false,
                                 isSelected = selected.contains(s.id),
                                 onClick = {
                                     if (selected.isNotEmpty()) {
                                         if (!selected.remove(s.id)) selected.add(s.id)
-                                    } else onOpen(s.id)
+                                    } else onOpen(s.serverId, s.id)
                                 },
                                 onLongClick = { if (selected.isEmpty()) selected.add(s.id) },
                             )

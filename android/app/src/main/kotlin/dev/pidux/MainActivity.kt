@@ -20,6 +20,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.datastore.preferences.core.edit
 import dev.pidux.repo.PiduxRepo
+import dev.pidux.repo.ServerConfig
+import dev.pidux.repo.decodeServers
+import dev.pidux.repo.newServerConfig
+import dev.pidux.repo.persistServers
 import dev.pidux.ui.ChatScreen
 import dev.pidux.ui.NewSessionScreen
 import dev.pidux.ui.SessionListScreen
@@ -55,12 +59,20 @@ class MainActivity : ComponentActivity() {
 
                 LaunchedEffect(Unit) {
                     val prefs = dataStore.data.first()
-                    val server = prefs[KEY_SERVER] ?: ""
-                    val token = prefs[KEY_TOKEN] ?: ""
-                    PiduxRepo.configure(server, token)
+                    var servers = decodeServers(prefs[KEY_SERVERS])
+                    if (servers.isEmpty()) {
+                        // migrate single-server config
+                        val server = prefs[KEY_SERVER] ?: ""
+                        val token = prefs[KEY_TOKEN] ?: ""
+                        if (server.isNotBlank() && token.isNotBlank()) {
+                            servers = listOf(newServerConfig(server, token))
+                            persistServers(this@MainActivity, servers)
+                        }
+                    }
+                    PiduxRepo.configure(servers)
                     PiduxRepo.updateChannel = prefs[KEY_CHANNEL] ?: "releases"
                     PiduxRepo.setMdDefault(prefs[KEY_MD] ?: true)
-                    configured = server.isNotBlank() && token.isNotBlank()
+                    configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")
                     if (configured == true) startService(Intent(this@MainActivity, PiduxService::class.java))
                 }
@@ -78,35 +90,38 @@ class MainActivity : ComponentActivity() {
 
                 when (configured) {
                     null -> Unit // splash gap
-                    false -> SettingsScreen(onSave = { server, token ->
+                    false -> SettingsScreen(onSave = { servers ->
                         scope.launch {
-                            dataStore.edit {
-                                it[KEY_SERVER] = server
-                                it[KEY_TOKEN] = token
-                            }
-                            PiduxRepo.configure(server, token)
-                            configured = true
-                            startService(Intent(this@MainActivity, PiduxService::class.java))
+                            persistServers(this@MainActivity, servers)
+                            PiduxRepo.configure(servers)
+                            PiduxRepo.start()
+                            configured = servers.any { it.usable }
+                            if (configured == true) startService(Intent(this@MainActivity, PiduxService::class.java))
                         }
                     })
                     else -> {
                         val nav = rememberNavController()
                         LaunchedEffect(startAt) {
                             startAt?.let {
-                                nav.navigate("chat/$it")
+                                // "serverId/sessionId" (legacy bare session id = first server)
+                                val (sid, id) = if (it.contains('/'))
+                                    it.substringBefore('/') to it.substringAfter('/')
+                                else (PiduxRepo.serverConfigs.value.firstOrNull()?.id ?: "") to it
+                                nav.navigate("chat/$sid/$id")
                                 startAt = null
                             }
                         }
                         NavHost(nav, startDestination = "list") {
                             composable("list") {
                                 SessionListScreen(
-                                    onOpen = { nav.navigate("chat/$it") },
+                                    onOpen = { sid, id -> nav.navigate("chat/$sid/$id") },
                                     onNew = { nav.navigate("new") },
                                     onSettings = { nav.navigate("settings") },
                                 )
                             }
-                            composable("chat/{id}") { entry ->
+                            composable("chat/{sid}/{id}") { entry ->
                                 ChatScreen(
+                                    serverId = entry.arguments?.getString("sid") ?: "",
                                     sessionId = entry.arguments?.getString("id") ?: "",
                                     onBack = { nav.popBackStack() },
                                 )
@@ -114,23 +129,17 @@ class MainActivity : ComponentActivity() {
                             composable("new") {
                                 NewSessionScreen(
                                     onBack = { nav.popBackStack() },
-                                    onCreated = { id ->
+                                    onCreated = { sid, id ->
                                         nav.popBackStack()
-                                        nav.navigate("chat/$id")
+                                        nav.navigate("chat/$sid/$id")
                                     },
                                 )
                             }
                             composable("settings") {
-                                SettingsScreen(onSave = { server, token ->
+                                SettingsScreen(onSave = { servers ->
                                     scope.launch {
-                                        dataStore.edit {
-                                            it[KEY_SERVER] = server
-                                            it[KEY_TOKEN] = token
-                                        }
-                                        PiduxRepo.configure(server, token)
-                                        PiduxRepo.stop()
-                                        PiduxRepo.start()
-                                        nav.popBackStack()
+                                        persistServers(this@MainActivity, servers)
+                                        PiduxRepo.configure(servers)
                                     }
                                 }, onBack = { nav.popBackStack() })
                             }

@@ -59,14 +59,18 @@ class PiduxService : Service() {
             this, session.id.hashCode(),
             Intent(this, MainActivity::class.java).apply {
                 action = Intent.ACTION_VIEW
-                putExtra("open_session", session.id)
+                putExtra("open_session", "${session.serverId}/${session.id}")
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, PiduxApp.CHANNEL_SESSIONS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(session.title)
+            .setContentTitle(
+                if (PiduxRepo.serverConfigs.value.count { it.usable } > 1 && session.serverId.isNotBlank())
+                    "${session.title} @ ${PiduxRepo.serverConfigs.value.firstOrNull { it.id == session.serverId }?.shortName ?: "?"}"
+                else session.title
+            )
             .setContentText(preview.replace('\n', ' ').take(120))
             .setStyle(NotificationCompat.BigTextStyle().bigText(preview))
             .setContentIntent(pi)

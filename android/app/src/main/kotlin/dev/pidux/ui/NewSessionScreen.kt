@@ -1,6 +1,8 @@
 package dev.pidux.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,9 +21,12 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun NewSessionScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
-    val api = PiduxRepo.api
+fun NewSessionScreen(onBack: () -> Unit, onCreated: (serverId: String, id: String) -> Unit) {
     val scope = rememberCoroutineScope()
+    val configs by PiduxRepo.serverConfigs.collectAsState()
+    val active = configs.filter { it.usable }
+    var sid by remember { mutableStateOf(active.firstOrNull()?.id ?: "") }
+    val api = PiduxRepo.apiFor(sid)
 
     var cwd by remember { mutableStateOf(System.getProperty("user.home") ?: "") }
     var newDir by remember { mutableStateOf("") }
@@ -46,6 +51,22 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
             Modifier.fillMaxSize().padding(pad).padding(16.dp).imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            if (active.size > 1) {
+                Text("Server", style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(
+                    Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    active.forEach { c ->
+                        FilterChip(
+                            selected = sid == c.id,
+                            onClick = { sid = c.id },
+                            label = { Text(c.shortName) },
+                        )
+                    }
+                }
+            }
             OutlinedTextField(
                 value = cwd, onValueChange = { cwd = it },
                 label = { Text("Directory") },
@@ -96,7 +117,7 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
                                 model.trim().ifBlank { null },
                                 prompt.trim().ifBlank { null },
                             )
-                            onCreated(s.id)
+                            onCreated(sid, s.id)
                         } catch (e: Exception) {
                             error = e.message ?: "create failed"
                             busy = false
@@ -114,6 +135,7 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
 
     if (browse) {
         DirPickerDialog(
+            api = api,
             onDismiss = { browse = false },
             onPick = { dir -> cwd = dir; browse = false },
         )
@@ -121,8 +143,7 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (String) -> Unit) {
 }
 
 @Composable
-private fun DirPickerDialog(onDismiss: () -> Unit, onPick: (String) -> Unit) {
-    val api = PiduxRepo.api
+private fun DirPickerDialog(api: dev.pidux.api.PiduxApi, onDismiss: () -> Unit, onPick: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val stack = remember { mutableStateListOf(System.getProperty("user.home") ?: "/") }
     var dirs by remember { mutableStateOf<List<dev.pidux.api.DirEntry>>(emptyList()) }

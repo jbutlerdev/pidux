@@ -1,34 +1,55 @@
 package dev.pidux.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.foundation.clickable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import dev.pidux.KEY_CHANNEL
-import dev.pidux.dataStore
-import androidx.datastore.preferences.core.edit
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
-import androidx.compose.material.icons.Icons
+import androidx.datastore.preferences.core.edit
 import dev.pidux.BuildConfig
+import dev.pidux.KEY_CHANNEL
+import dev.pidux.KEY_MD
+import dev.pidux.dataStore
+import dev.pidux.api.PiduxApi
 import dev.pidux.repo.PiduxRepo
+import dev.pidux.repo.ServerConfig
+import dev.pidux.repo.newServerConfig
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    onSave: (server: String, token: String) -> Unit,
+    onSave: (servers: List<ServerConfig>) -> Unit,
     onBack: (() -> Unit)? = null,
 ) {
-    var server by remember { mutableStateOf(PiduxRepo.api.baseUrl) }
-    var token by remember { mutableStateOf(PiduxRepo.api.token) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var testing by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+
+    val configs by PiduxRepo.serverConfigs.collectAsState()
+    val connStates by PiduxRepo.connStates.collectAsState()
+
+    // onboarding (no back button) edits a single fresh server inline
+    var obServer by remember { mutableStateOf("") }
+    var obToken by remember { mutableStateOf("") }
+    var obStatus by remember { mutableStateOf<String?>(null) }
+    var obTesting by remember { mutableStateOf(false) }
+
+    // management: dialog editing a server (null = closed)
+    var editing by remember { mutableStateOf<ServerConfig?>(null) }
+    var isNew by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -42,68 +63,113 @@ fun SettingsScreen(
         }
     ) { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).padding(24.dp).imePadding(),
+            Modifier.fillMaxSize().padding(pad).padding(24.dp).imePadding()
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             if (onBack == null) {
+                // ---------------- first-run connect ----------------
                 Text("Connect to pidux", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    "Enter the address of your pidux daemon and its access token " +
-                        "(shown by `piduxd token` or in ~/.config/pidux/config.json).",
+                    "Add your first pidux daemon. Access token: `piduxd token` or " +
+                        "~/.config/pidux/config.json.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-            }
-            OutlinedTextField(
-                value = server, onValueChange = { server = it },
-                label = { Text("Server (host:port or http://…)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedTextField(
-                value = token, onValueChange = { token = it },
-                label = { Text("Token") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
-            )
-            status?.let {
-                Text(it, color = MaterialTheme.colorScheme.primary,
-                    style = MaterialTheme.typography.labelMedium)
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedButton(onClick = {
-                    testing = true; status = "testing…"
-                    scope.launch {
-                        PiduxRepo.api.baseUrl = server
-                        PiduxRepo.api.token = token
-                        status = if (PiduxRepo.api.health()) "connected ✓" else "unreachable ✗"
-                        testing = false
-                    }
-                }, enabled = !testing) { Text("Test") }
-                Button(onClick = { onSave(server.trim(), token.trim()) }) { Text("Save") }
+                OutlinedTextField(
+                    value = obServer, onValueChange = { obServer = it },
+                    label = { Text("Server (host:port or http://…)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = obToken, onValueChange = { obToken = it },
+                    label = { Text("Token") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                obStatus?.let {
+                    Text(it, color = MaterialTheme.colorScheme.primary,
+                        style = MaterialTheme.typography.labelMedium)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(onClick = {
+                        obTesting = true; obStatus = "testing…"
+                        scope.launch {
+                            obStatus = if (PiduxApi(obServer.trim(), obToken.trim()).health())
+                                "connected ✓" else "unreachable ✗"
+                            obTesting = false
+                        }
+                    }, enabled = !obTesting) { Text("Test") }
+                    Button(onClick = {
+                        val cfg = newServerConfig(obServer.trim(), obToken.trim())
+                        onSave(listOf(cfg))
+                    }) { Text("Save") }
+                }
+            } else {
+                // ---------------- server manager ----------------
+                Text("Servers", style = MaterialTheme.typography.titleMedium)
+                if (configs.isEmpty()) {
+                    Text("No servers yet — add one.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                configs.forEach { cfg ->
+                    ListItem(
+                        headlineContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val online = connStates[cfg.id] == true
+                                val dot = when {
+                                    !cfg.enabled -> MaterialTheme.colorScheme.outlineVariant
+                                    online -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.error
+                                }
+                                Surface(
+                                    shape = androidx.compose.foundation.shape.CircleShape,
+                                    color = dot,
+                                    modifier = Modifier.size(9.dp),
+                                ) {}
+                                Spacer(Modifier.width(8.dp))
+                                Text(cfg.shortName, style = MaterialTheme.typography.bodyLarge)
+                            }
+                        },
+                        supportingContent = {
+                            Text(cfg.baseUrl, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        },
+                        trailingContent = {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { editing = cfg; isNew = false }) {
+                                    Icon(Icons.Filled.Edit, "Edit")
+                                }
+                                Switch(
+                                    checked = cfg.enabled,
+                                    onCheckedChange = { on ->
+                                        onSave(configs.map {
+                                            if (it.id == cfg.id) it.copy(enabled = on) else it
+                                        })
+                                    }
+                                )
+                            }
+                        },
+                        modifier = Modifier.clickable { editing = cfg; isNew = false },
+                    )
+                    HorizontalDivider()
+                }
+                OutlinedButton(
+                    onClick = { editing = newServerConfig("", "", existing = configs); isNew = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Filled.Add, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Add server")
+                }
             }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(8.dp))
             HorizontalDivider()
             Spacer(Modifier.height(8.dp))
-            Text(
-                "pidux v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · " +
-                    "git ${BuildConfig.GIT_HASH} · built ${BuildConfig.BUILD_TIME}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline
-            )
-            Text(
-                "server: ${PiduxRepo.api.baseUrl.ifBlank { "—" }} · " +
-                    "ws: ${if (PiduxRepo.connected.value) "connected" else "offline"}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.outline
-            )
 
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider()
-            Spacer(Modifier.height(8.dp))
-
-            // --- updates ---
+            // ---------------- updates ----------------
             val info by PiduxRepo.updateInfo.collectAsState()
-            val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
             Text("Updates", style = MaterialTheme.typography.titleMedium)
             Text(
                 "Track tagged releases, or every new build from main.",
@@ -153,6 +219,101 @@ fun SettingsScreen(
                     )
                 }
             }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "pidux v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · " +
+                    "git ${BuildConfig.GIT_HASH} · built ${BuildConfig.BUILD_TIME}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline
+            )
+            Text(
+                "servers: ${configs.count { it.usable }} · " +
+                    "ws: ${configs.count { connStates[it.id] == true }} connected",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline
+            )
         }
+    }
+
+    // ---------------- server edit dialog ----------------
+    editing?.let { target ->
+        var name by remember(target.id) { mutableStateOf(target.name) }
+        var server by remember(target.id) { mutableStateOf(target.baseUrl) }
+        var token by remember(target.id) { mutableStateOf(target.token) }
+        var status by remember(target.id) { mutableStateOf<String?>(null) }
+        var testing by remember(target.id) { mutableStateOf(false) }
+
+        AlertDialog(
+            onDismissRequest = { editing = null },
+            title = { Text(if (isNew) "Add server" else "Edit server") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = name, onValueChange = { name = it },
+                        label = { Text("Label (optional)") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = server, onValueChange = { server = it },
+                        label = { Text("Server (host:port or http://…)") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = token, onValueChange = { token = it },
+                        label = { Text("Token") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    )
+                    status?.let {
+                        Text(it, style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = {
+                            testing = true; status = "testing…"
+                            scope.launch {
+                                status = if (PiduxApi(server.trim(), token.trim()).health())
+                                    "connected ✓" else "unreachable ✗"
+                                testing = false
+                            }
+                        }, enabled = !testing) { Text("Test") }
+                        if (!isNew) {
+                            OutlinedButton(onClick = {
+                                onSave(configs.filterNot { it.id == target.id })
+                                editing = null
+                            }) {
+                                Icon(Icons.Filled.Delete, null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Delete")
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val trimmed = server.trim()
+                    val updated = if (isNew) {
+                        configs + newServerConfig(trimmed, token.trim(), name.trim(), configs)
+                    } else {
+                        // keep the id (identity) stable when host didn't change
+                        val id = if (trimmed == target.baseUrl) target.id
+                                 else newServerConfig(trimmed, token.trim(), existing = configs).id
+                        configs.map {
+                            if (it.id == target.id)
+                                it.copy(id = id, name = name.trim(), baseUrl = trimmed, token = token.trim())
+                            else it
+                        }
+                    }
+                    onSave(updated)
+                    editing = null
+                }) { Text(if (isNew) "Add" else "Save") }
+            },
+            dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
     }
 }

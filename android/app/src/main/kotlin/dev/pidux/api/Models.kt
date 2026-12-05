@@ -19,6 +19,8 @@ data class Session(
     @SerialName("last_active_at") val lastActiveAt: String = "",
     @SerialName("message_count") val messageCount: Int = 0,
     val archived: Boolean = false,
+    /** which upstream daemon this session lives on (client-side tag) */
+    val serverId: String = "",
 ) {
     val title: String get() = name?.takeIf { it.isNotBlank() } ?: id.take(8)
     val live: Boolean get() = status == "running"
@@ -45,4 +47,6 @@ data class ServerEvent(
     val type: String = "",
     @SerialName("session_id") val sessionId: String? = null,
     val data: JsonElement? = null,
+    /** which upstream emitted this event (client-side tag) */
+    val serverId: String = "",
 )

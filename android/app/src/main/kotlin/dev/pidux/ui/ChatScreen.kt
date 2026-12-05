@@ -58,8 +58,8 @@ import kotlinx.serialization.json.jsonPrimitive
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(sessionId: String, onBack: () -> Unit) {
-    val api = PiduxRepo.api
+fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
+    val api = PiduxRepo.apiFor(serverId)
     val scope = rememberCoroutineScope()
 
     var session by remember { mutableStateOf<Session?>(null) }
@@ -140,7 +140,7 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
     // realtime events for this session
     LaunchedEffect(sessionId) {
         PiduxRepo.events.collect { ev ->
-            if (ev.sessionId != sessionId) return@collect
+            if (ev.serverId != serverId || ev.sessionId != sessionId) return@collect
             when (ev.type) {
                 "message" -> {
                     val entry = ev.data ?: return@collect

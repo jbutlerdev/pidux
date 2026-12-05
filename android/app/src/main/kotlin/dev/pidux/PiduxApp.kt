@@ -13,6 +13,7 @@ val KEY_SERVER = stringPreferencesKey("server")
 val KEY_TOKEN = stringPreferencesKey("token")
 val KEY_CHANNEL = stringPreferencesKey("update_channel")
 val KEY_MD = booleanPreferencesKey("md_render")
+val KEY_SERVERS = stringPreferencesKey("servers")
 
 class PiduxApp : Application() {
     override fun onCreate() {
