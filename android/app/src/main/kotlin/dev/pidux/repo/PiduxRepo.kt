@@ -71,6 +71,25 @@ object PiduxRepo {
         scope.launch { refreshSessions() }
     }
 
+    /** Force liveness checks (call on app resume / network change). */
+    fun ensureConnected() {
+        if (!api.isConfigured) return
+        if (!_connected.value) {
+            // restart the connect loop outright
+            start()
+        } else {
+            // ping-probe: if the socket is a zombie the failed write triggers
+            // onFailure -> the connect loop re-dials
+            val w = ws
+            if (w != null && !w.send("{\"type\":\"ping_probe\"}")) {
+                _connected.value = false
+                start()
+            } else {
+                scope.launch { refreshSessions() }
+            }
+        }
+    }
+
     fun stop() {
         connectJob?.cancel()
         ws?.cancel()
@@ -83,8 +102,11 @@ object PiduxRepo {
         okHttp = client
         val latch = java.util.concurrent.CountDownLatch(1)
         val request = Request.Builder().url(api.wsUrl()).build()
-        client.newWebSocket(request, object : WebSocketListener() {
+        var opened = false
+        val handle = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                opened = true
+                ws = webSocket
                 _connected.value = true
                 scope.launch { refreshSessions() }
             }
@@ -112,7 +134,15 @@ object PiduxRepo {
                 latch.countDown()
             }
         })
-        ws = null
+        // watchdog: if the handshake stalls (half-open radio after sleep),
+        // cancel and let the loop redial instead of waiting on latch forever
+        scope.launch {
+            delay(12_000)
+            if (!opened) {
+                runCatching { handle.cancel() }
+                latch.countDown()
+            }
+        }
         try {
             latch.await()
         } catch (_: InterruptedException) {

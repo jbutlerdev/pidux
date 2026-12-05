@@ -5,6 +5,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
@@ -27,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -36,6 +41,8 @@ import androidx.compose.ui.unit.dp
 import dev.pidux.api.ChatMessage
 import dev.pidux.api.Session
 import dev.pidux.repo.PiduxRepo
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
@@ -69,6 +76,8 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 (listState.layoutInfo.visibleItemsInfo.firstOrNull()?.offset ?: 0) >= -200
         }
     }
+    var pendingWhileScrolled by remember { mutableStateOf(0) }
+    var lastCount by remember { mutableStateOf(0) }
 
     suspend fun loadInitial() {
         try {
@@ -103,10 +112,18 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
         }
     }
 
-    // follow the conversation tail as content arrives
+    // follow the conversation tail as content arrives; count new items while
+    // the user is scrolled up so the scroll-to-bottom button can badge them
     LaunchedEffect(messages.size, streaming) {
-        if (nearBottom) listState.animateScrollToItem(0)
+        if (nearBottom) {
+            if (messages.size != lastCount) listState.animateScrollToItem(0)
+            pendingWhileScrolled = 0
+        } else if (messages.size > lastCount) {
+            pendingWhileScrolled += messages.size - lastCount
+        }
+        lastCount = messages.size
     }
+    LaunchedEffect(nearBottom) { if (nearBottom) pendingWhileScrolled = 0 }
 
     // realtime events for this session
     LaunchedEffect(sessionId) {
@@ -175,6 +192,31 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
 
     val live = session?.live == true
 
+    // immediate full resync when the app wakes from sleep; also probes the WS
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumeTick by remember { mutableStateOf(0) }
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumeTick++
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+    LaunchedEffect(resumeTick) {
+        if (resumeTick == 0) return@LaunchedEffect
+        PiduxRepo.ensureConnected()
+        try {
+            val s = api.session(sessionId)
+            session = s
+            if (s.status != "running") streaming = null
+            val page = api.messages(sessionId, limit = 100, after = lastRowid)
+            for (m in page) if (seen.add(m.entryId)) messages.add(m)
+            if (page.isNotEmpty()) lastRowid = maxOf(lastRowid, page.maxOf { it.rowid })
+            if (nearBottom) listState.animateScrollToItem(0)
+        } catch (_: Exception) {
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -240,10 +282,11 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
         }
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(
                 state = listState,
                 reverseLayout = true,
-                modifier = Modifier.weight(1f).fillMaxWidth()
+                modifier = Modifier.fillMaxSize()
                     .background(MaterialTheme.colorScheme.surface),
                 contentPadding = PaddingValues(12.dp),
             ) {
@@ -266,6 +309,32 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                 if (messages.isEmpty() && streaming == null && !live) item {
                     CenterHint(if (error != null) "Error: $error" else "No messages yet — send one below")
                 }
+            }
+
+            // floating scroll-to-bottom button with "N new" badge
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !nearBottom && messages.isNotEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+            ) {
+                FilledIconButton(
+                    onClick = {
+                        pendingWhileScrolled = 0
+                        scope.launch { listState.animateScrollToItem(0) }
+                    },
+                ) {
+                    BadgedBox(
+                        badge = {
+                            if (pendingWhileScrolled > 0) {
+                                Badge {
+                                    Text(if (pendingWhileScrolled > 99) "99+" else "$pendingWhileScrolled")
+                                }
+                            }
+                        }
+                    ) { Icon(Icons.Filled.KeyboardArrowDown, "Scroll to bottom") }
+                }
+            }
             }
 
             HorizontalDivider()
@@ -293,6 +362,8 @@ fun ChatScreen(sessionId: String, onBack: () -> Unit) {
                         if (text.isEmpty() || sending) return@FilledIconButton
                         input = ""
                         sending = true
+                        pendingWhileScrolled = 0
+                        scope.launch { listState.animateScrollToItem(0) }
                         scope.launch {
                             try {
                                 api.sendPrompt(sessionId, text, if (live) "steer" else null)

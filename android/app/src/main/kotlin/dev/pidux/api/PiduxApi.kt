@@ -20,6 +20,7 @@ class PiduxApi(var baseUrl: String = "", var token: String = "") {
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
             // never silently replay non-idempotent POSTs (prompt/create)
             .retryOnConnectionFailure(false)
             .build()
