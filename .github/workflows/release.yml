@@ -52,7 +52,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: daemon/go.mod
-          cache: true
+          cache-dependency-path: daemon/go.sum
       - name: Build binaries (linux amd64 + arm64)
         env:
           VERSION: ${{ needs.version.outputs.version }}
