@@ -1,0 +1,496 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/jbutler/pidux/daemon/internal/config"
+	"github.com/jbutler/pidux/daemon/internal/db"
+	"github.com/jbutler/pidux/daemon/internal/hosted"
+	"github.com/jbutler/pidux/daemon/internal/hub"
+	"github.com/jbutler/pidux/daemon/internal/ingest"
+	"github.com/jbutler/pidux/daemon/internal/tail"
+)
+
+type Server struct {
+	cfg    *config.Config
+	db     *db.DB
+	hub    *hub.Hub
+	tails  *tail.Manager
+	hosted *hosted.Manager
+	web    fs.FS
+
+	extUpgrader websocket.Upgrader
+}
+
+func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, web fs.FS) *Server {
+	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, web: web,
+		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": s.hub.ClientCount()})
+	})
+
+	mux.Handle("GET /api/sessions", s.auth(s.handleListSessions))
+	mux.Handle("POST /api/sessions", s.auth(s.handleCreateSession))
+	mux.Handle("GET /api/sessions/{id}", s.auth(s.handleGetSession))
+	mux.Handle("DELETE /api/sessions/{id}", s.auth(s.handleDeleteSession))
+	mux.Handle("GET /api/sessions/{id}/messages", s.auth(s.handleMessages))
+	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
+	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
+	mux.Handle("POST /api/dirs", s.auth(s.handleMkdir))
+	mux.Handle("GET /api/fs/dirs", s.auth(s.handleListDirs))
+	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
+	mux.Handle("GET /ext/ws", s.authWS(s.handleExtWS))
+
+	// static webui
+	mux.Handle("GET /", http.FileServerFS(s.web))
+
+	return logMiddleware(mux)
+}
+
+// --- auth ---
+
+func (s *Server) token(r *http.Request) bool {
+	tok := r.Header.Get("Authorization")
+	if strings.HasPrefix(tok, "Bearer ") {
+		tok = tok[7:]
+	} else {
+		tok = r.URL.Query().Get("token")
+	}
+	return tok == s.cfg.Token
+}
+
+func (s *Server) auth(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.token(r) {
+			writeErr(w, http.StatusUnauthorized, "bad token")
+			return
+		}
+		h(w, r)
+	})
+}
+
+func (s *Server) authWS(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.token(r) {
+			writeErr(w, http.StatusUnauthorized, "bad token")
+			return
+		}
+		h(w, r)
+	})
+}
+
+// --- session handlers ---
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	list, err := s.db.ListSessions()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if list == nil {
+		list = []db.Session{}
+	}
+	writeJSON(w, 200, list)
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	sess, err := s.db.GetSession(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if sess == nil {
+		writeErr(w, 404, "not found")
+		return
+	}
+	writeJSON(w, 200, sess)
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Cwd      string `json:"cwd"`
+		Name     string `json:"name"`
+		Model    string `json:"model"`
+		Provider string `json:"provider"`
+		Prompt   string `json:"prompt"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	cwd, err := expandPath(req.Cwd)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	id, err := s.hosted.Start(cwd, req.Name, req.Model, req.Provider, req.Prompt)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	sess, _ := s.db.GetSession(id)
+	writeJSON(w, 201, sess)
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	purge := r.URL.Query().Get("purge") == "true"
+	if s.hosted.IsHosted(id) {
+		_ = s.hosted.Stop(id)
+	}
+	s.tails.Unwatch(id)
+	if purge {
+		if err := s.db.DeleteSession(id); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	} else {
+		s.db.SetSessionStatus(id, "closed")
+	}
+	s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "closed"}))
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
+	msgs, err := s.db.ListMessages(r.PathValue("id"), limit, before)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if msgs == nil {
+		msgs = []db.Message{}
+	}
+	writeJSON(w, 200, msgs)
+}
+
+func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Text      string `json:"text"`
+		DeliverAs string `json:"deliverAs"` // "", "steer", "followUp"
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
+		writeErr(w, 400, "text required")
+		return
+	}
+	sess, _ := s.db.GetSession(id)
+	if sess == nil {
+		writeErr(w, 404, "session not found")
+		return
+	}
+
+	switch {
+	case s.hosted.IsHosted(id):
+		if _, err := s.hosted.Prompt(id, req.Text, req.DeliverAs); err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+	case s.hub.HasExt(id):
+		cmd := map[string]any{"type": "prompt", "text": req.Text}
+		if req.DeliverAs != "" {
+			cmd["deliverAs"] = req.DeliverAs
+		}
+		if err := s.hub.SendToExt(id, cmd); err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		s.db.SetSessionStatus(id, "running")
+		s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+	default:
+		writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
+		return
+	}
+	s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{"text": req.Text, "source": "remote"}))
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	switch {
+	case s.hosted.IsHosted(id):
+		if _, err := s.hosted.Abort(id); err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+	case s.hub.HasExt(id):
+		if err := s.hub.SendToExt(id, map[string]any{"type": "abort"}); err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		s.db.SetSessionStatus(id, "idle")
+		s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+	default:
+		writeErr(w, 409, "session is not live")
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// --- filesystem handlers ---
+
+func expandPath(p string) (string, error) {
+	if p == "" {
+		return "", fmt.Errorf("path required")
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		p = filepath.Join(home, p[1:])
+	}
+	return filepath.Abs(p)
+}
+
+func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json")
+		return
+	}
+	p, err := expandPath(req.Path)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 201, map[string]any{"path": p})
+}
+
+func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
+	p, err := expandPath(r.URL.Query().Get("path"))
+	if err != nil {
+		p, _ = os.UserHomeDir()
+	}
+	entries, err := os.ReadDir(p)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	type dir struct {
+		Name string `json:"name"`
+		Path string `json:"path"`
+	}
+	var dirs []dir
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		dirs = append(dirs, dir{Name: e.Name(), Path: filepath.Join(p, e.Name())})
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
+	writeJSON(w, 200, map[string]any{"path": p, "dirs": dirs})
+}
+
+// --- extension websocket ---
+
+type extMsg struct {
+	Type        string `json:"type"`
+	SessionID   string `json:"session_id"`
+	SessionFile string `json:"session_file"`
+	Cwd         string `json:"cwd"`
+	Name        string `json:"name"`
+	Model       string `json:"model"`
+	Provider    string `json:"provider"`
+	Pid         int    `json:"pid"`
+	Status      string `json:"status"`
+	Event       string `json:"event"`
+	Text        string `json:"text"`
+}
+
+func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := s.extUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("ext upgrade:", err)
+		return
+	}
+	var bound []string // sessions registered on this connection
+	graceful := map[string]bool{}
+	defer func() {
+		for _, id := range bound {
+			s.hub.DetachExt(id, conn)
+			if s.hosted.IsHosted(id) || graceful[id] {
+				continue
+			}
+			s.db.SetSessionStatus(id, "detached")
+			s.tails.Unwatch(id)
+			s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "detached"}))
+		}
+		conn.Close()
+	}()
+
+	conn.SetReadLimit(1 << 22)
+	for {
+		var m extMsg
+		if err := conn.ReadJSON(&m); err != nil {
+			return
+		}
+		switch m.Type {
+		case "register":
+			if m.SessionID == "" || m.Cwd == "" {
+				continue
+			}
+			now := time.Now().UTC().Format(time.RFC3339Nano)
+			sess := &db.Session{ID: m.SessionID, Mode: "attached", Cwd: m.Cwd, Status: "idle",
+				CreatedAt: now, LastActiveAt: now}
+			if m.SessionFile != "" {
+				sess.SessionFile = &m.SessionFile
+			}
+			if m.Name != "" {
+				sess.Name = &m.Name
+			}
+			if m.Model != "" {
+				sess.Model = &m.Model
+			}
+			if m.Provider != "" {
+				sess.Provider = &m.Provider
+			}
+			if m.Pid > 0 {
+				pid := m.Pid
+				sess.Pid = &pid
+			}
+			if err := s.db.UpsertSession(sess); err != nil {
+				log.Println("ext register:", err)
+				continue
+			}
+			s.hub.AttachExt(m.SessionID, conn)
+			bound = append(bound, m.SessionID)
+			if m.SessionFile != "" {
+				s.tails.Watch(m.SessionID, m.SessionFile, "attached")
+			}
+			ingest.BroadcastSession(s.db, s.hub, m.SessionID)
+			conn.WriteJSON(map[string]any{"type": "registered", "session_id": m.SessionID})
+
+		case "event":
+			switch m.Event {
+			case "agent_start":
+				s.db.SetSessionStatus(m.SessionID, "running")
+				s.hub.Broadcast(hub.NewEvent("status", m.SessionID, map[string]string{"status": "running"}))
+			case "agent_settled":
+				s.db.SetSessionStatus(m.SessionID, "idle")
+				s.hub.Broadcast(hub.NewEvent("status", m.SessionID, map[string]string{"status": "idle"}))
+				s.hub.Broadcast(hub.NewEvent("agent_settled", m.SessionID, nil))
+			case "session_info_changed":
+				if m.Name != "" {
+					s.db.SetSessionName(m.SessionID, m.Name)
+					ingest.BroadcastSession(s.db, s.hub, m.SessionID)
+				}
+			}
+
+		case "shutdown":
+			graceful[m.SessionID] = true
+			s.hub.DetachExt(m.SessionID, conn)
+			s.tails.Unwatch(m.SessionID)
+			s.db.SetSessionStatus(m.SessionID, "closed")
+			s.hub.Broadcast(hub.NewEvent("status", m.SessionID, map[string]string{"status": "closed"}))
+
+		case "ping":
+			conn.WriteJSON(map[string]any{"type": "pong"})
+		}
+	}
+}
+
+// --- background sweeper: pick up jsonl growth even without extensions ---
+
+func (s *Server) SweepLoop(interval time.Duration) {
+	go func() {
+		for {
+			time.Sleep(interval)
+			s.sweep()
+		}
+	}()
+}
+
+func (s *Server) sweep() {
+	root := s.cfg.SessionsDir
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".jsonl") {
+			return nil
+		}
+		st, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		off, _ := s.db.GetFileOffset(p)
+		if st.Size() <= off {
+			return nil
+		}
+		entries, newOff, err := ingest.ReadLines(p, off)
+		if err != nil {
+			return nil
+		}
+		if len(entries) == 0 {
+			return nil
+		}
+		s.db.SetFileOffset(p, newOff)
+		// determine owning session id (header entry or filename)
+		var sid string
+		for _, e := range entries {
+			if e.Type == "session" && e.ID != "" {
+				sid = e.ID
+				break
+			}
+		}
+		if sid == "" {
+			base := filepath.Base(p)
+			if _, id, ok := strings.Cut(base, "_"); ok {
+				sid = strings.TrimSuffix(id, ".jsonl")
+			}
+		}
+		if sid == "" {
+			return nil
+		}
+		if sess, _ := s.db.GetSession(sid); sess != nil && sess.Mode == "history" {
+			// live file for an imported session? if the file grew recently, it's live.
+			if time.Since(st.ModTime()) < 2*time.Minute {
+				s.tails.Watch(sid, p, "attached")
+			}
+		}
+		ingest.ProcessEntries(s.db, s.hub, sid, p, "history", entries)
+		return nil
+	})
+}
+
+// --- helpers ---
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]any{"error": msg})
+}
+
+func logMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/ws") {
+			log.Println(r.Method, path.Clean(r.URL.Path))
+		}
+		next.ServeHTTP(w, r)
+	})
+}

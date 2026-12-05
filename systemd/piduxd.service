@@ -1,0 +1,18 @@
+[Unit]
+Description=pidux daemon — realtime pi session hub
+Documentation=https://github.com/jbutler/pidux
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/piduxd
+Restart=always
+RestartSec=3
+# Runs as the user, deliberately unsandboxed: the daemon hosts pi child
+# processes and must have the same full access as an interactive shell
+# (provider credentials, ssh, git, docker, …).
+Environment=PIDUX_ADDR=127.0.0.1:8790
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,185 @@
+/**
+ * pidux — pi extension that attaches an interactive (TUI) pi session to the
+ * pidux daemon so remote clients (web, Android, …) can watch it live and
+ * inject prompts that appear immediately in this terminal.
+ *
+ * Daemon discovery:
+ *   PIDUX_URL   base url, default http://127.0.0.1:8790
+ *   PIDUX_TOKEN token; default read from ~/.config/pidux/config.json
+ *
+ * Hosted sessions (children spawned by the daemon in RPC mode) opt out via
+ * PIDUX_HOSTED=1; they are driven through the RPC pipe instead.
+ */
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const RECONNECT_MS = 2000;
+
+function readToken(): string | undefined {
+  if (process.env.PIDUX_TOKEN) return process.env.PIDUX_TOKEN;
+  try {
+    const dir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+    const cfg = JSON.parse(fs.readFileSync(path.join(dir, "pidux", "config.json"), "utf8"));
+    return cfg.token;
+  } catch {
+    return undefined;
+  }
+}
+
+export default function (pi: ExtensionAPI) {
+  if (process.env.PIDUX_HOSTED === "1") return; // daemon-owned child process
+
+  let ws: WebSocket | undefined;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let wantConnection = false;
+  let lastStatus: string | undefined;
+
+  const baseUrl = process.env.PIDUX_URL || "http://127.0.0.1:8790";
+  const token = readToken();
+
+  function wsUrl(): string {
+    const base = baseUrl.replace(/^http/, "ws").replace(/\/+$/, "");
+    return `${base}/ext/ws?token=${encodeURIComponent(token ?? "")}`;
+  }
+
+  function send(msg: Record<string, unknown>) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(msg));
+    }
+  }
+
+  function register(ctx: ExtensionContext) {
+    const sm = ctx.sessionManager;
+    send({
+      type: "register",
+      session_id: sm.getSessionId(),
+      session_file: sm.getSessionFile() ?? undefined,
+      cwd: sm.getCwd(),
+      name: sm.getSessionName() ?? undefined,
+      model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+      provider: ctx.model?.provider,
+      pid: process.pid,
+    });
+  }
+
+  function connect(ctx: ExtensionContext) {
+    if (!wantConnection || ws) return;
+    try {
+      ws = new WebSocket(wsUrl());
+    } catch {
+      scheduleReconnect(ctx);
+      return;
+    }
+    ws.onopen = () => {
+      lastStatus = undefined;
+      register(ctx);
+    };
+    ws.onmessage = (ev) => {
+      let msg: any;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (msg.type === "prompt") {
+        const opts: any = {};
+        if (msg.deliverAs === "steer" || msg.deliverAs === "followUp") {
+          opts.deliverAs = msg.deliverAs;
+        }
+        try {
+          if (ctx.isIdle()) {
+            pi.sendUserMessage(String(msg.text ?? ""));
+          } else {
+            pi.sendUserMessage(String(msg.text ?? ""), { deliverAs: opts.deliverAs ?? "steer" });
+          }
+          ctx.ui.notify("pidux: remote prompt received", "info");
+        } catch (err: any) {
+          ctx.ui.notify(`pidux: prompt failed: ${err?.message ?? err}`, "error");
+        }
+      } else if (msg.type === "abort") {
+        try {
+          ctx.abort();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    ws.onclose = () => {
+      ws = undefined;
+      scheduleReconnect(ctx);
+    };
+    ws.onerror = () => {
+      try {
+        ws?.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }
+
+  function scheduleReconnect(ctx: ExtensionContext) {
+    if (!wantConnection || reconnectTimer) return;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = undefined;
+      connect(ctx);
+    }, RECONNECT_MS);
+  }
+
+  function reportStatus(ctx: ExtensionContext, status: string) {
+    if (status === lastStatus) return;
+    lastStatus = status;
+    send({ type: "event", event: status, session_id: ctx.sessionManager.getSessionId() });
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (ctx.mode !== "tui") return; // only attach interactive sessions
+    wantConnection = true;
+    lastStatus = undefined;
+    connect(ctx);
+    // keep the connection registered after /resume, /new, /fork
+    // (session_start fires again with the new session id)
+  });
+
+  pi.on("agent_start", async (_e, ctx) => reportStatus(ctx, "agent_start"));
+  pi.on("agent_settled", async (_e, ctx) => reportStatus(ctx, "agent_settled"));
+
+  pi.on("session_info_changed", async (_e, ctx) => {
+    send({
+      type: "event",
+      event: "session_info_changed",
+      session_id: ctx.sessionManager.getSessionId(),
+      name: ctx.sessionManager.getSessionName() ?? undefined,
+    });
+  });
+
+  pi.on("session_shutdown", async (_e, ctx) => {
+    wantConnection = false;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = undefined;
+    send({ type: "shutdown", session_id: ctx.sessionManager.getSessionId() });
+    try {
+      ws?.close();
+    } catch {
+      /* ignore */
+    }
+    ws = undefined;
+  });
+
+  // /pidux command: shows connection state and can force re-register.
+  pi.registerCommand("pidux", {
+    description: "Show or refresh the pidux daemon connection",
+    handler: async (_args, ctx) => {
+      const up = ws && ws.readyState === WebSocket.OPEN;
+      if (up) {
+        register(ctx);
+        ctx.ui.notify("pidux: re-registered with daemon", "info");
+      } else {
+        wantConnection = true;
+        connect(ctx);
+        ctx.ui.notify(`pidux: connecting to ${baseUrl}…`, "info");
+      }
+    },
+  });
+}

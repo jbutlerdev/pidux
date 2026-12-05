@@ -1,0 +1,20 @@
+[Unit]
+Description=pidux daemon — realtime pi session hub (system-wide)
+Documentation=https://github.com/jbutler/pidux
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Run as the account that owns the pi installation. Full access is
+# intentional (hosted pi children inherit this environment).
+User=jbutler
+Group=jbutler
+Environment=HOME=/home/jbutler
+Environment=XDG_CONFIG_HOME=/home/jbutler/.config
+ExecStart=/usr/local/bin/piduxd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

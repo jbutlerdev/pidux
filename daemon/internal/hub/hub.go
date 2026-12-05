@@ -1,0 +1,170 @@
+package hub
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+// Event is a realtime message broadcast to clients.
+type Event struct {
+	Type      string          `json:"type"`
+	SessionID string          `json:"session_id,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
+}
+
+func NewEvent(typ, sessionID string, data any) Event {
+	var raw json.RawMessage
+	if data != nil {
+		raw, _ = json.Marshal(data)
+	}
+	return Event{Type: typ, SessionID: sessionID, Data: raw}
+}
+
+// Hub tracks websocket clients and live pi extension connections.
+type Hub struct {
+	mu      sync.Mutex
+	clients map[*client]struct{}
+	exts    map[string]*extConn // by session id
+}
+
+type client struct {
+	conn *websocket.Conn
+	send chan []byte
+}
+
+type extConn struct {
+	conn *websocket.Conn
+	mu   sync.Mutex
+}
+
+func New() *Hub { return &Hub{clients: map[*client]struct{}{}, exts: map[string]*extConn{}} }
+
+var upgrader = websocket.Upgrader{
+	CheckOrigin: func(r *http.Request) bool { return true },
+}
+
+// AddClient upgrades and registers a browser/API websocket.
+func (h *Hub) AddClient(w http.ResponseWriter, r *http.Request) {
+	c, err := upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		log.Println("ws upgrade:", err)
+		return
+	}
+	cl := &client{conn: c, send: make(chan []byte, 256)}
+	h.mu.Lock()
+	h.clients[cl] = struct{}{}
+	h.mu.Unlock()
+	go h.writePump(cl)
+	go h.readPump(cl)
+}
+
+func (h *Hub) readPump(cl *client) {
+	defer func() {
+		h.mu.Lock()
+		delete(h.clients, cl)
+		h.mu.Unlock()
+		cl.conn.Close()
+		close(cl.send)
+	}()
+	cl.conn.SetReadLimit(1 << 20)
+	cl.conn.SetPongHandler(func(string) error { return nil })
+	for {
+		if _, _, err := cl.conn.ReadMessage(); err != nil {
+			return
+		}
+	}
+}
+
+func (h *Hub) writePump(cl *client) {
+	for msg := range cl.send {
+		if err := cl.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			return
+		}
+	}
+	cl.conn.WriteControl(websocket.CloseMessage,
+		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), time.Now().Add(time.Second))
+}
+
+// Broadcast sends an event to all connected clients.
+func (h *Hub) Broadcast(ev Event) {
+	b, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for cl := range h.clients {
+		select {
+		case cl.send <- b:
+		default: // slow client, drop
+		}
+	}
+}
+
+// BroadcastRaw sends a pre-marshalled JSON object to all clients.
+func (h *Hub) BroadcastRaw(b []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for cl := range h.clients {
+		select {
+		case cl.send <- append([]byte(nil), b...):
+		default:
+		}
+	}
+}
+
+func (h *Hub) ClientCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.clients)
+}
+
+// --- extension connections (pi processes attached to the daemon) ---
+
+// AttachExt registers the extension websocket for a session.
+func (h *Hub) AttachExt(sessionID string, conn *websocket.Conn) {
+	h.mu.Lock()
+	old := h.exts[sessionID]
+	h.exts[sessionID] = &extConn{conn: conn}
+	h.mu.Unlock()
+	if old != nil {
+		old.conn.Close()
+	}
+}
+
+func (h *Hub) DetachExt(sessionID string, conn *websocket.Conn) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if e, ok := h.exts[sessionID]; ok && e.conn == conn {
+		delete(h.exts, sessionID)
+	}
+}
+
+// HasExt reports whether a live extension connection exists for the session.
+func (h *Hub) HasExt(sessionID string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.exts[sessionID]
+	return ok
+}
+
+// SendToExt delivers a JSON command to the pi extension for a session.
+func (h *Hub) SendToExt(sessionID string, v any) error {
+	h.mu.Lock()
+	e := h.exts[sessionID]
+	h.mu.Unlock()
+	if e == nil {
+		return ErrNoExtension
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.conn.WriteJSON(v)
+}
+
+var ErrNoExtension = errors.New("no extension connection for session")

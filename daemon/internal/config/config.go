@@ -1,0 +1,99 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+// Config is the daemon configuration, loaded from ~/.config/pidux/config.json
+// with environment overrides (PIDUX_ADDR, PIDUX_TOKEN, PIDUX_DB, PI_SESSIONS_DIR).
+type Config struct {
+	// BindAddr is the host:port the daemon listens on.
+	BindAddr string `json:"bind_addr"`
+	// Token authenticates all API and websocket clients.
+	Token string `json:"token"`
+	// DBPath is the sqlite database location.
+	DBPath string `json:"db_path"`
+	// SessionsDir is the pi session jsonl root (default ~/.pi/agent/sessions).
+	SessionsDir string `json:"sessions_dir"`
+}
+
+func home() string {
+	h, err := os.UserHomeDir()
+	if err != nil {
+		return "/"
+	}
+	return h
+}
+
+func configDir() string {
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" {
+		return filepath.Join(x, "pidux")
+	}
+	return filepath.Join(home(), ".config", "pidux")
+}
+
+func randToken() string {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+func Load() (*Config, error) {
+	dir := configDir()
+	dataDir := filepath.Join(home(), ".local", "share", "pidux")
+
+	cfg := Config{
+		BindAddr:    "127.0.0.1:8790",
+		DBPath:      filepath.Join(dataDir, "pidux.db"),
+		SessionsDir: filepath.Join(home(), ".pi", "agent", "sessions"),
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	if b, err := os.ReadFile(cfgPath); err == nil {
+		if err := json.Unmarshal(b, &cfg); err != nil {
+			return nil, errors.New("bad config.json: " + err.Error())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	if v := os.Getenv("PIDUX_ADDR"); v != "" {
+		cfg.BindAddr = v
+	}
+	if v := os.Getenv("PIDUX_TOKEN"); v != "" {
+		cfg.Token = v
+	}
+	if v := os.Getenv("PIDUX_DB"); v != "" {
+		cfg.DBPath = v
+	}
+	if v := os.Getenv("PI_SESSIONS_DIR"); v != "" {
+		cfg.SessionsDir = v
+	}
+
+	changed := false
+	if cfg.Token == "" {
+		cfg.Token = randToken()
+		changed = true
+	}
+	_, statErr := os.Stat(cfgPath)
+	if changed || os.IsNotExist(statErr) {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		b, _ := json.MarshalIndent(&cfg, "", "  ")
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0o700); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}

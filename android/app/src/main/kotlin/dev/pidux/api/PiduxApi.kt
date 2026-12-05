@@ -1,0 +1,116 @@
+package dev.pidux.api
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+class PiduxApi(var baseUrl: String = "", var token: String = "") {
+
+    val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val JSON = "application/json; charset=utf-8".toMediaType()
+
+    private val http by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .pingInterval(20, TimeUnit.SECONDS)
+            .build()
+    }
+
+    val isConfigured: Boolean get() = baseUrl.isNotBlank() && token.isNotBlank()
+
+    private fun base(): String {
+        var b = baseUrl.trim()
+        if (!b.startsWith("http://") && !b.startsWith("https://")) b = "http://$b"
+        return b.trimEnd('/')
+    }
+
+    fun wsUrl(): String = base().replaceFirst("http", "ws") + "/ws?token=$token"
+
+    private suspend fun <T> call(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+
+    private fun req(path: String, body: String? = null, method: String? = null): Request {
+        val rb = Request.Builder()
+            .url(base() + path)
+            .header("Authorization", "Bearer $token")
+        when {
+            body != null -> rb.post(body.toRequestBody(JSON))
+            method != null -> rb.method(method, null)
+            else -> rb.get()
+        }
+        return rb.build()
+    }
+
+    private fun execute(request: Request): String {
+        http.newCall(request).execute().use { resp ->
+            val text = resp.body?.string() ?: ""
+            if (!resp.isSuccessful) error(text.ifBlank { "HTTP ${resp.code}" })
+            return text
+        }
+    }
+
+    suspend fun sessions(): List<Session> = call {
+        json.decodeFromString<List<Session>>(execute(req("/api/sessions")))
+    }
+
+    suspend fun session(id: String): Session = call {
+        json.decodeFromString<Session>(execute(req("/api/sessions/$id")))
+    }
+
+    suspend fun messages(id: String, limit: Int = 100, before: Long = 0): List<ChatMessage> = call {
+        val q = "/api/sessions/$id/messages?limit=$limit" + if (before > 0) "&before=$before" else ""
+        json.decodeFromString<List<ChatMessage>>(execute(req(q)))
+    }
+
+    private fun js(s: String) = json.encodeToString(String.serializer(), s)
+
+    suspend fun createSession(cwd: String, name: String?, model: String?, prompt: String?): Session = call {
+        val body = buildString {
+            append("{")
+            append("\"cwd\":${js(cwd)}")
+            name?.let { if (it.isNotBlank()) append(",\"name\":${js(it)}") }
+            model?.let { if (it.isNotBlank()) append(",\"model\":${js(it)}") }
+            prompt?.let { if (it.isNotBlank()) append(",\"prompt\":${js(it)}") }
+            append("}")
+        }
+        json.decodeFromString<Session>(execute(req("/api/sessions", body)))
+    }
+
+    suspend fun sendPrompt(id: String, text: String, deliverAs: String? = null) = call {
+        var body = "{\"text\":${js(text)}}"
+        if (deliverAs != null) {
+            body = "{\"text\":${js(text)},\"deliverAs\":${js(deliverAs)}}"
+        }
+        execute(req("/api/sessions/$id/prompt", body))
+        Unit
+    }
+
+    suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
+
+    suspend fun deleteSession(id: String, purge: Boolean = false) = call {
+        execute(req("/api/sessions/$id${if (purge) "?purge=true" else ""}", method = "DELETE"))
+        Unit
+    }
+
+    suspend fun mkdir(path: String): String = call {
+        val body = "{\"path\":${js(path)}}"
+        json.decodeFromString<kotlinx.serialization.json.JsonObject>(execute(req("/api/dirs", body)))["path"]
+            ?.toString()?.trim('"') ?: path
+    }
+
+    suspend fun listDirs(path: String): DirsResponse = call {
+        json.decodeFromString<DirsResponse>(execute(req("/api/fs/dirs?path=$path")))
+    }
+
+    suspend fun health(): Boolean = try {
+        call { execute(Request.Builder().url(base() + "/api/health").build()) ; true }
+    } catch (_: Exception) {
+        false
+    }
+}

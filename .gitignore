@@ -1,0 +1,17 @@
+# go
+daemon/piduxd
+*.db
+*.db-wal
+*.db-shm
+
+# android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+
+# misc
+.DS_Store
+.idea/

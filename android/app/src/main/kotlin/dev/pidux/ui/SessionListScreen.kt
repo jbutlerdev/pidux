@@ -1,0 +1,150 @@
+package dev.pidux.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.pidux.api.Session
+import dev.pidux.repo.PiduxRepo
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SessionListScreen(onOpen: (String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit) {
+    val sessions by PiduxRepo.sessions.collectAsState()
+    val connected by PiduxRepo.connected.collectAsState()
+    val previews by PiduxRepo.previews.collectAsState()
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("pidux") },
+                actions = {
+                    if (!connected) {
+                        Text("offline", color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(end = 8.dp))
+                    }
+                    IconButton(onClick = onNew) { Icon(Icons.Filled.Add, "New session") }
+                    IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
+                }
+            )
+        }
+    ) { pad ->
+        if (sessions.isEmpty()) {
+            Box(Modifier.fillMaxSize().padding(pad), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(if (connected) "No conversations yet" else "Connecting…",
+                        style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Tap + to start a pi session, or open pi on this machine.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        } else {
+            LazyColumn(Modifier.fillMaxSize().padding(pad)) {
+                items(sessions, key = { it.id }) { s ->
+                    ConversationRow(
+                        s,
+                        previews[s.id] ?: s.cwd,
+                        unread = false,
+                        onClick = { onOpen(s.id) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun ConversationRow(s: Session, preview: String, unread: Boolean, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val color = when {
+            s.live -> MaterialTheme.colorScheme.primary
+            s.status == "exited" || s.status == "closed" || s.status == "detached" -> MaterialTheme.colorScheme.outline
+            else -> MaterialTheme.colorScheme.secondary
+        }
+        Box(
+            Modifier.size(48.dp).clip(CircleShape).background(color.copy(alpha = 0.18f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                s.title.take(1).uppercase(),
+                style = MaterialTheme.typography.titleLarge,
+                color = color,
+                fontWeight = FontWeight.Bold
+            )
+            if (s.live) Box(
+                Modifier.align(Alignment.BottomEnd).padding(4.dp).size(12.dp)
+                    .clip(CircleShape).background(MaterialTheme.colorScheme.primary)
+            )
+        }
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    s.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    fontWeight = if (unread) FontWeight.Bold else FontWeight.Normal,
+                    modifier = Modifier.weight(1f, false)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    relativeTime(s.lastActiveAt),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                preview.ifBlank { s.cwd },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                buildString {
+                    append(s.mode)
+                    s.model?.let { append(" · "); append(it) }
+                    append(" · ${s.messageCount} msgs")
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.outline
+            )
+        }
+    }
+}
+
+fun relativeTime(iso: String): String {
+    return try {
+        val t = java.time.Instant.parse(iso)
+        val secs = java.time.Duration.between(t, java.time.Instant.now()).seconds
+        when {
+            secs < 60 -> "now"
+            secs < 3600 -> "${secs / 60}m"
+            secs < 86400 -> "${secs / 3600}h"
+            secs < 604800 -> "${secs / 86400}d"
+            else -> t.atZone(java.time.ZoneId.systemDefault())
+                .format(java.time.format.DateTimeFormatter.ofPattern("MMM d"))
+        }
+    } catch (_: Exception) {
+        ""
+    }
+}

@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pidux</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <header>
+      <span class="logo">pidux</span>
+      <button id="new-session" title="New session">+</button>
+    </header>
+    <ul id="sessions"></ul>
+  </aside>
+  <main id="chat-pane">
+    <header id="chat-header"><span id="chat-title">Select a session</span>
+      <span id="chat-status"></span></header>
+    <div id="messages"><p class="empty">No session selected.</p></div>
+    <footer id="composer">
+      <textarea id="prompt" rows="1" placeholder="Message…"></textarea>
+      <button id="send">Send</button>
+      <button id="abort" title="Abort">■</button>
+    </footer>
+  </main>
+</div>
+
+<dialog id="new-dialog">
+  <form method="dialog">
+    <h3>New pi session</h3>
+    <label>Directory <input id="nd-cwd" size="40" placeholder="~/projects/foo"></label>
+    <div class="row">
+      <button type="button" id="nd-mkdir">Create new directory…</button>
+      <input id="nd-newdir" size="24" placeholder="new dir name" hidden>
+    </div>
+    <label>Name (optional) <input id="nd-name" size="24"></label>
+    <label>Model (optional) <input id="nd-model" size="24" placeholder="provider/model"></label>
+    <label>First prompt (optional)
+      <textarea id="nd-prompt" rows="3" style="width:100%"></textarea></label>
+    <menu>
+      <button value="cancel" class="secondary">Cancel</button>
+      <button value="ok" id="nd-go" class="primary">Start</button>
+    </menu>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

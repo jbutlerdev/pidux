@@ -1,0 +1,116 @@
+package main
+
+import (
+	"context"
+	"embed"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/jbutler/pidux/daemon/internal/api"
+	"github.com/jbutler/pidux/daemon/internal/config"
+	"github.com/jbutler/pidux/daemon/internal/db"
+	"github.com/jbutler/pidux/daemon/internal/hosted"
+	"github.com/jbutler/pidux/daemon/internal/hub"
+	"github.com/jbutler/pidux/daemon/internal/ingest"
+	"github.com/jbutler/pidux/daemon/internal/tail"
+)
+
+//go:embed all:webui
+var webFS embed.FS
+
+// importHistory ingests all existing pi session jsonl files not yet known.
+func importHistory(d *db.DB, h *hub.Hub, dir string) {
+	count := 0
+	filepath.WalkDir(dir, func(p string, ent fs.DirEntry, err error) error {
+		if err != nil || ent.IsDir() || !strings.HasSuffix(p, ".jsonl") {
+			return nil
+		}
+		off, _ := d.GetFileOffset(p)
+		entries, newOff, err := ingest.ReadLines(p, off)
+		if err != nil {
+			log.Println("import", p, err)
+			return nil
+		}
+		if len(entries) > 0 {
+			d.SetFileOffset(p, newOff)
+			var sid string
+			for _, e := range entries {
+				if e.Type == "session" && e.ID != "" {
+					sid = e.ID
+					break
+				}
+			}
+			count += ingest.ProcessEntries(d, h, sid, p, "history", entries)
+		}
+		return nil
+	})
+	if count > 0 {
+		log.Printf("imported %d history messages from %s", count, dir)
+	}
+}
+
+func main() {
+	log.SetPrefix("piduxd: ")
+
+	if len(os.Args) > 1 && os.Args[1] == "token" {
+		cfg, err := config.Load()
+		if err != nil {
+			log.Fatal(err)
+		}
+		print(cfg.Token)
+		return
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer d.Close()
+
+	// Any session marked running but not actually live should settle.
+	d.Exec(`UPDATE sessions SET status='closed' WHERE mode='history' AND status NOT IN ('closed','idle')`)
+
+	h := hub.New()
+	tails := tail.NewManager(d, h)
+	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, os.Getenv("PIDUX_PI_BIN"))
+
+	web, err := fs.Sub(webFS, "webui")
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := api.New(cfg, d, h, tails, hm, web)
+
+	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: srv.Handler()}
+	go func() {
+		log.Printf("listening on http://%s (token: %s…)", cfg.BindAddr, cfg.Token[:8])
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatal(err)
+		}
+	}()
+
+	// History import can be large; do it after we are listening.
+	go func() {
+		importHistory(d, h, cfg.SessionsDir)
+		srv.SweepLoop(10 * time.Second)
+	}()
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	<-sig
+	log.Println("shutting down")
+	hm.Shutdown()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	httpSrv.Shutdown(ctx)
+}

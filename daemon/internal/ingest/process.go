@@ -1,0 +1,82 @@
+package ingest
+
+import (
+	"encoding/json"
+
+	"github.com/jbutler/pidux/daemon/internal/db"
+	"github.com/jbutler/pidux/daemon/internal/hub"
+)
+
+// ProcessEntries stores parsed entries and broadcasts realtime events.
+// The session row is created on the fly from the header entry if missing.
+// Returns the number of new messages stored.
+func ProcessEntries(d *db.DB, h *hub.Hub, sessionID, path, mode string, entries []*Entry) int {
+	stored := 0
+	for _, e := range entries {
+		switch e.Type {
+		case "session":
+			if e.ID == "" {
+				continue
+			}
+			if cur, err := d.GetSession(e.ID); err == nil && cur != nil {
+				sessionID = e.ID
+				continue
+			}
+			s := SessionFromHeader(e, path, mode)
+			sessionID = s.ID
+			_ = d.UpsertSession(s)
+			if h != nil {
+				broadcastSession(d, h, s.ID)
+			}
+		case "message":
+			if e.ID == "" || sessionID == "" {
+				continue
+			}
+			role, text := e.RoleText()
+			new, err := d.InsertMessage(sessionID, e.ID, role, text, e.Timestamp, e.Raw())
+			if err != nil || !new {
+				continue
+			}
+			stored++
+			_ = d.TouchSession(sessionID)
+			if h != nil {
+				h.Broadcast(hub.NewEvent("message", sessionID, json.RawMessage(e.Raw())))
+			}
+		case "model_change":
+			if sessionID == "" {
+				continue
+			}
+			if s, _ := d.GetSession(sessionID); s != nil {
+				s.Model = &e.ModelID
+				s.Provider = &e.Provider
+				_ = d.UpsertSession(s)
+				if h != nil {
+					broadcastSession(d, h, sessionID)
+				}
+			}
+		case "session_info":
+			if sessionID == "" || e.Name == "" {
+				continue
+			}
+			_ = d.SetSessionName(sessionID, e.Name)
+			if h != nil {
+				broadcastSession(d, h, sessionID)
+			}
+		}
+	}
+	return stored
+}
+
+func broadcastSession(d *db.DB, h *hub.Hub, id string) {
+	s, err := d.GetSession(id)
+	if err != nil || s == nil {
+		return
+	}
+	h.Broadcast(hub.NewEvent("session", id, s))
+}
+
+// BroadcastSession is the exported helper for other packages.
+func BroadcastSession(d *db.DB, h *hub.Hub, id string) { broadcastSession(d, h, id) }
+
+// MarshalEntry helper keeps raw json usable by callers.
+func MarshalEntry(e *Entry) json.RawMessage { return e.Raw() }

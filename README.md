@@ -1,0 +1,141 @@
+# pidux
+
+**pidux** is a self-hosted daemon that turns [pi](https://github.com/earendil-works/pi)
+into a multiplayer, always-on agent hub. It tracks every pi session on the
+machine in a SQLite database, mirrors them in realtime over WebSockets, and
+lets remote clients (web, Android, your own scripts) watch sessions, inject
+prompts, and spawn new agents in any directory.
+
+```
+┌────────────┐  events   ┌──────────────────────── piduxd (Go, systemd) ─────────────────────┐
+│ pi (TUI)   │◄─────────►│  WS /ext/ws      SQLite DB        WS /ws  ──► webui / Android /   │
+│ + extension│  prompts  │  session tailer  (sessions,       REST /api      your own clients  │
+└────────────┘           │  RPC host mgr    messages, files)                                 │
+┌────────────┐  stdin/   │                                                                   │
+│ pi --mode  │◄─stdout──►│  hosted: piduxd spawns & drives `pi --mode rpc` children          │
+│ rpc (child)│  pipe     └───────────────────────────────────────────────────────────────────┘
+└────────────┘
+```
+
+Two kinds of sessions, unified in one database and one realtime stream:
+
+* **hosted** — created through the API. The daemon spawns `pi --mode rpc` as a
+  child process, drives it through the JSONL RPC pipe (prompts, abort, state)
+  and gets token-level `delta` events.
+* **attached** — any interactive `pi` you open in a terminal. A small pi
+  extension (`extension/pidux.ts`) registers the session with the daemon,
+  forwards lifecycle events, and injects remote prompts with
+  `pi.sendUserMessage()` so they appear in your TUI **immediately**.
+
+All message content is ingested from pi's own session JSONL files (a tailer
+follows every file), so the DB is always exactly what pi itself persisted —
+including full history from before pidux existed, imported at first startup.
+
+## Components
+
+| Path | What |
+|------|------|
+| `daemon/` | Go daemon (`piduxd`) — API, WS hub, tailer, RPC host manager, embedded webui |
+| `extension/pidux.ts` | pi extension for attached sessions |
+| `systemd/` | user + system service units |
+| `scripts/install.sh` | installs binary, extension, and user service |
+| `android/` | Kotlin / Jetpack Compose client (chat-app UX) |
+
+Only two third-party Go libraries are used: `modernc.org/sqlite` (pure-Go
+SQLite, no CGo) and `gorilla/websocket`. The web UI is dependency-free
+vanilla JS.
+
+## Install
+
+```bash
+./scripts/install.sh
+# prints the webui URL with your token; daemon runs as a systemd user service
+systemctl --user status piduxd
+piduxd token            # print the API token
+```
+
+Config lives in `~/.config/pidux/config.json`
+(`bind_addr`, `token`, `db_path`, `sessions_dir`). Environment overrides:
+`PIDUX_ADDR`, `PIDUX_TOKEN`, `PIDUX_DB`, `PI_SESSIONS_DIR`, `PIDUX_PI_BIN`.
+
+The service runs as your user, deliberately unsandboxed: hosted pi children
+need the same full access as your shell (provider keys, ssh, git, …). A
+system-wide unit is in `systemd/piduxd-system.service`.
+
+The extension is installed to `~/.pi/agent/extensions/pidux.ts` and activates
+only in interactive TUI sessions. It finds the daemon via `PIDUX_URL` /
+`PIDUX_TOKEN` (defaults: `http://127.0.0.1:8790`, token from the config file).
+Use `/pidux` inside pi to check or refresh the connection.
+
+## API
+
+All endpoints require `Authorization: Bearer <token>` (or `?token=` for
+websockets). JSON everywhere.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/api/health` | liveness (no auth) |
+| GET | `/api/sessions` | all sessions, newest activity first |
+| POST | `/api/sessions` | start hosted session `{cwd, name?, model?, provider?, prompt?}` |
+| GET | `/api/sessions/{id}` | one session |
+| DELETE | `/api/sessions/{id}` | stop/close; `?purge=true` also deletes history |
+| GET | `/api/sessions/{id}/messages?limit=&before=` | history page (chronological; `before` = rowid cursor for scrollback) |
+| POST | `/api/sessions/{id}/prompt` | `{text, deliverAs?}` — works on hosted (RPC) and attached (extension → `pi.sendUserMessage`) sessions; `deliverAs`: `steer` \| `followUp` while streaming |
+| POST | `/api/sessions/{id}/abort` | abort the current run |
+| POST | `/api/dirs` | `{path}` → create directory (mkdir -p, `~` expanded) |
+| GET | `/api/fs/dirs?path=` | browse directories (client directory pickers) |
+| WS | `/ws?token=` | realtime event stream |
+
+### Session object
+
+```json
+{"id":"…","mode":"hosted|attached|history","name":null,"cwd":"/repo",
+ "status":"idle|running|exited|detached|closed","model":"provider/id",
+ "provider":"…","pid":1234,"session_file":"….jsonl",
+ "created_at":"…","last_active_at":"…","message_count":42}
+```
+
+### Message object
+
+```json
+{"entry_id":"a1b2c3d4","role":"user|assistant|toolResult|custom|…",
+ "text":"plain-text preview","entry":{…raw pi session entry…},"ts":"…","rowid":17}
+```
+
+`entry` is pi's untouched session entry JSON — clients render rich content
+(tool calls, usage, images) from it; `text` is a convenience preview.
+
+### Realtime events (`/ws`)
+
+```json
+{"type":"session","session_id":"…","data":{Session}}
+{"type":"status","session_id":"…","data":{"status":"running"}}
+{"type":"message","session_id":"…","data":{raw pi session entry}}
+{"type":"delta","session_id":"…","data":{"text":"token stream…"}}
+{"type":"agent_settled","session_id":"…"}
+```
+
+Multiple clients may connect simultaneously — every client sees every event
+(multiplayer). Deltas give live token streaming for hosted sessions; attached
+sessions update per-message (300 ms tail latency), and their prompts are
+echoed by the TUI itself.
+
+## Android client (`android/`)
+
+Chat-app UX (Google Messages style): conversation list with live status, chat
+bubbles with streaming, collapsible tool-call chips, composer with steer
+mode, abort, history scrollback, notifications when an agent finishes
+(foreground-service WebSocket keeps receiving while backgrounded), new-session
+screen with directory browser **and** create-new-directory-then-launch, plus
+server/token settings.
+
+Open `android/` in Android Studio (or `gradle :app:assembleDebug`) — deps:
+Compose, OkHttp, kotlinx-serialization, DataStore, Navigation.
+
+## Development notes
+
+* `daemon`: `go build ./...` · run: `go run ./cmd/piduxd`
+* The tailer is the single source of truth for message content; extensions
+  only carry lifecycle events and prompt injection, so a lost extension
+  connection can never corrupt the DB.
+* `piduxd token` prints the token without starting the server.

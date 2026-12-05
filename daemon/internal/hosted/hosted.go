@@ -1,0 +1,373 @@
+package hosted
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jbutler/pidux/daemon/internal/db"
+	"github.com/jbutler/pidux/daemon/internal/hub"
+	"github.com/jbutler/pidux/daemon/internal/ingest"
+	"github.com/jbutler/pidux/daemon/internal/tail"
+)
+
+// Manager owns daemon-hosted `pi --mode rpc` child processes.
+type Manager struct {
+	db          *db.DB
+	hub         *hub.Hub
+	tails       *tail.Manager
+	sessionsDir string
+	piBin       string
+
+	mu    sync.Mutex
+	procs map[string]*Proc
+}
+
+type Proc struct {
+	SessionID string
+	cmd       *exec.Cmd
+	stdout    io.Reader
+	stdin     io.WriteCloser
+	mu        sync.Mutex
+	pending   map[string]chan *Response
+	reqSeq    int
+	alive     bool
+}
+
+type Response struct {
+	ID      string          `json:"id"`
+	Type    string          `json:"type"`
+	Command string          `json:"command"`
+	Success bool            `json:"success"`
+	Data    json.RawMessage `json:"data"`
+	Error   string          `json:"error"`
+}
+
+func NewManager(d *db.DB, h *hub.Hub, t *tail.Manager, sessionsDir, piBin string) *Manager {
+	if piBin == "" {
+		piBin = "pi"
+	}
+	return &Manager{db: d, hub: h, tails: t, sessionsDir: sessionsDir, piBin: piBin, procs: map[string]*Proc{}}
+}
+
+func NewUUID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+// Start launches a hosted pi session in cwd and returns its session id.
+func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, error) {
+	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("cwd does not exist: %s", cwd)
+	}
+	id := NewUUID()
+
+	args := []string{"--mode", "rpc", "--session-id", id}
+	if name != "" {
+		args = append(args, "--name", name)
+	}
+	if provider != "" && model != "" {
+		args = append(args, "--provider", provider, "--model", model)
+	} else if model != "" {
+		if p, mid, ok := strings.Cut(model, "/"); ok {
+			args = append(args, "--provider", p, "--model", mid)
+		} else {
+			args = append(args, "--model", model)
+		}
+	}
+
+	cmd := exec.Command(m.piBin, args...)
+	cmd.Dir = cwd
+	cmd.Env = append(os.Environ(), "PIDUX_HOSTED=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return "", err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	cmd.Stderr = os.Stderr // pi diagnostics land in the daemon's journal
+
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("start pi: %w", err)
+	}
+
+	pid := cmd.Process.Pid
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	sess := &db.Session{ID: id, Mode: "hosted", Cwd: cwd, Status: "idle", Pid: &pid, CreatedAt: now, LastActiveAt: now}
+	if name != "" {
+		sess.Name = &name
+	}
+	if err := m.db.UpsertSession(sess); err != nil {
+		cmd.Process.Kill()
+		return "", err
+	}
+
+	p := &Proc{SessionID: id, cmd: cmd, stdin: stdin, stdout: stdout, pending: map[string]chan *Response{}, alive: true}
+	m.mu.Lock()
+	m.procs[id] = p
+	m.mu.Unlock()
+
+	ingest.BroadcastSession(m.db, m.hub, id)
+
+	go m.readLoop(p)
+	go m.waitExit(p)
+	go m.attachTail(id, cwd)
+
+	if prompt != "" {
+		go func() {
+			// give pi a moment to initialize before prompting
+			time.Sleep(1200 * time.Millisecond)
+			if _, err := m.Prompt(id, prompt, ""); err != nil {
+				log.Printf("hosted %s initial prompt: %v", id, err)
+			}
+		}()
+	}
+	return id, nil
+}
+
+// attachTail waits for pi to create the session jsonl file and starts tailing it.
+func (m *Manager) attachTail(id, cwd string) {
+	glob := filepath.Join(m.sessionsDir, mangle(cwd), "*_"+id+".jsonl")
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		matches, _ := filepath.Glob(glob)
+		if len(matches) > 0 {
+			m.tails.Watch(id, matches[0], "hosted")
+			if s, _ := m.db.GetSession(id); s != nil {
+				s.SessionFile = &matches[0]
+				_ = m.db.UpsertSession(s)
+			}
+			// populate model/provider from get_state
+			if resp, err := m.Command(id, map[string]any{"type": "get_state"}, 5*time.Second); err == nil && len(resp.Data) > 0 {
+				var st struct {
+					Model struct {
+						ID       string `json:"id"`
+						Provider string `json:"provider"`
+					} `json:"model"`
+				}
+				if json.Unmarshal(resp.Data, &st) == nil && st.Model.ID != "" {
+					if s, _ := m.db.GetSession(id); s != nil {
+						s.Model = &st.Model.ID
+						if st.Model.Provider != "" {
+							s.Provider = &st.Model.Provider
+						}
+						_ = m.db.UpsertSession(s)
+						ingest.BroadcastSession(m.db, m.hub, id)
+					}
+				}
+			}
+			return
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	log.Printf("hosted %s: session file not found under %s", id, filepath.Dir(glob))
+}
+
+func mangle(cwd string) string {
+	r := strings.NewReplacer("/", "-", "\\", "-", ":", "-")
+	return "--" + r.Replace(strings.TrimPrefix(cwd, "/")) + "--"
+}
+
+func (m *Manager) get(id string) (*Proc, error) {
+	m.mu.Lock()
+	p := m.procs[id]
+	m.mu.Unlock()
+	if p == nil || !p.alive {
+		return nil, errors.New("no hosted process for session " + id)
+	}
+	return p, nil
+}
+
+// Command writes one RPC command and waits for its correlated response.
+func (m *Manager) Command(id string, cmd map[string]any, timeout time.Duration) (*Response, error) {
+	p, err := m.get(id)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.reqSeq++
+	reqID := fmt.Sprintf("pidux-%d", p.reqSeq)
+	cmd["id"] = reqID
+	ch := make(chan *Response, 1)
+	p.pending[reqID] = ch
+	data, _ := json.Marshal(cmd)
+	p.mu.Unlock()
+
+	if _, err := p.stdin.Write(append(data, '\n')); err != nil {
+		p.mu.Lock()
+		delete(p.pending, reqID)
+		p.mu.Unlock()
+		return nil, err
+	}
+	select {
+	case resp := <-ch:
+		if !resp.Success {
+			return resp, errors.New(resp.Error)
+		}
+		return resp, nil
+	case <-time.After(timeout):
+		p.mu.Lock()
+		delete(p.pending, reqID)
+		p.mu.Unlock()
+		return nil, fmt.Errorf("rpc command %v timed out", cmd["type"])
+	}
+}
+
+// Prompt sends a user prompt. deliverAs: "" (idle), "steer", or "followUp".
+func (m *Manager) Prompt(id, text, deliverAs string) (*Response, error) {
+	cmd := map[string]any{"type": "prompt", "message": text}
+	if deliverAs != "" {
+		cmd["streamingBehavior"] = deliverAs
+	}
+	resp, err := m.Command(id, cmd, 30*time.Second)
+	if err == nil {
+		m.db.SetSessionStatus(id, "running")
+		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+	}
+	return resp, err
+}
+
+func (m *Manager) Abort(id string) (*Response, error) {
+	resp, err := m.Command(id, map[string]any{"type": "abort"}, 15*time.Second)
+	if err == nil {
+		m.db.SetSessionStatus(id, "idle")
+		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+	}
+	return resp, err
+}
+
+// Stop requests an orderly shutdown (stdin EOF + SIGTERM) and stops tailing.
+func (m *Manager) Stop(id string) error {
+	p, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	m.tails.Unwatch(id)
+	p.stdin.Close()
+	go func() {
+		time.Sleep(6 * time.Second)
+		if p.alive {
+			p.cmd.Process.Kill()
+		}
+	}()
+	return nil
+}
+
+func (m *Manager) IsHosted(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.procs[id]
+	return ok
+}
+
+func (m *Manager) readLoop(p *Proc) {
+	scanner := bufio.NewScanner(p.stdout)
+	scanner.Buffer(make([]byte, 8*1024*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var rec struct {
+			Type   string `json:"type"`
+			ID     string `json:"id"`
+			Delta  string `json:"delta"`
+			Source string `json:"source"`
+		}
+		if err := json.Unmarshal(line, &rec); err != nil {
+			continue
+		}
+		switch rec.Type {
+		case "response":
+			var r Response
+			if json.Unmarshal(line, &r) != nil {
+				continue
+			}
+			if r.ID != "" {
+				p.mu.Lock()
+				ch := p.pending[r.ID]
+				delete(p.pending, r.ID)
+				p.mu.Unlock()
+				if ch != nil {
+					ch <- &r
+				}
+			}
+		case "message_update":
+			var upd struct {
+				AssistantMessageEvent struct {
+					Type  string `json:"type"`
+					Delta string `json:"delta"`
+				} `json:"assistantMessageEvent"`
+			}
+			if json.Unmarshal(line, &upd) == nil && upd.AssistantMessageEvent.Type == "text_delta" {
+				m.hub.Broadcast(hub.NewEvent("delta", p.SessionID,
+					map[string]string{"text": upd.AssistantMessageEvent.Delta}))
+			}
+		case "agent_start":
+			m.db.SetSessionStatus(p.SessionID, "running")
+			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "running"}))
+		case "agent_settled":
+			m.db.SetSessionStatus(p.SessionID, "idle")
+			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "idle"}))
+			m.hub.Broadcast(hub.NewEvent("agent_settled", p.SessionID, nil))
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		log.Printf("hosted %s stdout: %v", p.SessionID, err)
+	}
+}
+
+func (m *Manager) waitExit(p *Proc) {
+	err := p.cmd.Wait()
+	p.mu.Lock()
+	p.alive = false
+	for _, ch := range p.pending {
+		close(ch)
+	}
+	p.pending = map[string]chan *Response{}
+	p.mu.Unlock()
+
+	m.mu.Lock()
+	delete(m.procs, p.SessionID)
+	m.mu.Unlock()
+	m.tails.Unwatch(p.SessionID)
+
+	m.db.SetSessionStatus(p.SessionID, "exited")
+	m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "exited"}))
+	if err != nil {
+		log.Printf("hosted %s exited: %v", p.SessionID, err)
+	}
+}
+
+// Shutdown stops all hosted processes.
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	ids := make([]string, 0, len(m.procs))
+	for id := range m.procs {
+		ids = append(ids, id)
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		m.Stop(id)
+	}
+	time.Sleep(500 * time.Millisecond)
+}
