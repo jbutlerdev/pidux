@@ -349,17 +349,110 @@ func (m *Manager) Command(id string, cmd map[string]any, timeout time.Duration) 
 }
 
 // Prompt sends a user prompt. deliverAs: "" (idle), "steer", or "followUp".
+// Slash-command text is passed through verbatim: pi itself runs extension
+// commands and expands prompt templates and skill commands (/skill:name).
 func (m *Manager) Prompt(id, text, deliverAs string) (*Response, error) {
 	cmd := map[string]any{"type": "prompt", "message": text}
 	if deliverAs != "" {
 		cmd["streamingBehavior"] = deliverAs
 	}
 	resp, err := m.Command(id, cmd, 30*time.Second)
-	if err == nil {
+	if err != nil {
+		return resp, err
+	}
+	// "handled" means an extension command consumed the prompt: no agent
+	// run starts, so the session must stay idle instead of flashing running.
+	if Disposition(resp) != "handled" {
 		m.db.SetSessionStatus(id, "running")
 		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
 	}
-	return resp, err
+	return resp, nil
+}
+
+// Disposition reports what pi did with an accepted prompt: "started",
+// "queued", or "handled" (an extension command consumed it).
+func Disposition(resp *Response) string {
+	if resp == nil || len(resp.Data) == 0 {
+		return ""
+	}
+	var d struct {
+		Disposition string `json:"disposition"`
+	}
+	if json.Unmarshal(resp.Data, &d) != nil {
+		return ""
+	}
+	return d.Disposition
+}
+
+// GetCommands returns the raw get_commands payload (extension commands,
+// prompt templates, and skills — everything pi lets the user type as /name).
+func (m *Manager) GetCommands(id string) (json.RawMessage, error) {
+	resp, err := m.Command(id, map[string]any{"type": "get_commands"}, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Data, nil
+}
+
+// RunBuiltin maps a built-in TUI slash command to its dedicated RPC command.
+// Built-ins do NOT execute through prompt (pi only checks extension
+// commands, templates, and skills there), so the daemon must translate them.
+func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
+	args = strings.TrimSpace(args)
+	var cmd map[string]any
+	switch name {
+	case "compact":
+		cmd = map[string]any{"type": "compact"}
+		if args != "" {
+			cmd["customInstructions"] = args
+		}
+	case "model":
+		if args == "" {
+			return nil, errors.New("usage: /model provider/model")
+		}
+		provider, modelID, ok := strings.Cut(args, "/")
+		if !ok {
+			provider, modelID = "", args
+		}
+		cmd = map[string]any{"type": "set_model", "provider": provider, "modelId": modelID}
+	case "thinking":
+		switch args {
+		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		default:
+			return nil, fmt.Errorf("invalid thinking level %q (off|minimal|low|medium|high|xhigh|max)", args)
+		}
+		cmd = map[string]any{"type": "set_thinking_level", "level": args}
+	case "clone":
+		cmd = map[string]any{"type": "clone"}
+	case "session":
+		cmd = map[string]any{"type": "get_session_stats"}
+	default:
+		return nil, fmt.Errorf("builtin /%s cannot be run over RPC", name)
+	}
+	return m.Command(id, cmd, 120*time.Second)
+}
+
+// UiResponse forwards the client's answer to a blocked extension dialog
+// (extension_ui_request) back into the RPC child's stdin. The map must carry
+// the dialog's "id" plus exactly one of "value", "confirmed", or
+// "cancelled"; "type" is filled in here.
+func (m *Manager) UiResponse(id string, resp map[string]any) error {
+	p, err := m.get(id)
+	if err != nil {
+		return err
+	}
+	if _, ok := resp["id"].(string); !ok {
+		return errors.New("ui response requires the dialog id")
+	}
+	resp["type"] = "extension_ui_response"
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if _, err := p.stdin.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (m *Manager) Abort(id string) (*Response, error) {
@@ -445,6 +538,11 @@ func (m *Manager) readLoop(p *Proc) {
 			m.db.SetSessionStatus(p.SessionID, "idle")
 			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "idle"}))
 			m.hub.Broadcast(hub.NewEvent("agent_settled", p.SessionID, nil))
+		case "extension_ui_request":
+			// Relay the whole record (method, id, title, options, …) so remote
+			// clients can render ctx.ui dialogs; dialogs block until a client
+			// POSTs an extension_ui_response via UiResponse.
+			m.hub.Broadcast(hub.NewEvent("session_ui", p.SessionID, json.RawMessage(line)))
 		}
 	}
 	if err := scanner.Err(); err != nil {

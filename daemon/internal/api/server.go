@@ -11,9 +11,9 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
-	"sync"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -40,6 +40,10 @@ type Server struct {
 	// prompt double-submit guard: session id -> last accepted prompt
 	promptMu    sync.Mutex
 	lastPrompts map[string]promptStamp
+
+	// discovered-commands cache (get_commands is a live RPC round-trip)
+	cmdMu    sync.Mutex
+	cmdCache map[string]cmdCacheEntry
 }
 
 type promptStamp struct {
@@ -47,10 +51,38 @@ type promptStamp struct {
 	at   time.Time
 }
 
+type cmdCacheEntry struct {
+	data json.RawMessage
+	at   time.Time
+}
+
+const commandsCacheTTL = 20 * time.Second
+
+// builtinCommands mirrors the subset of pi's built-in TUI commands that have
+// a dedicated RPC command (see hosted.RunBuiltin). They are appended to the
+// discovered-commands list so clients can render every flavor of slash
+// command as one first-class palette.
+var builtinCommands = []map[string]any{
+	{"name": "compact", "description": "Compact the context (optional custom instructions)", "source": "builtin"},
+	{"name": "model", "description": "Switch model — /model provider/model", "source": "builtin"},
+	{"name": "thinking", "description": "Set thinking level — off|minimal|low|medium|high|xhigh|max", "source": "builtin"},
+	{"name": "clone", "description": "Duplicate the session at the current position", "source": "builtin"},
+	{"name": "session", "description": "Show token usage and cost statistics", "source": "builtin"},
+}
+
+func isBuiltinCommand(name string) bool {
+	for _, b := range builtinCommands {
+		if b["name"] == name {
+			return true
+		}
+	}
+	return false
+}
+
 func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, web fs.FS) *Server {
 	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, web: web,
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
-		lastPrompts: map[string]promptStamp{}}
+		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -66,6 +98,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/sessions/{id}", s.auth(s.handleDeleteSession))
 	mux.Handle("GET /api/sessions/{id}/messages", s.auth(s.handleMessages))
 	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
+	mux.Handle("GET /api/sessions/{id}/commands", s.auth(s.handleCommands))
+	mux.Handle("POST /api/sessions/{id}/ui", s.auth(s.handleUIResponse))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
 	mux.Handle("POST /api/sessions/{id}/archive", s.auth(s.handleArchive))
@@ -253,12 +287,36 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Built-in slash commands (/compact, /model, /thinking, /clone, /session)
+	// do not execute via RPC prompt — the daemon translates them into the
+	// dedicated RPC commands. Discovered pi commands (extension/template/
+	// skill) with a colliding name always win, so this only fires for names
+	// pi itself does not know.
+	if s.hosted.IsHosted(id) && req.DeliverAs == "" {
+		if name, args, ok := parseSlashCommand(req.Text); ok && isBuiltinCommand(name) {
+			if !s.hasDiscoveredNamed(id, name) {
+				resp, err := s.hosted.RunBuiltin(id, name, args)
+				if err != nil {
+					writeErr(w, 502, err.Error())
+					return
+				}
+				s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{
+					"text": req.Text, "source": "remote", "command": "builtin"}))
+				writeJSON(w, 200, map[string]any{"ok": true, "command": "builtin", "data": resp.Data})
+				return
+			}
+		}
+	}
+
+	disposition := ""
 	switch {
 	case s.hosted.IsHosted(id):
-		if _, err := s.hosted.Prompt(id, req.Text, req.DeliverAs); err != nil {
+		resp, err := s.hosted.Prompt(id, req.Text, req.DeliverAs)
+		if err != nil {
 			writeErr(w, 502, err.Error())
 			return
 		}
+		disposition = hosted.Disposition(resp)
 	case s.hub.HasExt(id):
 		cmd := map[string]any{"type": "prompt", "text": req.Text}
 		if req.DeliverAs != "" {
@@ -292,7 +350,136 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{"text": req.Text, "source": "remote"}))
+	evData := map[string]string{"text": req.Text, "source": "remote"}
+	if disposition != "" {
+		evData["disposition"] = disposition
+	}
+	s.hub.Broadcast(hub.NewEvent("user_prompt", id, evData))
+	writeJSON(w, 200, map[string]any{"ok": true, "disposition": disposition})
+}
+
+// parseSlashCommand splits "/name rest" into ("name", "rest", true).
+func parseSlashCommand(text string) (name, args string, ok bool) {
+	t := strings.TrimSpace(text)
+	if !strings.HasPrefix(t, "/") {
+		return "", "", false
+	}
+	name, args, _ = strings.Cut(strings.TrimPrefix(t, "/"), " ")
+	name = strings.ToLower(strings.TrimSpace(name))
+	return name, strings.TrimSpace(args), name != ""
+}
+
+// discoveredCommands returns the session's pi-discovered slash commands
+// (extension commands, prompt templates, skills) as a JSON array, cached for
+// commandsCacheTTL. Hosted sessions answer via the get_commands RPC; attached
+// sessions via pi.getCommands() over the extension websocket.
+func (s *Server) discoveredCommands(id string, force bool) (json.RawMessage, error) {
+	if !force {
+		s.cmdMu.Lock()
+		e, ok := s.cmdCache[id]
+		s.cmdMu.Unlock()
+		if ok && time.Since(e.at) < commandsCacheTTL {
+			return e.data, nil
+		}
+	}
+	var data json.RawMessage
+	switch {
+	case s.hosted.IsHosted(id):
+		raw, err := s.hosted.GetCommands(id)
+		if err != nil {
+			return nil, err
+		}
+		var d struct {
+			Commands json.RawMessage `json:"commands"`
+		}
+		if json.Unmarshal(raw, &d) != nil {
+			return nil, fmt.Errorf("bad get_commands payload")
+		}
+		data = d.Commands
+	case s.hub.HasExt(id):
+		reqID := "cmds-" + hosted.NewUUID()
+		payload, err := s.hub.RequestExt(id, reqID, map[string]any{
+			"type": "get_commands", "req_id": reqID, "session_id": id}, 10*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		data = payload // the extension's "commands" field, already a JSON array
+	default:
+		return nil, fmt.Errorf("session is not live (no hosted process or attached pi extension)")
+	}
+	if len(data) == 0 {
+		data = json.RawMessage("[]")
+	}
+	s.cmdMu.Lock()
+	s.cmdCache[id] = cmdCacheEntry{data: data, at: time.Now()}
+	s.cmdMu.Unlock()
+	return data, nil
+}
+
+// hasDiscoveredNamed reports whether pi itself knows a command under this
+// exact name (so discovered commands shadow the daemon-synthesized builtins).
+func (s *Server) hasDiscoveredNamed(id, name string) bool {
+	data, err := s.discoveredCommands(id, false)
+	if err != nil {
+		return false
+	}
+	var cmds []struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(data, &cmds) != nil {
+		return false
+	}
+	for _, c := range cmds {
+		if strings.EqualFold(c.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// handleCommands lists every slash command available in the session:
+// pi's discovered commands (extensions, prompt templates, skills) plus, for
+// hosted sessions, the daemon-mapped built-ins.
+func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	data, err := s.discoveredCommands(id, r.URL.Query().Get("refresh") == "1")
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	var list []json.RawMessage
+	_ = json.Unmarshal(data, &list)
+	if list == nil {
+		list = []json.RawMessage{}
+	}
+	if s.hosted.IsHosted(id) {
+		for _, b := range builtinCommands {
+			if bj, err := json.Marshal(b); err == nil {
+				list = append(list, bj)
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"commands": list})
+}
+
+// handleUIResponse forwards a client's answer for a blocked ctx.ui dialog
+// (select/confirm/input/editor) into the hosted RPC child's stdin.
+func (s *Server) handleUIResponse(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var body map[string]any
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeErr(w, 400, "bad json")
+		return
+	}
+	if !s.hosted.IsHosted(id) {
+		// attached sessions render ctx.ui dialogs natively in their TUI
+		writeErr(w, 409, "session is not hosted (the TUI answers its own dialogs)")
+		return
+	}
+	if err := s.hosted.UiResponse(id, body); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -515,17 +702,19 @@ func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
 // --- extension websocket ---
 
 type extMsg struct {
-	Type        string `json:"type"`
-	SessionID   string `json:"session_id"`
-	SessionFile string `json:"session_file"`
-	Cwd         string `json:"cwd"`
-	Name        string `json:"name"`
-	Model       string `json:"model"`
-	Provider    string `json:"provider"`
-	Pid         int    `json:"pid"`
-	Status      string `json:"status"`
-	Event       string `json:"event"`
-	Text        string `json:"text"`
+	Type        string          `json:"type"`
+	SessionID   string          `json:"session_id"`
+	SessionFile string          `json:"session_file"`
+	Cwd         string          `json:"cwd"`
+	Name        string          `json:"name"`
+	Model       string          `json:"model"`
+	Provider    string          `json:"provider"`
+	Pid         int             `json:"pid"`
+	Status      string          `json:"status"`
+	Event       string          `json:"event"`
+	Text        string          `json:"text"`
+	ReqID       string          `json:"req_id"`
+	Commands    json.RawMessage `json:"commands"`
 }
 
 func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
@@ -605,6 +794,12 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 					s.db.SetSessionName(m.SessionID, m.Name)
 					ingest.BroadcastSession(s.db, s.hub, m.SessionID)
 				}
+			}
+
+		case "commands":
+			// reply to a RequestExt get_commands (pi.getCommands() from the extension)
+			if m.ReqID != "" {
+				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Commands)
 			}
 
 		case "shutdown":

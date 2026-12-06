@@ -89,14 +89,32 @@ export default function (pi: ExtensionAPI) {
           opts.deliverAs = msg.deliverAs;
         }
         try {
+          // expandPromptTemplates is what makes pi check extension commands
+          // (/name) and expand skill commands (/skill:name) + prompt
+          // templates for remotely injected text — without it a slash
+          // command would land as a literal "/name" user message.
+          opts.expandPromptTemplates = true;
           if (ctx.isIdle()) {
-            pi.sendUserMessage(String(msg.text ?? ""));
+            pi.sendUserMessage(String(msg.text ?? ""), opts);
           } else {
-            pi.sendUserMessage(String(msg.text ?? ""), { deliverAs: opts.deliverAs ?? "steer" });
+            pi.sendUserMessage(String(msg.text ?? ""), { ...opts, deliverAs: opts.deliverAs ?? "steer" });
           }
           ctx.ui.notify("pidux: remote prompt received", "info");
         } catch (err: any) {
           ctx.ui.notify(`pidux: prompt failed: ${err?.message ?? err}`, "error");
+        }
+      } else if (msg.type === "get_commands") {
+        // Remote clients render a slash palette from this; the list matches
+        // the TUI autocomplete (extensions, then templates, then skills).
+        try {
+          send({
+            type: "commands",
+            req_id: msg.req_id,
+            session_id: ctx.sessionManager.getSessionId(),
+            commands: pi.getCommands(),
+          });
+        } catch {
+          send({ type: "commands", req_id: msg.req_id, session_id: ctx.sessionManager.getSessionId(), commands: [] });
         }
       } else if (msg.type === "set_name") {
         try {

@@ -3,6 +3,7 @@ package hub
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"sync"
@@ -31,6 +32,9 @@ type Hub struct {
 	mu      sync.Mutex
 	clients map[*client]struct{}
 	exts    map[string]*extConn // by session id
+	// extPending correlates RequestExt calls with the extension's reply,
+	// keyed by sessionID + "\x00" + reqID.
+	extPending map[string]chan json.RawMessage
 }
 
 type client struct {
@@ -43,7 +47,9 @@ type extConn struct {
 	mu   sync.Mutex
 }
 
-func New() *Hub { return &Hub{clients: map[*client]struct{}{}, exts: map[string]*extConn{}} }
+func New() *Hub {
+	return &Hub{clients: map[*client]struct{}{}, exts: map[string]*extConn{}, extPending: map[string]chan json.RawMessage{}}
+}
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
@@ -183,3 +189,48 @@ func (h *Hub) SendToExt(sessionID string, v any) error {
 }
 
 var ErrNoExtension = errors.New("no extension connection for session")
+
+// RequestExt sends a JSON request to the session's pi extension (the payload
+// must carry "req_id") and waits for the extension to answer with a matching
+// message routed here via DeliverExt.
+func (h *Hub) RequestExt(sessionID, reqID string, v any, timeout time.Duration) (json.RawMessage, error) {
+	key := sessionID + "\x00" + reqID
+	ch := make(chan json.RawMessage, 1)
+	h.mu.Lock()
+	e := h.exts[sessionID]
+	h.extPending[key] = ch
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		delete(h.extPending, key)
+		h.mu.Unlock()
+	}()
+	if e == nil {
+		return nil, ErrNoExtension
+	}
+	e.mu.Lock()
+	err := e.conn.WriteJSON(v)
+	e.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case payload := <-ch:
+		return payload, nil
+	case <-time.After(timeout):
+		return nil, fmt.Errorf("extension request %v timed out", reqID)
+	}
+}
+
+// DeliverExt hands an extension reply to its waiting RequestExt caller.
+func (h *Hub) DeliverExt(sessionID, reqID string, payload json.RawMessage) {
+	h.mu.Lock()
+	ch := h.extPending[sessionID+"\x00"+reqID]
+	h.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- payload:
+		default:
+		}
+	}
+}

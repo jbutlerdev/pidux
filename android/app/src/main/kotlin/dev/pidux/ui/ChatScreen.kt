@@ -23,9 +23,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
@@ -45,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pidux.api.ChatMessage
 import dev.pidux.api.Session
+import dev.pidux.api.SlashCommand
 import dev.pidux.repo.PiduxRepo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -52,8 +56,10 @@ import androidx.datastore.preferences.core.edit
 import dev.pidux.dataStore
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -79,6 +85,21 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var generating by remember { mutableStateOf(false) }
     var renderMd by remember(sessionId) { mutableStateOf(PiduxRepo.mdRender.value) }
     val context = androidx.compose.ui.platform.LocalContext.current
+
+    // ── slash commands (extensions, prompt templates, skills, built-ins) ──
+    var commands by remember { mutableStateOf<List<SlashCommand>>(emptyList()) }
+    /** blocked ctx.ui dialog from the hosted session (extension_ui_request) */
+    var uiReq by remember { mutableStateOf<JsonObject?>(null) }
+    var uiText by remember { mutableStateOf("") }
+    var snackbar by remember { mutableStateOf<String?>(null) }
+
+    suspend fun refreshCommands() {
+        try { commands = api.commands(sessionId) } catch (_: Exception) {}
+    }
+    LaunchedEffect(sessionId) { refreshCommands() }
+    LaunchedEffect(snackbar) {
+        if (snackbar != null) { delay(5000); snackbar = null }
+    }
 
     val listState = rememberLazyListState()
     // reverseLayout: index 0 is the bottom of the chat
@@ -172,6 +193,20 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     session = session?.copy(status = st)
                 }
                 "agent_settled" -> streaming = null
+                "session_ui" -> {
+                    // extension ctx.ui interactions relayed by the daemon:
+                    // dialogs block the pi child until answered via /ui,
+                    // notify/setStatus are fire-and-forget.
+                    val o = ev.data as? JsonObject ?: return@collect
+                    when (o["method"]?.jsonPrimitive?.contentOrNull) {
+                        "notify" -> snackbar = o["message"]?.jsonPrimitive?.contentOrNull ?: "pidux"
+                        "select", "confirm", "input", "editor" -> {
+                            uiText = o["prefill"]?.jsonPrimitive?.contentOrNull ?: ""
+                            uiReq = o
+                        }
+                        else -> Unit // setStatus/setWidget/setTitle: no surface yet
+                    }
+                }
                 "session" -> {
                     (ev.data as? JsonObject)?.let {
                         session = api.json.decodeFromJsonElement(Session.serializer(), it)
@@ -398,10 +433,100 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             }
 
             HorizontalDivider()
+
+            // transient feedback line (extension notifies, built-in command results)
+            snackbar?.let { msg ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)
+                        .clickable { snackbar = null },
+                ) {
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            msg,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 3, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+
+            // ── slash command palette: appears the moment the message starts
+            // with "/" and filters live, covering extension commands, prompt
+            // templates, skills, and built-ins with equal billing.
+            val slashQuery = remember(input) {
+                if (input.startsWith("/") && !input.contains(' ') && !input.contains('\n'))
+                    input.substring(1).lowercase() else null
+            }
+            val slashMatches = remember(slashQuery, commands) {
+                slashQuery?.let { q ->
+                    commands.filter { it.name.lowercase().startsWith(q) }
+                        .sortedBy { it.name.lowercase().indexOf(q) }
+                        .take(8)
+                } ?: emptyList()
+            }
+            if (slashMatches.isNotEmpty()) {
+                Card(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    shape = RoundedCornerShape(16.dp),
+                ) {
+                    Column {
+                        slashMatches.forEach { c ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable { input = "/" + c.name + " " }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    slashIcon(c.source), null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = slashTint(c.source),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        "/" + c.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (!c.description.isNullOrBlank()) {
+                                        Text(
+                                            c.description,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    c.kindLabel + (c.scope?.let { " · $it" } ?: ""),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = slashTint(c.source),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Row(
                 Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
+                IconButton(
+                    onClick = { if (!input.startsWith("/")) input = "/$input" else input = input.removePrefix("/") },
+                ) {
+                    Text("/", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
@@ -426,7 +551,20 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         scope.launch { listState.animateScrollToItem(0) }
                         scope.launch {
                             try {
-                                api.sendPrompt(sessionId, text, if (live) "steer" else null)
+                                val resp = api.sendPrompt(sessionId, text, if (live) "steer" else null)
+                                // Surface what the daemon did with the slash command:
+                                // built-in results (compaction numbers, model switch,
+                                // stats) and extension commands that consumed the prompt.
+                                runCatching {
+                                    val o = api.json.parseToJsonElement(resp).jsonObject
+                                    when {
+                                        o["command"]?.jsonPrimitive?.contentOrNull == "builtin" ->
+                                            snackbar = builtinFeedback(text, o["data"] as? JsonObject)
+                                        o["disposition"]?.jsonPrimitive?.contentOrNull == "handled" ->
+                                            snackbar = "Ran " + text.substringBefore(' ')
+                                    }
+                                }
+                                if (text.startsWith("/")) refreshCommands()
                             } catch (e: Exception) {
                                 error = e.message
                             }
@@ -474,6 +612,84 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { renameOpen = false }) { Text("Cancel") } },
         )
+    }
+
+    // ── hosted-session extension dialogs (ctx.ui.select/confirm/input/editor
+    // relayed as extension_ui_request; pi blocks until we POST /ui) ──
+    uiReq?.let { req ->
+        val dialogId = req["id"]?.jsonPrimitive?.contentOrNull
+        val title = req["title"]?.jsonPrimitive?.contentOrNull ?: "Extension"
+        val message = req["message"]?.jsonPrimitive?.contentOrNull
+        val options = (req["options"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?: emptyList()
+
+        fun answer(value: String? = null, confirmed: Boolean? = null, cancelled: Boolean = false) {
+            uiReq = null
+            if (dialogId == null) return
+            scope.launch {
+                try {
+                    api.uiRespond(sessionId, dialogId, value, confirmed, cancelled)
+                } catch (e: Exception) {
+                    error = e.message
+                }
+            }
+        }
+
+        when (req["method"]?.jsonPrimitive?.contentOrNull) {
+            "select" -> AlertDialog(
+                onDismissRequest = { answer(cancelled = true) },
+                title = { Text(title) },
+                text = {
+                    Column {
+                        options.forEach { opt ->
+                            TextButton(
+                                onClick = { answer(value = opt) },
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            ) { Text(opt) }
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = { TextButton(onClick = { answer(cancelled = true) }) { Text("Cancel") } },
+            )
+            "confirm" -> AlertDialog(
+                onDismissRequest = { answer(confirmed = false) },
+                title = { Text(title) },
+                text = { message?.let { Text(it) } },
+                confirmButton = { TextButton(onClick = { answer(confirmed = true) }) { Text("Yes") } },
+                dismissButton = { TextButton(onClick = { answer(confirmed = false) }) { Text("No") } },
+            )
+            "input" -> AlertDialog(
+                onDismissRequest = { answer(cancelled = true) },
+                title = { Text(title) },
+                text = {
+                    OutlinedTextField(
+                        value = uiText,
+                        onValueChange = { uiText = it },
+                        singleLine = true,
+                        placeholder = { req["placeholder"]?.jsonPrimitive?.contentOrNull?.let { Text(it) } },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = { TextButton(onClick = { answer(value = uiText) }) { Text("Send") } },
+                dismissButton = { TextButton(onClick = { answer(cancelled = true) }) { Text("Cancel") } },
+            )
+            "editor" -> AlertDialog(
+                onDismissRequest = { answer(cancelled = true) },
+                title = { Text(title) },
+                text = {
+                    OutlinedTextField(
+                        value = uiText,
+                        onValueChange = { uiText = it },
+                        minLines = 6,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = { TextButton(onClick = { answer(value = uiText) }) { Text("Send") } },
+                dismissButton = { TextButton(onClick = { answer(cancelled = true) }) { Text("Cancel") } },
+            )
+            else -> uiReq = null
+        }
     }
 }
 
@@ -733,5 +949,59 @@ private fun WorkingDots(color: Color, size: androidx.compose.ui.unit.Dp = 5.dp) 
                     .background(color.copy(alpha = alpha))
             )
         }
+    }
+}
+
+// ── slash command palette helpers ──────────────────────────────────────────
+
+/** Distinct icon per command flavor so extensions, templates, skills, and
+ *  built-ins all read as first-class citizens in the palette. */
+@Composable
+private fun slashIcon(source: String) = when (source) {
+    "skill" -> Icons.Filled.Bolt
+    "prompt" -> Icons.Filled.Description
+    "builtin" -> Icons.Filled.Settings
+    else -> Icons.Filled.Build // extension
+}
+
+@Composable
+private fun slashTint(source: String) = when (source) {
+    "skill" -> MaterialTheme.colorScheme.tertiary
+    "prompt" -> MaterialTheme.colorScheme.secondary
+    "builtin" -> MaterialTheme.colorScheme.outline
+    else -> MaterialTheme.colorScheme.primary // extension
+}
+
+/** Human summary of a daemon-executed built-in command result (/compact,
+ *  /model, /thinking, /clone, /session → compact/set_model/… RPC data). */
+private fun builtinFeedback(text: String, data: JsonObject?): String {
+    val name = text.trim().removePrefix("/").substringBefore(' ').lowercase()
+    val d = data ?: return "Ran /$name"
+    fun str(vararg path: String): String? {
+        var cur: kotlinx.serialization.json.JsonElement? = d
+        for (k in path) cur = (cur as? JsonObject)?.get(k)
+        return cur?.jsonPrimitive?.contentOrNull
+    }
+    return when (name) {
+        "compact" -> {
+            val before = str("tokensBefore")
+            val after = str("estimatedTokensAfter")
+            if (before != null && after != null) "Compacted $before → ~$after tokens"
+            else "Context compacted"
+        }
+        "model" -> "Model set to ${str("id") ?: str("name") ?: "?"}"
+        "thinking" -> "Thinking level set"
+        "clone" -> if (d["cancelled"]?.jsonPrimitive?.contentOrNull == "true") "Clone cancelled" else "Session cloned"
+        "session" -> {
+            val total = str("tokens", "total")
+            val cost = str("cost")
+            val ctx = str("contextUsage", "percent")
+            listOfNotNull(
+                total?.let { "${it.toIntOrNull()?.let { n -> "%,d".format(n) } ?: it} tokens" },
+                cost?.let { "\$$it" },
+                ctx?.let { "context ${it}%" },
+            ).joinToString(" · ").ifBlank { "Session stats" }
+        }
+        else -> "Ran /$name"
     }
 }

@@ -42,6 +42,39 @@ data class DirsResponse(val path: String = "", val dirs: List<DirEntry> = emptyL
 @Serializable
 data class DirEntry(val name: String, val path: String)
 
+/**
+ * One slash command available in a session. [source] is what pi reports —
+ * "extension" (pi.registerCommand), "prompt" (template .md), "skill"
+ * (name prefixed "skill:") — plus "builtin" for the daemon-mapped TUI
+ * commands (/compact, /model, /thinking, /clone, /session).
+ */
+@Serializable
+data class SlashCommand(
+    val name: String,
+    val description: String? = null,
+    val source: String = "extension",
+    val sourceInfo: CommandSourceInfo? = null,
+) {
+    val scope: String? get() = sourceInfo?.scope
+    val kindLabel: String get() = when (source) {
+        "skill" -> "skill"
+        "prompt" -> "template"
+        "extension" -> "ext"
+        "builtin" -> "built-in"
+        else -> source
+    }
+}
+
+@Serializable
+data class CommandSourceInfo(
+    val path: String? = null,
+    val scope: String? = null,   // user | project | temporary
+    val origin: String? = null,
+)
+
+@Serializable
+data class CommandsResponse(val commands: List<SlashCommand> = emptyList())
+
 @Serializable
 data class ServerEvent(
     val type: String = "",
