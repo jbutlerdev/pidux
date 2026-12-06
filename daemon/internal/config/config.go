@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 )
 
@@ -30,6 +31,9 @@ type Config struct {
 	DBPath string `json:"db_path"`
 	// SessionsDir is the pi session jsonl root (default ~/.pi/agent/sessions).
 	SessionsDir string `json:"sessions_dir"`
+	// PiBin is the pi executable used for hosted sessions and name generation.
+	// Empty means auto-discover (PATH, then mise shims and common install dirs).
+	PiBin string `json:"pi_bin,omitempty"`
 }
 
 func home() string {
@@ -86,6 +90,9 @@ func Load() (*Config, error) {
 	if v := os.Getenv("PI_SESSIONS_DIR"); v != "" {
 		cfg.SessionsDir = v
 	}
+	if v := os.Getenv("PIDUX_PI_BIN"); v != "" {
+		cfg.PiBin = v
+	}
 
 	changed := false
 	if cfg.Token == "" {
@@ -106,4 +113,48 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	return &cfg, nil
+}
+
+// ResolvePiBin locates the pi executable. It honours an explicit config/env
+// override, otherwise probes PATH and the places pi is commonly installed
+// (mise shims included). systemd user services get a minimal boot-time PATH,
+// so relying on exec.LookPath alone breaks hosted sessions.
+func (c *Config) ResolvePiBin() string {
+	if c.PiBin != "" {
+		if p := expandHome(c.PiBin); p != "" && isExec(p) {
+			return p
+		}
+		if p, err := exec.LookPath(c.PiBin); err == nil {
+			return p
+		}
+	}
+	if p, err := exec.LookPath("pi"); err == nil {
+		return p
+	}
+	h := home()
+	cands := []string{
+		filepath.Join(h, ".local", "share", "mise", "shims", "pi"),
+		filepath.Join(h, ".local", "share", "mise", "installs", "pi", "latest", "pi", "pi"),
+		filepath.Join(h, ".local", "bin", "pi"),
+		"/usr/local/bin/pi",
+		"/usr/bin/pi",
+	}
+	for _, p := range cands {
+		if isExec(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+func expandHome(p string) string {
+	if len(p) > 1 && p[0] == '~' && (p[1] == '/' || p[1] == '\\') {
+		return filepath.Join(home(), p[2:])
+	}
+	return p
+}
+
+func isExec(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
 }

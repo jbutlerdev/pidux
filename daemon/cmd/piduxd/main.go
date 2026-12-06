@@ -90,8 +90,14 @@ func main() {
 
 	h := hub.New()
 	tails := tail.NewManager(d, h)
-	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, os.Getenv("PIDUX_PI_BIN"))
-	ng := namegen.New(os.Getenv("PIDUX_PI_BIN"), os.Getenv("PIDUX_NAMEGEN_MODEL"))
+	piBin := cfg.ResolvePiBin()
+	if piBin == "" {
+		log.Printf("warning: pi executable not found — hosted sessions and LLM naming disabled; set pi_bin in config.json or install pi")
+	} else {
+		log.Printf("using pi at %s", piBin)
+	}
+	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, piBin)
+	ng := namegen.New(piBin, os.Getenv("PIDUX_NAMEGEN_MODEL"))
 
 	web, err := fs.Sub(webFS, "webui")
 	if err != nil {

@@ -93,9 +93,17 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 		}
 	}
 
+	if m.piBin == "" {
+		return "", errors.New("pi executable not found — install pi or set pi_bin in ~/.config/pidux/config.json")
+	}
+
 	cmd := exec.Command(m.piBin, args...)
 	cmd.Dir = cwd
 	cmd.Env = append(os.Environ(), "PIDUX_HOSTED=1")
+	// ensure the child can resolve tools installed next to pi (mise shims etc.)
+	if dir := filepath.Dir(m.piBin); dir != "/" && dir != "." {
+		cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return "", err
