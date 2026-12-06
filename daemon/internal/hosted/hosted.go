@@ -175,9 +175,20 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 	cmd := exec.Command(m.piBin, args...)
 	cmd.Dir = cwd
 	cmd.Env = append(os.Environ(), "PIDUX_HOSTED=1")
-	// ensure the child can resolve tools installed next to pi (mise shims etc.)
+	// Hosted children get a guard bin dir first on PATH: systemctl/pkill/killall
+	// shims that refuse to let a child stop/restart the daemon that owns it
+	// (three self-inflicted outages on 2026-12-06 — stopping piduxd SIGTERMs
+	// the child's own process group mid-deploy). Sanctioned path is
+	// /usr/local/bin/piduxd-deploy, which restarts detached via setsid.
+	pathParts := []string{}
+	if st, err := os.Stat("/usr/local/pidux-child-bin"); err == nil && st.IsDir() {
+		pathParts = append(pathParts, "/usr/local/pidux-child-bin")
+	}
 	if dir := filepath.Dir(m.piBin); dir != "/" && dir != "." {
-		cmd.Env = append(cmd.Env, "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		pathParts = append(pathParts, dir)
+	}
+	if len(pathParts) > 0 {
+		cmd.Env = append(cmd.Env, "PATH="+strings.Join(pathParts, string(os.PathListSeparator))+string(os.PathListSeparator)+os.Getenv("PATH"))
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
