@@ -82,6 +82,88 @@ object PiduxRepo {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
         kotlinx.coroutines.CoroutineExceptionHandler { _, t -> android.util.Log.w("PiduxRepo", t) })
 
+    // ── Connection diagnostics (tag: pidux.diag) ───────────────────────────────
+    //
+    // Field diagnosis for the intermittent websocket/REST drops on Android 16+
+    // (local-network-permission enforcement, transient default-network switches,
+    // radio stalls). Key discriminator: if the socket dies while the network
+    // callback below stays silent (default network stays available+validated),
+    // connectivity is NOT at fault and per-uid packet drops (firewall /
+    // ACCESS_LOCAL_NETWORK enforcement) are the prime suspect.
+    private val diagRing = ArrayDeque<String>()
+    @Volatile private var lastNetState = ""
+    @Volatile private var lastRestErrAt = 0L
+
+    /** One timestamped diagnostics line → logcat (tag pidux.diag) + ring buffer. */
+    internal fun mark(msg: String) {
+        val line = "et=${android.os.SystemClock.elapsedRealtime()} " +
+            "${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())} $msg"
+        synchronized(diagRing) {
+            if (diagRing.size >= 500) diagRing.removeFirst()
+            diagRing.addLast(line)
+        }
+        android.util.Log.i("pidux.diag", msg)
+    }
+
+    /** Recent diagnostics lines, e.g. for the crash-reporter upload. */
+    fun diagDump(): String = synchronized(diagRing) { diagRing.joinToString("\n") }
+
+    internal fun restFail(server: String, err: Throwable, url: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastRestErrAt < 5_000) return // throttle: refresh runs every 10s
+        lastRestErrAt = now
+        mark("REST FAIL [$server] ${err::class.simpleName}: ${err.message} url=$url")
+    }
+
+    // ── Network watchdog ──────────────────────────────────────────────────────
+    //
+    // If a drop coincides with `net onLost` / an iface change (wlan0 ↔ tun0),
+    // the network layer caused it; if nothing fires, the kernel kept the link
+    // up and something per-uid silently discarded our packets.
+    @Volatile private var netWatched = false
+
+    fun startNetworkWatch(ctx: android.content.Context) {
+        if (netWatched) return
+        netWatched = true
+        val cm = ctx.getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+            as android.net.ConnectivityManager
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                mark("net onAvailable network=$network")
+            }
+            override fun onLost(network: android.net.Network) {
+                mark("net onLost network=$network")
+            }
+            override fun onUnavailable() {
+                mark("net onUnavailable")
+            }
+            override fun onCapabilitiesChanged(
+                network: android.net.Network,
+                caps: android.net.NetworkCapabilities,
+            ) {
+                val s = "net caps validated=" +
+                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) +
+                    " notVpn=" + caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) +
+                    " transport=" + caps.transportInfo?.javaClass?.simpleName +
+                    " unmetered=" + caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                if (s != lastNetState) {
+                    lastNetState = s
+                    mark(s)
+                }
+            }
+            override fun onLinkPropertiesChanged(
+                network: android.net.Network,
+                lp: android.net.LinkProperties,
+            ) {
+                mark("net links iface=" + lp.interfaceName +
+                    " addrs=" + lp.linkAddresses.joinToString(",") { it.address.hostAddress ?: "?" })
+            }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
+            .onSuccess { mark("net watcher registered (default callback)") }
+            .onFailure { mark("net watcher FAILED ${it::class.simpleName}: ${it.message}") }
+    }
+
     private val conns = java.util.concurrent.ConcurrentHashMap<String, ServerConn>()
     private var started = false
 
@@ -233,10 +315,12 @@ object PiduxRepo {
 
         fun ensureConnected() {
             if (!connected.value) {
+                mark("[${config.shortName}] ensureConnected: not connected → restart")
                 start()
             } else {
                 val w = ws
                 if (w != null && !w.send("{\"type\":\"ping_probe\"}")) {
+                    mark("[${config.shortName}] ensureConnected: ping_probe send FAILED → reconnect")
                     connected.value = false
                     start()
                 } else {
@@ -251,20 +335,28 @@ object PiduxRepo {
             val latch = java.util.concurrent.CountDownLatch(1)
             val request = Request.Builder().url(api.wsUrl()).build()
             val opened = java.util.concurrent.atomic.AtomicBoolean(false)
+            val msgCount = java.util.concurrent.atomic.AtomicLong()
+            var openedAt = 0L
+            mark("[${config.shortName}] ws connecting ${api.baseUrl}")
             val handle = client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     if (myGen != generation) { webSocket.cancel(); return }
                     opened.set(true)
+                    openedAt = android.os.SystemClock.elapsedRealtime()
                     ws = webSocket
                     connected.value = true
+                    mark("[${config.shortName}] ws OPEN http=${response.code}")
                     PiduxRepo.rebuild()
                     scope.launch { refreshSessions() }
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    val n = msgCount.incrementAndGet()
+                    if (n % 100 == 0L) mark("[${config.shortName}] ws alive, $n msgs")
                     val ev = try {
                         json.decodeFromString<ServerEvent>(text)
-                    } catch (_: Exception) {
+                    } catch (e: Exception) {
+                        if (n <= 3) mark("[${config.shortName}] ws msg parse error ${e::class.simpleName}: ${e.message} head=${text.take(80)}")
                         return
                     }
                     try {
@@ -280,6 +372,10 @@ object PiduxRepo {
                     ws = null
                     client.dispatcher.executorService.shutdown()
                     PiduxRepo.rebuild()
+                    mark("[${config.shortName}] ws FAILURE ${t::class.simpleName}: ${t.message} " +
+                        "http=${response?.code} msgs=${msgCount.get()} " +
+                        "up=${if (openedAt > 0) "${android.os.SystemClock.elapsedRealtime() - openedAt}ms" else "never-opened"} — " +
+                        "if no 'net' line fired at this time, suspect per-uid packet drop")
                     latch.countDown()
                 }
 
@@ -288,6 +384,7 @@ object PiduxRepo {
                     ws = null
                     client.dispatcher.executorService.shutdown()
                     PiduxRepo.rebuild()
+                    mark("[${config.shortName}] ws CLOSED code=$code reason='$reason' msgs=${msgCount.get()}")
                     latch.countDown()
                 }
             })
@@ -301,11 +398,14 @@ object PiduxRepo {
                 var waited = 0L
                 while (!opened.get() && waited < 12_000) { delay(500); waited += 500 }
                 if (!opened.get()) {
+                    mark("[${config.shortName}] ws HANDSHAKE STALLED >12s (TCP/WS never opened) — " +
+                        "classic symptom of per-uid network block, not server down")
                     runCatching { handle.cancel() }
                     latch.countDown()
                 } else {
                     delay(30 * 60_000)
                     if (myGen == generation) {
+                        mark("[${config.shortName}] ws 30-min last-resort rotation")
                         runCatching { handle.cancel() }
                         latch.countDown()
                     }
@@ -399,7 +499,8 @@ object PiduxRepo {
                     }
                 }
                 previews.value = pv
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                PiduxRepo.restFail(config.shortName, e, api.baseUrl + "/api/v1/sessions")
                 connected.value = false
             }
             PiduxRepo.rebuild()

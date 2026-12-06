@@ -28,6 +28,7 @@ class PiduxService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat()
+        PiduxRepo.startNetworkWatch(applicationContext)
         PiduxRepo.onAgentSettled = { session -> notifySettled(session) }
         PiduxRepo.start()
         return START_STICKY

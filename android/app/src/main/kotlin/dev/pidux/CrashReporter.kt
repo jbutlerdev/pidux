@@ -74,6 +74,7 @@ object CrashReporter : Thread.UncaughtExceptionHandler {
                 .put("device", "${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
                 .put("thread", t.name)
                 .put("stack", stack.take(400_000))
+                .put("diagnostics", runCatching { PiduxRepo.diagDump() }.getOrDefault("").take(20_000))
                 .toString()
             val client = OkHttpClient.Builder()
                 .connectTimeout(4, TimeUnit.SECONDS)
