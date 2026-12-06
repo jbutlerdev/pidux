@@ -48,7 +48,14 @@ class PiduxService : Service() {
             .build()
         ServiceCompat.startForeground(
             this, PiduxApp.NOTIF_SERVICE, notif,
-            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
+            when {
+                // dataSync has OS-enforced runtime limits and was observed dying with
+                // ForegroundServiceDidNotStopInTimeException; a persistent socket hub is
+                // exactly what specialUse exists for (no timeout).
+                Build.VERSION.SDK_INT >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                else -> 0
+            }
         )
         foregrounded = true
     }
@@ -59,7 +66,8 @@ class PiduxService : Service() {
             this, session.id.hashCode(),
             Intent(this, MainActivity::class.java).apply {
                 action = Intent.ACTION_VIEW
-                putExtra("open_session", "${session.serverId}/${session.id}")
+                putExtra("open_server", session.serverId)
+                putExtra("open_session", session.id)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT

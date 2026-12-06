@@ -3,7 +3,13 @@ package dev.pidux
 import android.content.Context
 import android.os.Build
 import android.util.Log
+import dev.pidux.KEY_SERVERS
+import dev.pidux.dataStore
 import dev.pidux.repo.PiduxRepo
+import dev.pidux.repo.decodeServers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,7 +54,20 @@ object CrashReporter : Thread.UncaughtExceptionHandler {
                 }
             }
 
-            // 2. upload to each usable configured server (best effort, short timeout)
+            // 2. upload to each usable configured server (best effort, short timeout).
+            // Read servers straight from DataStore: this handler must work even when
+            // the crash happens at startup, before PiduxRepo.configure() has run.
+            val servers = try {
+                runCatching {
+                    appContext?.let { ctx ->
+                        runBlocking {
+                            withTimeoutOrNull(2000) {
+                                decodeServers(ctx.dataStore.data.first()[KEY_SERVERS])
+                            }
+                        }
+                    }
+                }.getOrNull().orEmpty().ifEmpty { PiduxRepo.serverConfigs.value }
+            } catch (_: Throwable) { PiduxRepo.serverConfigs.value }
             val body = JSONObject()
                 .put("version", BuildConfig.VERSION_NAME)
                 .put("version_code", BuildConfig.VERSION_CODE)
@@ -62,7 +81,7 @@ object CrashReporter : Thread.UncaughtExceptionHandler {
                 .readTimeout(6, TimeUnit.SECONDS)
                 .build()
             val seen = HashSet<String>()
-            for (s in PiduxRepo.serverConfigs.value) {
+            for (s in servers) {
                 if (!s.usable) continue
                 val base = s.baseUrl.trimEnd('/')
                 if (!seen.add(base)) continue

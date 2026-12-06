@@ -2,6 +2,7 @@ package dev.pidux
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -103,25 +104,32 @@ class MainActivity : ComponentActivity() {
                         val nav = rememberNavController()
                         LaunchedEffect(startAt) {
                             startAt?.let {
-                                // "serverId/sessionId" (legacy bare session id = first server)
-                                val (sid, id) = if (it.contains('/'))
-                                    it.substringBefore('/') to it.substringAfter('/')
-                                else (PiduxRepo.serverConfigs.value.firstOrNull()?.id ?: "") to it
-                                nav.navigate("chat/$sid/$id")
+                                // Notification route: dedicated open_server extra + bare session id.
+                                // Legacy fallback: "serverId/sessionId" where serverId may itself
+                                // contain slashes (it is usually the base URL) — split on the LAST slash.
+                                val (sid, id) = when {
+                                    intent?.hasExtra("open_server") == true ->
+                                        intent.getStringExtra("open_server") to it
+                                    it.contains('/') ->
+                                        it.substringBeforeLast('/') to it.substringAfterLast('/')
+                                    else ->
+                                        (PiduxRepo.serverConfigs.value.firstOrNull()?.id ?: "") to it
+                                }
+                                nav.navigate("chat/${Uri.encode(sid ?: "")}/${Uri.encode(id)}")
                                 startAt = null
                             }
                         }
                         NavHost(nav, startDestination = "list") {
                             composable("list") {
                                 SessionListScreen(
-                                    onOpen = { sid, id -> nav.navigate("chat/$sid/$id") },
+                                    onOpen = { sid, id -> nav.navigate("chat/${Uri.encode(sid)}/${Uri.encode(id)}") },
                                     onNew = { nav.navigate("new") },
                                     onSettings = { nav.navigate("settings") },
                                 )
                             }
                             composable("chat/{sid}/{id}") { entry ->
                                 ChatScreen(
-                                    serverId = entry.arguments?.getString("sid") ?: "",
+                                    serverId = entry.arguments?.getString("sid")?.let { Uri.decode(it) } ?: "",
                                     sessionId = entry.arguments?.getString("id") ?: "",
                                     onBack = { nav.popBackStack() },
                                 )
@@ -131,7 +139,7 @@ class MainActivity : ComponentActivity() {
                                     onBack = { nav.popBackStack() },
                                     onCreated = { sid, id ->
                                         nav.popBackStack()
-                                        nav.navigate("chat/$sid/$id")
+                                        nav.navigate("chat/${Uri.encode(sid)}/${Uri.encode(id)}")
                                     },
                                 )
                             }
