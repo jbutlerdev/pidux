@@ -34,6 +34,13 @@ class PiduxApi(
             .build()
     }
 
+    // Slash commands can block server-side for minutes: /compact runs an LLM
+    // summarisation, /clone copies the transcript, and extension commands may
+    // wait on an operator dialog. Same client, but no 20s call cap.
+    private val longHttp by lazy {
+        http.newBuilder().callTimeout(6, TimeUnit.MINUTES).readTimeout(6, TimeUnit.MINUTES).build()
+    }
+
     val isConfigured: Boolean get() = baseUrl.isNotBlank() && token.isNotBlank()
 
     private fun base(): String {
@@ -70,8 +77,8 @@ class PiduxApi(
         return rb.build()
     }
 
-    private fun execute(request: Request): String {
-        http.newCall(request).execute().use { resp ->
+    private fun execute(request: Request, client: OkHttpClient = http): String {
+        client.newCall(request).execute().use { resp ->
             val text = resp.body?.string() ?: ""
             if (!resp.isSuccessful) error(text.ifBlank { "HTTP ${resp.code}" })
             return text
@@ -112,7 +119,9 @@ class PiduxApi(
         if (deliverAs != null) {
             body = "{\"text\":${js(text)},\"deliverAs\":${js(deliverAs)}}"
         }
-        execute(req("/api/sessions/$id/prompt", body))
+        // Slash commands block until the command completes (minutes for
+        // /compact, longer if an extension waits on a dialog).
+        execute(req("/api/sessions/$id/prompt", body), if (text.trimStart().startsWith("/")) longHttp else http)
     }
 
     /** Slash commands available in a session: pi's extension commands, prompt

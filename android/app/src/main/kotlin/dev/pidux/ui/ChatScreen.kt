@@ -92,6 +92,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var uiReq by remember { mutableStateOf<JsonObject?>(null) }
     var uiText by remember { mutableStateOf("") }
     var snackbar by remember { mutableStateOf<String?>(null) }
+    var runningCommand by remember { mutableStateOf<String?>(null) }
 
     suspend fun refreshCommands() {
         try { commands = api.commands(sessionId) } catch (_: Exception) {}
@@ -385,7 +386,9 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 contentPadding = PaddingValues(12.dp),
             ) {
                 // declared first = rendered lowest (bottom) in reverseLayout
-                if (live && streaming == null) item(key = "working") { WorkingBubble() }
+                if ((live && streaming == null) || runningCommand != null) item(key = "working") {
+                    WorkingBubble(runningCommand?.let { "Running $it…" })
+                }
                 streaming?.let { s ->
                     item(key = "stream") { Bubble(role = "assistant", text = s, streaming = true) }
                 }
@@ -550,6 +553,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         pendingWhileScrolled = 0
                         scope.launch { listState.animateScrollToItem(0) }
                         scope.launch {
+                            if (text.startsWith("/")) runningCommand = text.substringBefore(' ')
                             try {
                                 val resp = api.sendPrompt(sessionId, text, if (live) "steer" else null)
                                 // Surface what the daemon did with the slash command:
@@ -568,6 +572,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             } catch (e: Exception) {
                                 error = e.message
                             }
+                            runningCommand = null
                             sending = false
                         }
                     },
@@ -899,9 +904,10 @@ private fun ToolBubble(m: ChatMessage) {
     }
 }
 
-/** "Agent is working" bubble with animated dots. */
+/** "Agent is working" bubble with animated dots; label overrides the text
+ *  (e.g. "Running /compact…" while a slash command blocks the request). */
 @Composable
-private fun WorkingBubble() {
+private fun WorkingBubble(label: String? = null) {
     Row(
         Modifier.fillMaxWidth().padding(vertical = 3.dp),
         horizontalArrangement = Arrangement.Start
@@ -917,7 +923,7 @@ private fun WorkingBubble() {
                 WorkingDots(color = MaterialTheme.colorScheme.primary, size = 7.dp)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "working…",
+                    label ?: "working…",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
