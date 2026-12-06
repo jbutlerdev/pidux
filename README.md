@@ -123,6 +123,12 @@ the ➕ button: pick a working directory (browse or create one), optionally set
 provider/model, and type a first prompt — the daemon spawns `pi --mode rpc`
 in that directory and streams the reply live.
 
+> **Dead agents come back.** If a hosted session's `pi` child dies — daemon
+> restart, crash, OOM, or a stray `pkill` from another agent's test suite —
+> the next prompt to that session transparently respawns it with the same
+> `--session-id`, and pi reloads its persisted session jsonl. The conversation
+> resumes exactly where it stopped; no lost context, no manual recreation.
+
 ### The pi extension (attached sessions)
 
 ### Behind Cloudflare Access

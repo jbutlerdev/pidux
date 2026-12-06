@@ -78,6 +78,45 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 		return "", fmt.Errorf("cwd does not exist: %s", cwd)
 	}
 	id := NewUUID()
+	if err := m.launch(id, cwd, name, model, provider, prompt, false); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// Resume relaunches the hosted child for an existing (dead) hosted session.
+// pi persists each session as jsonl and reloads it when given the same
+// --session-id, so the whole conversation comes back. Fails if the session is
+// unknown or its cwd is gone; a no-op if a live child already exists.
+func (m *Manager) Resume(id string) error {
+	sess, _ := m.db.GetSession(id)
+	if sess == nil || sess.Mode != "hosted" {
+		return fmt.Errorf("no hosted session %s", id)
+	}
+	m.mu.Lock()
+	_, live := m.procs[id]
+	m.mu.Unlock()
+	if live {
+		return nil
+	}
+	var model, provider string
+	if sess.Model != nil {
+		model = *sess.Model
+	}
+	if sess.Provider != nil {
+		provider = *sess.Provider
+	}
+	// name is kept in the DB + pi's session file; re-spawn omits --name
+	return m.launch(id, sess.Cwd, "", model, provider, "", true)
+}
+
+// launch spawns `pi --mode rpc --session-id id` and wires it up. resume=true
+// keeps the existing DB row's metadata (created_at, name, model) instead of
+// re-seeding it.
+func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume bool) error {
+	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+		return fmt.Errorf("cwd does not exist: %s", cwd)
+	}
 
 	args := []string{"--mode", "rpc", "--session-id", id}
 	if name != "" {
@@ -94,7 +133,7 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 	}
 
 	if m.piBin == "" {
-		return "", errors.New("pi executable not found — install pi or set pi_bin in ~/.config/pidux/config.json")
+		return errors.New("pi executable not found — install pi or set pi_bin in ~/.config/pidux/config.json")
 	}
 
 	cmd := exec.Command(m.piBin, args...)
@@ -106,16 +145,16 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	cmd.Stderr = os.Stderr // pi diagnostics land in the daemon's journal
 
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("start pi: %w", err)
+		return fmt.Errorf("start pi: %w", err)
 	}
 
 	pid := cmd.Process.Pid
@@ -124,9 +163,18 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 	if name != "" {
 		sess.Name = &name
 	}
+	if prev, _ := m.db.GetSession(id); prev != nil {
+		if prev.CreatedAt != "" {
+			sess.CreatedAt = prev.CreatedAt
+		}
+		if sess.Name == nil {
+			sess.Name = prev.Name
+		}
+		sess.Model, sess.Provider = prev.Model, prev.Provider
+	}
 	if err := m.db.UpsertSession(sess); err != nil {
 		cmd.Process.Kill()
-		return "", err
+		return err
 	}
 
 	p := &Proc{SessionID: id, cmd: cmd, stdin: stdin, stdout: stdout, pending: map[string]chan *Response{}, alive: true}
@@ -149,7 +197,23 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 			}
 		}()
 	}
-	return id, nil
+	return nil
+}
+
+// waitReady polls get_state until pi answers RPC (child booted) or timeout.
+func (m *Manager) WaitReady(id string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var err error
+	for time.Now().Before(deadline) {
+		if _, err = m.Command(id, map[string]any{"type": "get_state"}, 2*time.Second); err == nil {
+			return nil
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	if err == nil {
+		err = errors.New("timeout")
+	}
+	return fmt.Errorf("hosted %s not ready: %w", id, err)
 }
 
 // attachTail waits for pi to create the session jsonl file and starts tailing it.
@@ -159,6 +223,14 @@ func (m *Manager) attachTail(id, cwd string) {
 	for time.Now().Before(deadline) {
 		matches, _ := filepath.Glob(glob)
 		if len(matches) > 0 {
+			// resume may leave several jsonl for the same id — watch the newest
+			for _, cand := range matches[1:] {
+				a, ea := os.Stat(matches[0])
+				b, eb := os.Stat(cand)
+				if eb == nil && (ea != nil || b.ModTime().After(a.ModTime())) {
+					matches[0] = cand
+				}
+			}
 			m.tails.Watch(id, matches[0], "hosted")
 			if s, _ := m.db.GetSession(id); s != nil {
 				s.SessionFile = &matches[0]

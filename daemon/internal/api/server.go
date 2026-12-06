@@ -271,8 +271,26 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		s.db.SetSessionStatus(id, "running")
 		s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
 	default:
-		writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
-		return
+		// A hosted session whose child died (daemon restart, crash, stray
+		// pkill) comes back on the next prompt: pi reloads the persisted
+		// session jsonl when re-spawned with the same --session-id, so the
+		// conversation continues where it left off.
+		if sess.Mode != "hosted" {
+			writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
+			return
+		}
+		if err := s.hosted.Resume(id); err != nil {
+			writeErr(w, 409, "resume failed: "+err.Error())
+			return
+		}
+		if err := s.hosted.WaitReady(id, 20*time.Second); err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		if _, err := s.hosted.Prompt(id, req.Text, req.DeliverAs); err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
 	}
 	s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{"text": req.Text, "source": "remote"}))
 	writeJSON(w, 200, map[string]any{"ok": true})
