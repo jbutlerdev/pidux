@@ -84,6 +84,42 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 	return id, nil
 }
 
+// ResumeAll relaunches hosted children that were alive when the daemon last
+// died (crash, reboot, kill): non-archived hosted sessions still marked
+// running/idle in the DB. Sessions the daemon saw exit ("exited") stay down —
+// those stopped deliberately (pi quit, Stop, crash) and still auto-resume on
+// the next prompt. Called once at startup; safe to call again.
+func (m *Manager) ResumeAll() {
+	if m.piBin == "" {
+		return
+	}
+	sessions, err := m.db.ListSessions(nil)
+	if err != nil {
+		log.Printf("resume-all: list: %v", err)
+		return
+	}
+	var woke, failed int
+	for _, s := range sessions {
+		if s.Mode != "hosted" || s.Archived {
+			continue
+		}
+		if s.Status != "running" && s.Status != "idle" {
+			continue
+		}
+		if err := m.Resume(s.ID); err != nil {
+			failed++
+			log.Printf("resume-all: %s: %v", s.ID, err)
+			continue
+		}
+		woke++
+		log.Printf("resume-all: relaunched hosted %s (cwd %s)", s.ID, s.Cwd)
+		time.Sleep(500 * time.Millisecond) // stagger node startups
+	}
+	if woke+failed > 0 {
+		log.Printf("resume-all: %d hosted session(s) woke, %d failed", woke, failed)
+	}
+}
+
 // Resume relaunches the hosted child for an existing (dead) hosted session.
 // pi persists each session as jsonl and reloads it when given the same
 // --session-id, so the whole conversation comes back. Fails if the session is

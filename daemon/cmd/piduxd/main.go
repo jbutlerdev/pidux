@@ -117,6 +117,8 @@ func main() {
 	// History import can be large; do it after we are listening.
 	go func() {
 		importHistory(d, h, cfg.SessionsDir)
+		// Wake hosted sessions that were alive when we last died, then sweep.
+		hm.ResumeAll()
 		srv.SweepLoop(10 * time.Second)
 	}()
 
