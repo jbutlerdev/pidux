@@ -21,6 +21,16 @@ android {
     }
 
     signingConfigs {
+        // Shared debug keystore (checked in deliberately): every debug build,
+        // local or CI, signs identically so rolling main builds install over
+        // each other. Production releases use the optional key below.
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+
         // Production signing is optional: pass -PpiduxKeystore=<path>
         // -PpiduxKeystorePassword=... -PpiduxKeyAlias=... -PpiduxKeyPassword=...
         // (CI wires these from repository secrets). Without them the release
