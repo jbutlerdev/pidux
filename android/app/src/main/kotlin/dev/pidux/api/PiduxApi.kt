@@ -107,12 +107,31 @@ class PiduxApi(
         json.decodeFromString<Session>(execute(req("/api/sessions", body)))
     }
 
-    suspend fun sendPrompt(id: String, text: String, deliverAs: String? = null) = call {
+    suspend fun sendPrompt(id: String, text: String, deliverAs: String? = null): String = call {
         var body = "{\"text\":${js(text)}}"
         if (deliverAs != null) {
             body = "{\"text\":${js(text)},\"deliverAs\":${js(deliverAs)}}"
         }
         execute(req("/api/sessions/$id/prompt", body))
+    }
+
+    /** Slash commands available in a session: pi's extension commands, prompt
+     *  templates, and skills, plus daemon-mapped built-ins for hosted sessions. */
+    suspend fun commands(id: String, refresh: Boolean = false): List<SlashCommand> = call {
+        val q = if (refresh) "?refresh=1" else ""
+        json.decodeFromString<CommandsResponse>(execute(req("/api/sessions/$id/commands$q"))).commands
+    }
+
+    /** Answer a blocked ctx.ui dialog (extension_ui_request) on a hosted session. */
+    suspend fun uiRespond(id: String, dialogId: String, value: String? = null,
+                          confirmed: Boolean? = null, cancelled: Boolean = false) = call {
+        val parts = buildList {
+            add("\"id\":${js(dialogId)}")
+            if (value != null) add("\"value\":${js(value)}")
+            if (confirmed != null) add("\"confirmed\":$confirmed")
+            if (cancelled) add("\"cancelled\":true")
+        }
+        execute(req("/api/sessions/$id/ui", "{" + parts.joinToString(",") + "}"))
         Unit
     }
 

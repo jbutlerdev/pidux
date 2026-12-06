@@ -192,7 +192,9 @@ websockets). JSON everywhere.
 | GET | `/api/sessions/{id}` | one session |
 | DELETE | `/api/sessions/{id}` | stop/close; `?purge=true` also deletes history |
 | GET | `/api/sessions/{id}/messages?limit=&before=` | history page (chronological; `before` = rowid cursor for scrollback) |
-| POST | `/api/sessions/{id}/prompt` | `{text, deliverAs?}` — works on hosted (RPC) and attached (extension → `pi.sendUserMessage`) sessions; `deliverAs`: `steer` \| `followUp` while streaming |
+| POST | `/api/sessions/{id}/prompt` | `{text, deliverAs?}` — works on hosted (RPC) and attached (extension → `pi.sendUserMessage`) sessions; `deliverAs`: `steer` \| `followUp` while streaming. Text starting with `/` is a slash command: pi runs extension commands and expands prompt templates + skills itself; the daemon translates built-ins (`/compact`, `/model`, `/thinking`, `/clone`, `/session`) into their dedicated RPC commands. Response carries `disposition` (`started`/`queued`/`handled`) and, for built-ins, the command `data` |
+| GET | `/api/sessions/{id}/commands` | the session's slash-command palette: pi's discovered commands (extension commands, prompt templates, skills — `{name, description, source, sourceInfo}`) plus daemon-synthesized `source:"builtin"` entries for hosted sessions. `?refresh=1` bypasses the 20 s cache |
+| POST | `/api/sessions/{id}/ui` | answer a blocked extension dialog (`extension_ui_request` of a hosted session): `{id, value\|confirmed\|cancelled}` — clients render `ctx.ui.select/confirm/input/editor` remotely |
 | POST | `/api/sessions/{id}/abort` | abort the current run |
 | POST | `/api/sessions/{id}/name` | `{name}` to rename, or `{generate:true}` to have the LLM name it (propagates into pi itself). Unnamed live sessions are auto-named from the first user message. Model override: `PIDUX_NAMEGEN_MODEL` |
 | POST | `/api/dirs` | `{path}` → create directory (mkdir -p, `~` expanded) |
@@ -226,6 +228,8 @@ websockets). JSON everywhere.
 {"type":"message","session_id":"…","data":{raw pi session entry}}
 {"type":"delta","session_id":"…","data":{"text":"token stream…"}}
 {"type":"agent_settled","session_id":"…"}
+{"type":"user_prompt","session_id":"…","data":{"text":"…","source":"remote","disposition":"handled"}}
+{"type":"session_ui","session_id":"…","data":{"type":"extension_ui_request","id":"…","method":"select|confirm|input|editor|notify|…",…}}
 ```
 
 Multiple clients may connect simultaneously — every client sees every event
@@ -240,7 +244,10 @@ bubbles with streaming, collapsible tool-call chips, composer with steer
 mode, abort, history scrollback, notifications when an agent finishes
 (foreground-service WebSocket keeps receiving while backgrounded), new-session
 screen with directory browser **and** create-new-directory-then-launch, plus
-server/token settings.
+server/token settings. Typing `/` in the composer opens a live slash-command
+palette covering pi's extension commands, prompt templates, and skills (with
+source + scope badges) plus the built-ins — and hosts `ctx.ui` dialogs
+(select/confirm/input/editor) that extensions raise in hosted sessions.
 
 Build it yourself:
 
