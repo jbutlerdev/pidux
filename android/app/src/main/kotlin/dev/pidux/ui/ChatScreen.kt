@@ -141,7 +141,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     LaunchedEffect(sessionId) {
         PiduxRepo.events.collect { ev ->
             if (ev.serverId != serverId || ev.sessionId != sessionId) return@collect
-            when (ev.type) {
+            // A malformed/unexpected event payload must never kill the screen/app.
+            try { when (ev.type) {
                 "message" -> {
                     val entry = ev.data ?: return@collect
                     val entryId = entry.obj()?.get("id")?.jsonPrimitive?.contentOrNull
@@ -167,8 +168,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     streaming = ((streaming ?: "") + t)
                 }
                 "status" -> {
-                    val st = (ev.data as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull
-                    session = session?.copy(status = st ?: session!!.status)
+                    val st = (ev.data as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull ?: return@collect
+                    session = session?.copy(status = st)
                 }
                 "agent_settled" -> streaming = null
                 "session" -> {
@@ -176,6 +177,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         session = api.json.decodeFromJsonElement(Session.serializer(), it)
                     }
                 }
+            } } catch (e: Exception) {
+                android.util.Log.w("pidux-chat", "ws event dropped: ${ev.type}", e)
             }
         }
     }

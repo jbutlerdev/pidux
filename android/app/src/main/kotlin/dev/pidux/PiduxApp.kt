@@ -18,6 +18,7 @@ val KEY_SERVERS = stringPreferencesKey("servers")
 class PiduxApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        CrashReporter.install(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_SESSIONS, "Agent activity", NotificationManager.IMPORTANCE_DEFAULT).apply {

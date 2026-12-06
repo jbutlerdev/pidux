@@ -72,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/archive", s.auth(s.handleBulkArchive))
 	mux.Handle("POST /api/dirs", s.auth(s.handleMkdir))
 	mux.Handle("GET /api/fs/dirs", s.auth(s.handleListDirs))
+	mux.Handle("POST /api/v1/app-crash", s.auth(s.handleAppCrash))
 	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
 	mux.Handle("GET /ext/ws", s.authWS(s.handleExtWS))
 
@@ -663,6 +664,28 @@ func (s *Server) sweep() {
 }
 
 // --- helpers ---
+
+// appCrashRequest is a crash report uploaded by the Android app's
+// Thread.UncaughtExceptionHandler so remote crashes are visible in the
+// daemon log (journalctl) instead of being guessed at.
+type appCrashRequest struct {
+	Version     string `json:"version"`
+	VersionCode int    `json:"version_code"`
+	Device      string `json:"device"`
+	Thread      string `json:"thread"`
+	Stack       string `json:"stack"`
+}
+
+func (s *Server) handleAppCrash(w http.ResponseWriter, r *http.Request) {
+	var req appCrashRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad json", http.StatusBadRequest)
+		return
+	}
+	log.Printf("APP-CRASH android app v%s(%d) on %s thread=%s\n%s",
+		req.Version, req.VersionCode, req.Device, req.Thread, req.Stack)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

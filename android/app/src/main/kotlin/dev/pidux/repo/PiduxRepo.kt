@@ -267,7 +267,12 @@ object PiduxRepo {
                     } catch (_: Exception) {
                         return
                     }
-                    handle(ev)
+                    try {
+                        handle(ev)
+                    } catch (e: Exception) {
+                        // A malformed/unexpected event payload must never kill the app.
+                        android.util.Log.w("pidux-repo", "ws event dropped: ${ev.type}", e)
+                    }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
