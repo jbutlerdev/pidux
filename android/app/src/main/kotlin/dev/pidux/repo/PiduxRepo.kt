@@ -291,15 +291,25 @@ object PiduxRepo {
                     latch.countDown()
                 }
             })
-            // watchdog: fail fast on stalled handshakes, and hard-rotate even
-            // healthy sockets at 60s — guarantees recovery even if OkHttp never
-            // reports the failure (half-open TCP after radio sleep / NAT expiry)
+            // watchdog: fail fast on stalled handshakes. Steady-state liveness
+            // is covered by real heartbeats — OkHttp pings every 10s (client
+            // detects half-open TCP and fails the call) and the daemon's own
+            // 30s pings with 90s zombie eviction — so healthy sockets stay up
+            // indefinitely. A 30-min rotation remains purely as a last resort
+            // for the pathological case where OkHttp never reports the failure.
             scope.launch {
                 var waited = 0L
                 while (!opened.get() && waited < 12_000) { delay(500); waited += 500 }
-                if (opened.get()) delay(60_000)
-                runCatching { handle.cancel() }
-                latch.countDown()
+                if (!opened.get()) {
+                    runCatching { handle.cancel() }
+                    latch.countDown()
+                } else {
+                    delay(30 * 60_000)
+                    if (myGen == generation) {
+                        runCatching { handle.cancel() }
+                        latch.countDown()
+                    }
+                }
             }
             try {
                 latch.await()
