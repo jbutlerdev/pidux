@@ -440,6 +440,18 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 	default:
 		return nil, fmt.Errorf("builtin /%s cannot be run over RPC", name)
 	}
+	// Compaction summarises with an LLM call and clone copies the transcript;
+	// both can run for minutes. Mark the session running (and show it in the
+	// clients' working bubble) instead of silently blocking the HTTP call.
+	if name != "session" {
+		m.db.SetSessionStatus(id, "running")
+		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+		defer func() {
+			m.db.SetSessionStatus(id, "idle")
+			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+		}()
+		return m.Command(id, cmd, 5*time.Minute)
+	}
 	return m.Command(id, cmd, 120*time.Second)
 }
 
