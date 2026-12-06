@@ -128,6 +128,9 @@ in that directory and streams the reply live.
 > the next prompt to that session transparently respawns it with the same
 > `--session-id`, and pi reloads its persisted session jsonl. The conversation
 > resumes exactly where it stopped; no lost context, no manual recreation.
+> Sessions that were **alive when the daemon itself died** are also relaunched
+> automatically at daemon startup (`resume-all`), so a crash or reboot wakes
+> your whole agent fleet without anyone sending a message.
 
 ### The pi extension (attached sessions)
 
