@@ -115,6 +115,8 @@ Install the APK, open it, and in **Settings** enter:
 
 * **Server** — `http://<daemon-host>:8790` (or `host:port`)
 * **Token** — output of `piduxd token`
+* **Cloudflare Access Client ID / Client Secret** *(optional)* — see
+  [Behind Cloudflare Access](#behind-cloudflare-access) for remote use
 
 Then pull down on the session list to sync. You can start a new session from
 the ➕ button: pick a working directory (browse or create one), optionally set
@@ -122,6 +124,33 @@ provider/model, and type a first prompt — the daemon spawns `pi --mode rpc`
 in that directory and streams the reply live.
 
 ### The pi extension (attached sessions)
+
+### Behind Cloudflare Access
+
+pidux works unchanged behind a [Cloudflare Zero Trust](https://one.dash.cloudflare.com/)
+tunnel (`cloudflared`) + Access — no cloudflared token bypasses, no unauthenticated
+hostname. Give the app a **service token** so Access admits its requests without a
+browser login:
+
+1. Create a service token: **Zero Trust → Access → Service tokens → Create**
+   (e.g. `pidux-app`). Copy the Client ID and Client Secret (shown once).
+2. On the Access application for your hostname, add a policy with action
+   **Service Auth** (API: `"decision": "non_identity"`) and include
+   **Any Valid Service Token** (keep your
+   `Allow + email/OTP` policy too — browsers still log in as you; note that
+   Service-Auth policies with token selectors require *strict service-token
+   authentication* to be **disabled** under Zero Trust → Settings → Access
+   settings, at least via the API today).
+3. The app sends `CF-Access-Client-Id` + `CF-Access-Client-Secret` headers on
+   every REST **and websocket** request — paste the two values into the
+   optional **Cloudflare Access** fields in the server editor. Without them
+   the app gets Access's 302 login redirect and stays disconnected; with
+   them the handshake returns 101 and streams normally.
+
+Requests now pass **two independent gates**: Cloudflare validates the service
+token (nothing reaches the tunnel without it), and `piduxd` validates its
+bearer token on every route. Either secret alone is useless.
+
 
 The extension is installed to `~/.pi/agent/extensions/pidux.ts` and activates
 only in interactive TUI sessions. It finds the daemon via `PIDUX_URL` /

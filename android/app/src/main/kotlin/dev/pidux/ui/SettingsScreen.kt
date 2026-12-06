@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
@@ -44,6 +45,8 @@ fun SettingsScreen(
     // onboarding (no back button) edits a single fresh server inline
     var obServer by remember { mutableStateOf("") }
     var obToken by remember { mutableStateOf("") }
+    var obCfId by remember { mutableStateOf("") }
+    var obCfSecret by remember { mutableStateOf("") }
     var obStatus by remember { mutableStateOf<String?>(null) }
     var obTesting by remember { mutableStateOf(false) }
 
@@ -86,6 +89,17 @@ fun SettingsScreen(
                     label = { Text("Token") },
                     singleLine = true, modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedTextField(
+                    value = obCfId, onValueChange = { obCfId = it },
+                    label = { Text("Cloudflare Access Client ID (optional)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = obCfSecret, onValueChange = { obCfSecret = it },
+                    label = { Text("Cloudflare Access Client Secret (optional)") },
+                    singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth()
+                )
                 obStatus?.let {
                     Text(it, color = MaterialTheme.colorScheme.primary,
                         style = MaterialTheme.typography.labelMedium)
@@ -94,13 +108,14 @@ fun SettingsScreen(
                     OutlinedButton(onClick = {
                         obTesting = true; obStatus = "testing…"
                         scope.launch {
-                            obStatus = if (PiduxApi(obServer.trim(), obToken.trim()).health())
+                            obStatus = if (PiduxApi(obServer.trim(), obToken.trim(), obCfId.trim(), obCfSecret.trim()).health())
                                 "connected ✓" else "unreachable ✗"
                             obTesting = false
                         }
                     }, enabled = !obTesting) { Text("Test") }
                     Button(onClick = {
-                        val cfg = newServerConfig(obServer.trim(), obToken.trim())
+                        val cfg = newServerConfig(obServer.trim(), obToken.trim(),
+                            cfClientId = obCfId.trim(), cfClientSecret = obCfSecret.trim())
                         onSave(listOf(cfg))
                     }) { Text("Save") }
                 }
@@ -243,6 +258,8 @@ fun SettingsScreen(
         var name by remember(target.id) { mutableStateOf(target.name) }
         var server by remember(target.id) { mutableStateOf(target.baseUrl) }
         var token by remember(target.id) { mutableStateOf(target.token) }
+        var cfId by remember(target.id) { mutableStateOf(target.cfClientId) }
+        var cfSecret by remember(target.id) { mutableStateOf(target.cfClientSecret) }
         var status by remember(target.id) { mutableStateOf<String?>(null) }
         var testing by remember(target.id) { mutableStateOf(false) }
 
@@ -266,6 +283,17 @@ fun SettingsScreen(
                         label = { Text("Token") },
                         singleLine = true, modifier = Modifier.fillMaxWidth(),
                     )
+                    OutlinedTextField(
+                        value = cfId, onValueChange = { cfId = it },
+                        label = { Text("Cloudflare Access Client ID (optional)") },
+                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = cfSecret, onValueChange = { cfSecret = it },
+                        label = { Text("Cloudflare Access Client Secret (optional)") },
+                        singleLine = true, visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     status?.let {
                         Text(it, style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary)
@@ -274,7 +302,7 @@ fun SettingsScreen(
                         OutlinedButton(onClick = {
                             testing = true; status = "testing…"
                             scope.launch {
-                                status = if (PiduxApi(server.trim(), token.trim()).health())
+                                status = if (PiduxApi(server.trim(), token.trim(), cfId.trim(), cfSecret.trim()).health())
                                     "connected ✓" else "unreachable ✗"
                                 testing = false
                             }
@@ -298,14 +326,16 @@ fun SettingsScreen(
                 Button(onClick = {
                     val trimmed = server.trim()
                     val updated = if (isNew) {
-                        configs + newServerConfig(trimmed, token.trim(), name.trim(), configs)
+                        configs + newServerConfig(trimmed, token.trim(), name.trim(), configs,
+                            cfId.trim(), cfSecret.trim())
                     } else {
                         // keep the id (identity) stable when host didn't change
                         val id = if (trimmed == target.baseUrl) target.id
                                  else newServerConfig(trimmed, token.trim(), existing = configs).id
                         configs.map {
                             if (it.id == target.id)
-                                it.copy(id = id, name = name.trim(), baseUrl = trimmed, token = token.trim())
+                                it.copy(id = id, name = name.trim(), baseUrl = trimmed, token = token.trim(),
+                                    cfClientId = cfId.trim(), cfClientSecret = cfSecret.trim())
                             else it
                         }
                     }

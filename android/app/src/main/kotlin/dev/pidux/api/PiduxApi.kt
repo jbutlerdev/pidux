@@ -10,7 +10,15 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
 
-class PiduxApi(var baseUrl: String = "", var token: String = "") {
+class PiduxApi(
+    var baseUrl: String = "",
+    var token: String = "",
+    /** Cloudflare Access service-token credentials (optional). Sent on every
+     *  REST + websocket request so Access lets the request through; without
+     *  them a browser login would be required and the app would get a 302. */
+    var cfClientId: String = "",
+    var cfClientSecret: String = "",
+) {
 
     val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val JSON = "application/json; charset=utf-8".toMediaType()
@@ -36,12 +44,24 @@ class PiduxApi(var baseUrl: String = "", var token: String = "") {
 
     fun wsUrl(): String = base().replaceFirst("http", "ws") + "/ws?token=$token"
 
+    val hasCloudflareAccess: Boolean get() = cfClientId.isNotBlank() && cfClientSecret.isNotBlank()
+
+    /** Attach Cloudflare Access service-token headers (if configured) to a request being built. */
+    fun withAccess(rb: Request.Builder): Request.Builder {
+        if (hasCloudflareAccess) {
+            rb.header("CF-Access-Client-Id", cfClientId.trim())
+            rb.header("CF-Access-Client-Secret", cfClientSecret.trim())
+        }
+        return rb
+    }
+
     private suspend fun <T> call(block: () -> T): T = withContext(Dispatchers.IO) { block() }
 
     private fun req(path: String, body: String? = null, method: String? = null): Request {
         val rb = Request.Builder()
             .url(base() + path)
             .header("Authorization", "Bearer $token")
+        withAccess(rb)
         when {
             body != null -> rb.post(body.toRequestBody(JSON))
             method != null -> rb.method(method, null)

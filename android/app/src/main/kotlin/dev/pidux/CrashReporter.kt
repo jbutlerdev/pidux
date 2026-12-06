@@ -87,9 +87,14 @@ object CrashReporter : Thread.UncaughtExceptionHandler {
                 val base = s.baseUrl.trimEnd('/')
                 if (!seen.add(base)) continue
                 runCatching {
-                    val req = Request.Builder()
+                    val rb = Request.Builder()
                         .url("$base/api/v1/app-crash")
                         .header("Authorization", "Bearer ${s.token}")
+                    if (s.cfClientId.isNotBlank() && s.cfClientSecret.isNotBlank()) {
+                        rb.header("CF-Access-Client-Id", s.cfClientId)
+                        rb.header("CF-Access-Client-Secret", s.cfClientSecret)
+                    }
+                    val req = rb
                         .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
                         .build()
                     client.newCall(req).execute().use { /* status irrelevant; best effort */ }

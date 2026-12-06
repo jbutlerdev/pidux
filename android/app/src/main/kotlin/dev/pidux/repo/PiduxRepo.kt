@@ -41,6 +41,12 @@ data class ServerConfig(
     val baseUrl: String = "",
     val token: String = "",
     val enabled: Boolean = true,
+    /** Cloudflare Access service token (optional). When the daemon sits behind
+     *  Cloudflare Access, these are sent as CF-Access-Client-Id /
+     *  CF-Access-Client-Secret headers so Access admits the request without a
+     *  browser login. Both must be set to have any effect. */
+    val cfClientId: String = "",
+    val cfClientSecret: String = "",
 ) {
     val shortName: String get() = name.ifBlank {
         baseUrl.substringAfter("://").substringBefore('/')
@@ -54,10 +60,13 @@ fun newServerConfig(
     token: String,
     name: String = "",
     existing: List<ServerConfig> = emptyList(),
+    cfClientId: String = "",
+    cfClientSecret: String = "",
 ): ServerConfig {
     var id = baseUrl.trim().ifBlank { "server-${System.currentTimeMillis()}" }
     if (existing.any { it.id == id }) id += "#" + System.currentTimeMillis()
-    return ServerConfig(id = id, name = name, baseUrl = baseUrl.trim(), token = token.trim())
+    return ServerConfig(id = id, name = name, baseUrl = baseUrl.trim(), token = token.trim(),
+        cfClientId = cfClientId.trim(), cfClientSecret = cfClientSecret.trim())
 }
 
 private val cfgJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
@@ -222,7 +231,7 @@ object PiduxRepo {
             val existing = conns[cfg.id]
             when {
                 existing == null -> conns[cfg.id] = ServerConn(cfg).also { if (started) it.start() }
-                existing.config.baseUrl != cfg.baseUrl || existing.config.token != cfg.token -> {
+                existing.config != cfg -> {
                     existing.shutdown()
                     conns[cfg.id] = ServerConn(cfg).also { if (started) it.start() }
                 }
@@ -276,7 +285,7 @@ object PiduxRepo {
     /** One daemon: REST client + websocket + that server's session lists. */
     class ServerConn(var config: ServerConfig) {
 
-        val api = PiduxApi(config.baseUrl, config.token)
+        val api = PiduxApi(config.baseUrl, config.token, config.cfClientId, config.cfClientSecret)
 
         internal val sessions = MutableStateFlow<List<Session>>(emptyList())
         internal val archived = MutableStateFlow<List<Session>>(emptyList())
@@ -344,7 +353,7 @@ object PiduxRepo {
             val client = OkHttpClient.Builder()
                 .pingInterval(10, java.util.concurrent.TimeUnit.SECONDS).build()
             val latch = java.util.concurrent.CountDownLatch(1)
-            val request = Request.Builder().url(api.wsUrl()).build()
+            val request = api.withAccess(Request.Builder().url(api.wsUrl())).build()
             val opened = java.util.concurrent.atomic.AtomicBoolean(false)
             val msgCount = java.util.concurrent.atomic.AtomicLong()
             var openedAt = 0L
