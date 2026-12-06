@@ -252,7 +252,14 @@ object PiduxRepo {
     /** REST client for one upstream (falls back to an unconfigured client). */
     fun apiFor(serverId: String): PiduxApi = conns[serverId]?.api ?: PiduxApi()
 
-    suspend fun refreshAll() { conns.values.forEach { it.refreshSessions() } }
+    /**
+     * Refresh every upstream's session list. Runs on the repo's own scope, NOT
+     * the caller's: UI call sites invoke this from LaunchedEffect, and letting
+     * composition cancellation reach the in-flight OkHttp calls made
+     * refreshSessions() mark the connection dead and tear down perfectly
+     * healthy websockets whenever the user navigated screens.
+     */
+    fun refreshAll() { conns.values.forEach { c -> scope.launch { runCatching { c.refreshSessions() } } } }
 
     private fun rebuild() {
         _sessions.value = conns.values.flatMap { it.sessions.value }
@@ -284,7 +291,10 @@ object PiduxRepo {
         fun start() {
             api.baseUrl = config.baseUrl
             api.token = config.token
-            connectJob?.cancel()
+            // Idempotent: the connect loop self-retries every 2s, so re-"start"ing
+            // (service onStartCommand, ensureConnected, UI resume) must NOT cancel
+            // the running loop — that was tearing down live websockets.
+            if (connectJob?.isActive == true) return
             val myGen = ++generation
             connectJob = scope.launch {
                 while (isActive && myGen == generation) {
@@ -314,18 +324,19 @@ object PiduxRepo {
         }
 
         fun ensureConnected() {
-            if (!connected.value) {
-                mark("[${config.shortName}] ensureConnected: not connected → restart")
-                start()
-            } else {
-                val w = ws
-                if (w != null && !w.send("{\"type\":\"ping_probe\"}")) {
-                    mark("[${config.shortName}] ensureConnected: ping_probe send FAILED → reconnect")
+            val w = ws
+            if (connected.value && w != null) {
+                if (!w.send("{\"type\":\"ping_probe\"}")) {
+                    mark("[${config.shortName}] ensureConnected: ping_probe send FAILED → cycling socket")
                     connected.value = false
-                    start()
+                    w.cancel()  // fires onFailure → latch releases → connect loop retries
+                    start()     // idempotent; ensures the loop is alive
                 } else {
                     scope.launch { refreshSessions() }
                 }
+            } else {
+                mark("[${config.shortName}] ensureConnected: not connected → ensure loops running")
+                start()
             }
         }
 
@@ -500,8 +511,15 @@ object PiduxRepo {
                 }
                 previews.value = pv
             } catch (e: Exception) {
-                PiduxRepo.restFail(config.shortName, e, api.baseUrl + "/api/v1/sessions")
-                connected.value = false
+                // NEVER flip `connected` here: REST liveness is not websocket
+                // liveness. Composition cancellations and transient REST errors
+                // used to mark healthy WS connections dead, and the following
+                // ensureConnected() then recreated both live sockets — the
+                // websocket flap. `connected` is owned solely by WS callbacks
+                // (and the ping_probe send probe in ensureConnected).
+                val cancelled = e is kotlinx.coroutines.CancellationException ||
+                    e::class.simpleName?.contains("Cancellation") == true
+                if (!cancelled) restFail(config.shortName, e, api.baseUrl + "/api/v1/sessions")
             }
             PiduxRepo.rebuild()
         }
