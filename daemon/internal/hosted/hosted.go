@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
@@ -32,6 +33,10 @@ type Manager struct {
 
 	mu    sync.Mutex
 	procs map[string]*Proc
+
+	// stopping is set during daemon Shutdown so waitExit records children as
+	// "idle" (resume-all material) rather than "exited" (observed death).
+	stopping atomic.Bool
 }
 
 type Proc struct {
@@ -588,8 +593,12 @@ func (m *Manager) waitExit(p *Proc) {
 	m.mu.Unlock()
 	m.tails.Unwatch(p.SessionID)
 
-	m.db.SetSessionStatus(p.SessionID, "exited")
-	m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "exited"}))
+	status := "exited"
+	if m.stopping.Load() {
+		status = "idle" // daemon restart: ResumeAll brings it back on next boot
+	}
+	m.db.SetSessionStatus(p.SessionID, status)
+	m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": status}))
 	if err != nil {
 		log.Printf("hosted %s exited: %v", p.SessionID, err)
 	}
@@ -597,6 +606,7 @@ func (m *Manager) waitExit(p *Proc) {
 
 // Shutdown stops all hosted processes.
 func (m *Manager) Shutdown() {
+	m.stopping.Store(true)
 	m.mu.Lock()
 	ids := make([]string, 0, len(m.procs))
 	for id := range m.procs {
