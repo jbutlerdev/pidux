@@ -104,6 +104,49 @@ data class SessionTokens(
     val total: Long = 0,
 )
 
+/**
+ * A model pi has configured (from get_available_models / ctx.modelRegistry).
+ * Costs are USD per million tokens.
+ */
+@Serializable
+data class AiModel(
+    val id: String,
+    val name: String? = null,
+    val provider: String = "",
+    val reasoning: Boolean? = null,
+    val input: List<String> = emptyList(),
+    @SerialName("contextWindow") val contextWindow: Long? = null,
+    @SerialName("maxTokens") val maxTokens: Long? = null,
+    val cost: ModelCost? = null,
+) {
+    val full: String get() = if (provider.isBlank()) id else "$provider/$id"
+    val label: String get() = name?.takeIf { it.isNotBlank() } ?: id
+}
+
+@Serializable
+data class ModelCost(
+    val input: Double? = null,
+    val output: Double? = null,
+    val cacheRead: Double? = null,
+    val cacheWrite: Double? = null,
+)
+
+/**
+ * GET /api/sessions/{id}/models. [scoped] is the session's enabled set
+ * (mirrors the TUI /model list; empty = everything is usable); [current] is
+ * only present for attached sessions (hosted clients read it from the
+ * session row, which the daemon keeps in sync).
+ */
+@Serializable
+data class ModelsResponse(
+    val models: List<AiModel> = emptyList(),
+    val scoped: List<AiModel> = emptyList(),
+    val current: AiModel? = null,
+    /** minimatch patterns ("provider/modelId" or bare "modelId") from pi's
+     *  settings.json enabledModels — hosted sessions scope client-side. */
+    @SerialName("scopedPatterns") val scopedPatterns: List<String> = emptyList(),
+)
+
 @Serializable
 data class ServerEvent(
     val type: String = "",

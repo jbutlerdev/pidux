@@ -17,6 +17,21 @@ import * as path from "node:path";
 
 const RECONNECT_MS = 2000;
 
+/** Plain-data projection of a pi Model for the wire (picker only needs these). */
+function stripModel(m: any): Record<string, unknown> {
+  return {
+    id: m.id,
+    name: m.name,
+    provider: m.provider,
+    api: m.api,
+    reasoning: m.reasoning,
+    input: m.input,
+    contextWindow: m.contextWindow,
+    maxTokens: m.maxTokens,
+    cost: m.cost,
+  };
+}
+
 function readToken(): string | undefined {
   if (process.env.PIDUX_TOKEN) return process.env.PIDUX_TOKEN;
   try {
@@ -130,6 +145,57 @@ export default function (pi: ExtensionAPI) {
         } catch {
           send({ type: "stats", req_id: msg.req_id, session_id: ctx.sessionManager.getSessionId(), context: null });
         }
+      } else if (msg.type === "get_models") {
+        // Model picker data: the full catalogue plus the session's scoped
+        // (enabled) set and the active model — mirrors the TUI /model list.
+        try {
+          const models = ctx.modelRegistry.getAvailable().map(stripModel);
+          const scoped = (ctx.scopedModels ?? []).map((sm: any) => stripModel(sm.model));
+          send({
+            type: "result",
+            req_id: msg.req_id,
+            session_id: ctx.sessionManager.getSessionId(),
+            payload: { models, scoped, current: ctx.model ? stripModel(ctx.model) : null },
+          });
+        } catch (err: any) {
+          send({
+            type: "result",
+            req_id: msg.req_id,
+            session_id: ctx.sessionManager.getSessionId(),
+            payload: { error: String(err?.message ?? err) },
+          });
+        }
+      } else if (msg.type === "set_model") {
+        const provider = String(msg.provider ?? "");
+        const modelId = String(msg.modelId ?? "");
+        const model = ctx.modelRegistry.find(provider, modelId);
+        if (!model) {
+          send({
+            type: "result",
+            req_id: msg.req_id,
+            session_id: ctx.sessionManager.getSessionId(),
+            payload: { error: `Model not found: ${provider}/${modelId}` },
+          });
+        } else {
+          void (async () => {
+            try {
+              const ok = await pi.setModel(model);
+              send({
+                type: "result",
+                req_id: msg.req_id,
+                session_id: ctx.sessionManager.getSessionId(),
+                payload: ok ? { model: stripModel(model) } : { error: "provider not authenticated (missing API key?)" },
+              });
+            } catch (err: any) {
+              send({
+                type: "result",
+                req_id: msg.req_id,
+                session_id: ctx.sessionManager.getSessionId(),
+                payload: { error: String(err?.message ?? err) },
+              });
+            }
+          })();
+        }
       } else if (msg.type === "set_name") {
         try {
           pi.setSessionName(String(msg.name ?? ""));
@@ -183,6 +249,18 @@ export default function (pi: ExtensionAPI) {
 
   pi.on("agent_start", async (_e, ctx) => reportStatus(ctx, "agent_start"));
   pi.on("agent_settled", async (_e, ctx) => reportStatus(ctx, "agent_settled"));
+
+  // keep the daemon's session row (and remote clients) in sync when the
+  // model changes locally via /model, Ctrl+P cycling, or a remote set_model
+  pi.on("model_select", async (event: any, ctx) => {
+    const m = event?.model;
+    send({
+      type: "event",
+      event: "model_changed",
+      session_id: ctx.sessionManager.getSessionId(),
+      model: m ? `${m.provider}/${m.id}` : undefined,
+    });
+  });
 
   pi.on("session_info_changed", async (_e, ctx) => {
     send({

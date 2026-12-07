@@ -184,6 +184,18 @@ func (d *DB) SetSessionName(id, name string) error {
 	return err
 }
 
+// SetSessionModel records the active model ("provider/modelId") and, when
+// known, its provider. Keeps the picker and session cards truthful after
+// /model, model cycling, or a remote switch.
+func (d *DB) SetSessionModel(id, model, provider string) error {
+	if provider == "" {
+		_, err := d.Exec(`UPDATE sessions SET model=? WHERE id=?`, model, id)
+		return err
+	}
+	_, err := d.Exec(`UPDATE sessions SET model=?, provider=? WHERE id=?`, model, provider, id)
+	return err
+}
+
 func (d *DB) SetArchived(id string, archived bool) error {
 	v := 0
 	if archived {

@@ -100,6 +100,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
 	mux.Handle("GET /api/sessions/{id}/commands", s.auth(s.handleCommands))
 	mux.Handle("GET /api/sessions/{id}/stats", s.auth(s.handleSessionStats))
+	mux.Handle("GET /api/sessions/{id}/models", s.auth(s.handleSessionModels))
+	mux.Handle("POST /api/sessions/{id}/model", s.auth(s.handleSetModel))
 	mux.Handle("POST /api/sessions/{id}/ui", s.auth(s.handleUIResponse))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
@@ -497,6 +499,131 @@ func (s *Server) handleSessionStats(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleSessionModels lists the models pi has configured for this session
+// (full catalogue + the session's scoped/enabled set + current model).
+// Hosted sessions answer via the get_available_models RPC; attached
+// sessions via ctx.modelRegistry over the extension websocket.
+func (s *Server) handleSessionModels(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	switch {
+	case s.hosted.IsHosted(id):
+		raw, err := s.hosted.GetModels(id)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		// get_available_models returns the whole catalogue; the TUI /model
+		// picker scopes it with settings.json enabledModels — hand clients
+		// the same patterns so both pickers mirror each other.
+		var obj struct {
+			Models json.RawMessage `json:"models"`
+		}
+		if json.Unmarshal(raw, &obj) == nil && len(obj.Models) > 0 {
+			resp := map[string]any{"models": obj.Models}
+			if pats := enabledModelPatterns(); len(pats) > 0 {
+				resp["scopedPatterns"] = pats
+			}
+			writeJSON(w, 200, resp)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		w.Write(raw)
+	case s.hub.HasExt(id):
+		reqID := "models-" + hosted.NewUUID()
+		payload, err := s.hub.RequestExt(id, reqID, map[string]any{
+			"type": "get_models", "req_id": reqID, "session_id": id}, 15*time.Second)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		if len(payload) == 0 {
+			payload = json.RawMessage("{}")
+		}
+		w.Write(payload)
+	default:
+		writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
+	}
+}
+
+// enabledModelPatterns mirrors pi's settings.json enabledModels (minimatch
+// patterns against "provider/modelId" or a bare "modelId"). Read fresh so
+// settings edits apply without a daemon restart.
+func enabledModelPatterns() []string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".pi", "agent", "settings.json"))
+	if err != nil {
+		return nil
+	}
+	var s struct {
+		EnabledModels []string `json:"enabledModels"`
+	}
+	if json.Unmarshal(b, &s) != nil {
+		return nil
+	}
+	return s.EnabledModels
+}
+
+// handleSetModel switches the session's model. Body: {"provider": "…",
+// "modelId": "…"}. pi remains the source of truth: unknown models and
+// missing provider auth come back as errors from pi itself.
+func (s *Server) handleSetModel(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Provider string `json:"provider"`
+		ModelID  string `json:"modelId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ModelID == "" {
+		writeErr(w, 400, "modelId is required")
+		return
+	}
+	switch {
+	case s.hosted.IsHosted(id):
+		resp, err := s.hosted.SetModel(id, req.Provider, req.ModelID)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		writeJSON(w, 200, resp.Data)
+	case s.hub.HasExt(id):
+		reqID := "setmodel-" + hosted.NewUUID()
+		payload, err := s.hub.RequestExt(id, reqID, map[string]any{
+			"type": "set_model", "req_id": reqID, "session_id": id,
+			"provider": req.Provider, "modelId": req.ModelID}, 15*time.Second)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		var out struct {
+			Error string          `json:"error"`
+			Model json.RawMessage `json:"model"`
+		}
+		if len(payload) > 0 {
+			_ = json.Unmarshal(payload, &out)
+		}
+		if out.Error != "" {
+			writeErr(w, 502, out.Error)
+			return
+		}
+		// keep the row in sync even if the extension's model_select event
+		// raced ahead; broadcast so clients refresh
+		full := req.ModelID
+		if req.Provider != "" {
+			full = req.Provider + "/" + req.ModelID
+		}
+		s.db.SetSessionModel(id, full, req.Provider)
+		ingest.BroadcastSession(s.db, s.hub, id)
+		writeJSON(w, 200, map[string]any{"model": full})
+	default:
+		writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
+	}
+}
+
 // handleUIResponse forwards a client's answer for a blocked ctx.ui dialog
 // (select/confirm/input/editor) into the hosted RPC child's stdin.
 func (s *Server) handleUIResponse(w http.ResponseWriter, r *http.Request) {
@@ -751,6 +878,7 @@ type extMsg struct {
 	ReqID       string          `json:"req_id"`
 	Commands    json.RawMessage `json:"commands"`
 	Context     json.RawMessage `json:"context"`
+	Payload     json.RawMessage `json:"payload"`
 }
 
 func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
@@ -830,6 +958,12 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 					s.db.SetSessionName(m.SessionID, m.Name)
 					ingest.BroadcastSession(s.db, s.hub, m.SessionID)
 				}
+			case "model_changed":
+				if m.Model != "" {
+					provider, _, _ := strings.Cut(m.Model, "/")
+					s.db.SetSessionModel(m.SessionID, m.Model, provider)
+					ingest.BroadcastSession(s.db, s.hub, m.SessionID)
+				}
 			}
 
 		case "commands":
@@ -842,6 +976,13 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 			// reply to a RequestExt get_stats (ctx.getContextUsage() from the extension)
 			if m.ReqID != "" {
 				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Context)
+			}
+
+		case "result":
+			// generic reply to RequestExt (get_models / set_model); payload is
+			// free-form and may carry {"error": "…"} for user-facing failures
+			if m.ReqID != "" {
+				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Payload)
 			}
 
 		case "shutdown":
