@@ -93,7 +93,9 @@ func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, erro
 // died (crash, reboot, kill): non-archived hosted sessions still marked
 // running/idle in the DB. Sessions the daemon saw exit ("exited") stay down —
 // those stopped deliberately (pi quit, Stop, crash) and still auto-resume on
-// the next prompt. Called once at startup; safe to call again.
+// the next prompt. Sessions that were RUNNING at death are not just relaunched
+// but re-triggered (recoverTurn) so an interrupted turn actually completes.
+// Called once at startup; safe to call again.
 func (m *Manager) ResumeAll() {
 	if m.piBin == "" {
 		return
@@ -117,12 +119,37 @@ func (m *Manager) ResumeAll() {
 			continue
 		}
 		woke++
+		if s.Status == "running" {
+			// was mid-turn when the daemon died: the resumed child would sit
+			// forever with a dangling assistant entry — re-trigger the turn
+			go m.recoverTurn(s.ID)
+		}
 		log.Printf("resume-all: relaunched hosted %s (cwd %s)", s.ID, s.Cwd)
 		time.Sleep(500 * time.Millisecond) // stagger node startups
 	}
 	if woke+failed > 0 {
 		log.Printf("resume-all: %d hosted session(s) woke, %d failed", woke, failed)
 	}
+}
+
+// recoverTurn re-triggers a turn that was cut off by a daemon restart.
+// Without this, a session killed mid-turn comes back via ResumeAll idle
+// with a dangling assistant entry — the user never gets the reply they
+// were promised ("the agent triggers a deploy and just stops"). We inject
+// a recovery prompt once the child answers RPC; the agent finishes the
+// interrupted work and delivers its reply as a normal turn (agent_start
+// → streaming → agent_settled), so the app needs no special casing.
+func (m *Manager) recoverTurn(id string) {
+	if err := m.WaitReady(id, 45*time.Second); err != nil {
+		log.Printf("recovery: %s: %v", id, err)
+		return
+	}
+	const msg = "[pidux] The daemon restarted while this session was mid-turn; your previous turn was cut off and any tool results after your last visible reply may be lost. Reorient from the transcript, finish the interrupted work (re-run anything that looks half-done), and deliver the reply the user is waiting for now. Do not begin new or unrelated work."
+	if _, err := m.Prompt(id, msg, ""); err != nil {
+		log.Printf("recovery: %s: prompt: %v", id, err)
+		return
+	}
+	log.Printf("recovery: %s re-triggered interrupted turn", id)
 }
 
 // Resume relaunches the hosted child for an existing (dead) hosted session.
@@ -646,7 +673,15 @@ func (m *Manager) waitExit(p *Proc) {
 
 	status := "exited"
 	if m.stopping.Load() {
-		status = "idle" // daemon restart: ResumeAll brings it back on next boot
+		// Daemon restart (deploy, self-update, reboot): preserve mid-turn
+		// state so ResumeAll knows to re-trigger the interrupted turn —
+		// downgrading to "idle" here was what turned restarts into
+		// vanishing replies.
+		if cur, _ := m.db.GetSession(p.SessionID); cur != nil && cur.Status == "running" {
+			status = "running"
+		} else {
+			status = "idle"
+		}
 	}
 	m.db.SetSessionStatus(p.SessionID, status)
 	m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": status}))
