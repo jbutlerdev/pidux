@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
@@ -24,6 +25,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -132,6 +134,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                 )
                 activeServers.forEach { c ->
                     val on = serverFilter?.contains(c.id) == true
+                    val tint = serverColor(c.id)
                     FilterChip(
                         selected = on,
                         onClick = {
@@ -139,11 +142,15 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                            else (serverFilter ?: emptySet()) + c.id
                             if (serverFilter?.isEmpty() == true) serverFilter = null
                         },
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = tint.copy(alpha = 0.10f),
+                            selectedContainerColor = tint.copy(alpha = 0.28f),
+                        ),
                         label = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Surface(
                                     shape = CircleShape,
-                                    color = if (connStates[c.id] == true) MaterialTheme.colorScheme.primary
+                                    color = if (connStates[c.id] == true) tint
                                             else MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(7.dp),
                                 ) {}
@@ -221,10 +228,11 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                         Box {
                             ConversationRow(
                                 s,
-                                (previews[s.id] ?: s.cwd) +
-                                    if (multi && s.serverId.isNotBlank())
-                                        "  ·  ${configs.firstOrNull { it.id == s.serverId }?.shortName ?: "?"}"
-                                    else "",
+                                previews[s.id] ?: s.cwd,
+                                serverLabel = if (multi && s.serverId.isNotBlank())
+                                    configs.firstOrNull { it.id == s.serverId }?.shortName else null,
+                                serverTint = if (multi && s.serverId.isNotBlank())
+                                    serverColor(s.serverId) else null,
                                 unread = false,
                                 isSelected = selected.contains(s.id),
                                 onClick = {
@@ -249,6 +257,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
 @Composable
 fun ConversationRow(s: Session, preview: String, unread: Boolean,
                     isSelected: Boolean = false,
+                    serverLabel: String? = null, serverTint: Color? = null,
                     onClick: () -> Unit, onLongClick: () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth()
@@ -294,6 +303,10 @@ fun ConversationRow(s: Session, preview: String, unread: Boolean,
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (serverLabel != null && serverTint != null) {
+                    Spacer(Modifier.width(8.dp))
+                    ServerPill(serverLabel, serverTint)
+                }
             }
             Text(
                 preview.ifBlank { s.cwd },
@@ -328,5 +341,35 @@ fun relativeTime(iso: String): String {
         }
     } catch (_: Exception) {
         ""
+    }
+}
+
+/**
+ * Deterministic identity color for a server: the same host always looks the
+ * same across the list pills, filter chips and the chat top bar, so muscle
+ * memory ("teal = lab, orange = vault") replaces reading labels.
+ */
+fun serverColor(id: String): Color {
+    val hue = ((id.hashCode() and 0x7fffffff) % 360).toFloat()
+    return Color.hsv(hue, 0.55f, 0.80f)
+}
+
+/** Small tinted chip naming the upstream host (dot + label). */
+@Composable
+fun ServerPill(label: String, color: Color, modifier: Modifier = Modifier) {
+    Surface(color = color.copy(alpha = 0.16f), shape = RoundedCornerShape(6.dp),
+        modifier = modifier) {
+        Row(Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelSmall,
+                color = color,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }

@@ -314,6 +314,13 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             maxLines = 1, overflow = TextOverflow.Ellipsis
                         )
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            // multi-server clarity: which box is this chat on?
+                            val cfgs by PiduxRepo.serverConfigs.collectAsState()
+                            val cfg = cfgs.firstOrNull { it.id == serverId }
+                            if (cfgs.count { it.usable } > 1 && cfg != null) {
+                                ServerPill(cfg.shortName, serverColor(cfg.id))
+                                Spacer(Modifier.width(6.dp))
+                            }
                             if (live) WorkingDots(color = MaterialTheme.colorScheme.primary)
                             Text(
                                 listOfNotNull(
