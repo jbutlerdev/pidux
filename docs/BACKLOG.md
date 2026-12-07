@@ -65,7 +65,13 @@ A first-party pi extension: agent or user schedules future prompts
 
 ## 4. Customizable notifications
 
-- Baseline exists? (agent_settled → notification?) Needs audit.
+- Baseline (audited 2026-12-07): **no webhooks/push**. `PiduxService`
+  (foreground service, SPECIAL_USE type) holds a WS per server; on
+  running→idle (`agent_settled`) it posts a *local* notification with
+  title/preview and a deep link. No server-side push, so notifications
+  are lost when the service dies or the phone is offline. Gaps: no
+  "needs input" (dialog-blocked) ping, no per-event policy, no
+  urgency, no fallback transport.
 - Per-event matrix in app settings: agent done / needs input (dialog
   open) / error / cron check-in / component raised `notify`.
 - Extension control: extensions (e.g. cron) annotate a run with a
