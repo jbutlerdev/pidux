@@ -50,6 +50,9 @@ jobs:
           tag_name: main
           name: "pidux-android main (rolling build)"
           prerelease: true
+          # idempotent: a push racing a tag publish (or a rerun) must not
+          # fail on "release already_exists" — update in place instead.
+          allowUpdates: true
           body: "Automatic debug build of main. Commit: ${{ github.sha }}"
           files: android/app/build/outputs/apk/debug/app-debug.apk
           token: ${{ secrets.GITHUB_TOKEN }}
