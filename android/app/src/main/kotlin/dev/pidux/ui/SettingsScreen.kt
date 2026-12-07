@@ -18,15 +18,18 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.datastore.preferences.core.edit
 import dev.pidux.BuildConfig
 import dev.pidux.KEY_CHANNEL
 import dev.pidux.KEY_MD
 import dev.pidux.dataStore
+import dev.pidux.api.DaemonUpdateStatus
 import dev.pidux.api.PiduxApi
 import dev.pidux.repo.PiduxRepo
 import dev.pidux.repo.ServerConfig
 import dev.pidux.repo.newServerConfig
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,6 +56,18 @@ fun SettingsScreen(
     // management: dialog editing a server (null = closed)
     var editing by remember { mutableStateOf<ServerConfig?>(null) }
     var isNew by remember { mutableStateOf(false) }
+
+    // per-server daemon self-update state (key present = fetched;
+    // null value = the status call failed)
+    val updStates = remember { mutableStateMapOf<String, DaemonUpdateStatus?>() }
+    var updateFor by remember { mutableStateOf<ServerConfig?>(null) }
+    LaunchedEffect(configs) {
+        configs.filter { it.usable }.forEach { cfg ->
+            scope.launch {
+                updStates[cfg.id] = runCatching { PiduxRepo.apiFor(cfg.id).updateStatus() }.getOrNull()
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -144,6 +159,18 @@ fun SettingsScreen(
                                 ) {}
                                 Spacer(Modifier.width(8.dp))
                                 Text(cfg.shortName, style = MaterialTheme.typography.bodyLarge)
+                                // daemon version badge: "v1.5.2" quiet, or
+                                // "v1.5.2 ↑" tappable when an update is out
+                                if (cfg.enabled) when (val st = updStates[cfg.id]) {
+                                    null -> if (updStates.containsKey(cfg.id)) {
+                                        VersionBadge("?", primary = false, onClick = null)
+                                    }
+                                    else -> VersionBadge(
+                                        if (st.available) "${st.current} ↑" else st.current,
+                                        primary = st.available,
+                                        onClick = if (st.available) ({ updateFor = cfg }) else null,
+                                    )
+                                }
                             }
                         },
                         supportingContent = {
@@ -344,6 +371,109 @@ fun SettingsScreen(
                 }) { Text(if (isNew) "Add" else "Save") }
             },
             dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } },
+        )
+    }
+
+    // ---------------- daemon self-update dialog ----------------
+    updateFor?.let { cfg ->
+        val api = PiduxRepo.apiFor(cfg.id)
+        var st by remember(cfg.id) { mutableStateOf(updStates[cfg.id]) }
+        var phase by remember(cfg.id) { mutableStateOf("confirm") } // confirm|applying|awaiting|done|failed
+        var msg by remember(cfg.id) { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (phase != "applying" && phase != "awaiting") updateFor = null },
+            title = { Text("Update daemon") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${cfg.shortName} · ${cfg.baseUrl}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    st?.let {
+                        Text("running ${it.current}  ·  latest release ${it.latest}",
+                            style = MaterialTheme.typography.bodyLarge)
+                    }
+                    when (phase) {
+                        "applying" -> Text("downloading & installing… (sessions will resume)")
+                        "awaiting" -> Text("waiting for the daemon to come back…")
+                        "done" -> Text("updated ✓ ${st?.latest ?: ""}",
+                            color = MaterialTheme.colorScheme.primary)
+                        "failed" -> Text(msg ?: "update failed",
+                            color = MaterialTheme.colorScheme.error)
+                        else -> {
+                            st?.let { s ->
+                                if (!s.supported) {
+                                    Text("automatic update unavailable: ${s.reason}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                            Text(
+                                "The daemon downloads the official release, validates it, " +
+                                    "replaces its binary and restarts. Hosted sessions resume " +
+                                    "automatically; a few seconds of downtime.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                val s = st
+                when {
+                    phase == "confirm" && s != null && s.available && s.supported ->
+                        Button(onClick = {
+                            phase = "applying"
+                            scope.launch {
+                                runCatching { api.updateApply(s.latest) }
+                                    .onFailure { phase = "failed"; msg = it.message }
+                                    .onSuccess {
+                                        phase = "awaiting"
+                                        delay(6000) // restart grace (RestartSec=3)
+                                        var back = false
+                                        var tries = 0
+                                        while (!back && tries < 20) {
+                                            delay(2000); back = api.health(); tries++
+                                        }
+                                        if (back) {
+                                            val fresh = runCatching { api.updateStatus(true) }.getOrNull()
+                                            updStates[cfg.id] = fresh; st = fresh
+                                            phase = "done"
+                                        } else {
+                                            phase = "failed"; msg = "daemon did not come back (~45s)"
+                                        }
+                                    }
+                            }
+                        }) { Text("Update to ${s.latest}") }
+                    phase == "confirm" -> Button(onClick = { updateFor = null }) { Text("Close") }
+                    else -> TextButton(onClick = { updateFor = null }) { Text("Close") }
+                }
+            },
+            dismissButton = {
+                if (phase == "confirm") TextButton(onClick = { updateFor = null }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+/** Small pill showing the daemon's running version; tappable when an update
+ *  is available (primary = "go get it"). */
+@Composable
+private fun VersionBadge(label: String, primary: Boolean, onClick: (() -> Unit)?) {
+    Surface(
+        color = if (primary) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(50),
+        modifier = Modifier
+            .padding(start = 8.dp)
+            .then(if (onClick != null) Modifier.clickable { onClick() } else Modifier),
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (primary) MaterialTheme.colorScheme.onPrimaryContainer
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
 }

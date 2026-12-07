@@ -205,4 +205,16 @@ class PiduxApi(
     } catch (_: Exception) {
         false
     }
+
+    /** The daemon's self-update state (running version vs latest release). */
+    suspend fun updateStatus(refresh: Boolean = false): DaemonUpdateStatus = call {
+        val q = if (refresh) "?refresh=1" else ""
+        json.decodeFromString<DaemonUpdateStatus>(execute(req("/api/update/status$q")))
+    }
+
+    /** Ask the daemon to install the latest release and restart itself. */
+    suspend fun updateApply(version: String) = call {
+        execute(req("/api/update/apply", "{\"version\":${js(version)}}"))
+        Unit
+    }
 }
