@@ -6,6 +6,7 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import java.io.IOException
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
@@ -30,6 +31,7 @@ class PiduxApi(
             // upstream re-point). The daemon is plain HTTP/1.1 — pinning h1
             // removes the whole reset class; reconnect logic covers reload blips.
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .connectionPool(okhttp3.ConnectionPool(5, 20, TimeUnit.SECONDS))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
@@ -82,11 +84,39 @@ class PiduxApi(
         return rb.build()
     }
 
+    // nginx recycles keep-alive sockets (worker reloads, cert jobs) at any
+    // moment; OkHttp can pick a just-closed pooled connection and surface a
+    // bare "unexpected end of stream" / "Connection reset". Those failures
+    // happen before the server ever saw the request, so replaying is safe —
+    // for GETs certainly, for POSTs near-certainly (the write died into a
+    // closed socket). One replay, 300 ms apart.
+    private fun isStaleConnection(e: Exception): Boolean {
+        val m = generateSequence<Throwable>(e) { it.cause }
+            .joinToString(" ") { it.message ?: it.javaClass.simpleName }
+        return listOf(
+            "unexpected end of stream", "Connection reset", "Broken pipe",
+            "stream was reset", "SocketTimeoutException", "EOF reached",
+        ).any { m.contains(it, ignoreCase = true) }
+    }
+
     private fun execute(request: Request, client: OkHttpClient = http): String {
-        client.newCall(request).execute().use { resp ->
-            val text = resp.body?.string() ?: ""
-            if (!resp.isSuccessful) error(text.ifBlank { "HTTP ${resp.code}" })
-            return text
+        var attempt = 0
+        while (true) {
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val text = resp.body?.string() ?: ""
+                    if (!resp.isSuccessful) error(text.ifBlank { "HTTP ${resp.code}" })
+                    return text
+                }
+            } catch (e: IllegalStateException) {
+                throw e // from error() — real HTTP status, not transport
+            } catch (e: IOException) {
+                attempt++
+                val idempotent = request.method.equals("GET", ignoreCase = true) ||
+                    request.method.equals("DELETE", ignoreCase = true)
+                if (attempt > (if (idempotent) 2 else 1) || !isStaleConnection(e)) throw e
+                Thread.sleep(300)
+            }
         }
     }
 
