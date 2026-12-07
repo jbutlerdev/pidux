@@ -291,13 +291,15 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Built-in slash commands (/compact, /model, /thinking, /clone, /session)
-	// do not execute via RPC prompt — the daemon translates them into the
-	// dedicated RPC commands. Discovered pi commands (extension/template/
-	// skill) with a colliding name always win, so this only fires for names
-	// pi itself does not know.
-	if s.hosted.IsHosted(id) && req.DeliverAs == "" {
-		if name, args, ok := parseSlashCommand(req.Text); ok && isBuiltinCommand(name) {
-			if !s.hasDiscoveredNamed(id, name) {
+	// do not execute via RPC prompt or sendUserMessage — the daemon
+	// translates them: hosted into dedicated RPC commands, attached into
+	// explicit extension actions. Discovered pi commands (extension/
+	// template/skill) with a colliding name always win, so this only fires
+	// for names pi itself does not know.
+	if (req.DeliverAs == "") {
+		if name, args, ok := parseSlashCommand(req.Text); ok && isBuiltinCommand(name) && !s.hasDiscoveredNamed(id, name) {
+			switch {
+			case s.hosted.IsHosted(id):
 				resp, err := s.hosted.RunBuiltin(id, name, args)
 				if err != nil {
 					writeErr(w, 502, err.Error())
@@ -306,6 +308,37 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 				s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{
 					"text": req.Text, "source": "remote", "command": "builtin"}))
 				writeJSON(w, 200, map[string]any{"ok": true, "command": "builtin", "data": resp.Data})
+				return
+			case s.hub.HasExt(id):
+				// compaction is an LLM call and may take minutes
+				reqID := "builtin-" + hosted.NewUUID()
+				payload, err := s.hub.RequestExt(id, reqID, map[string]any{
+					"type": "run_builtin", "req_id": reqID, "session_id": id,
+					"name": name, "args": args}, 5*time.Minute)
+				if err != nil {
+					writeErr(w, 502, err.Error())
+					return
+				}
+				var out struct {
+					Error string `json:"error"`
+				}
+				if len(payload) > 0 {
+					_ = json.Unmarshal(payload, &out)
+				}
+				if out.Error != "" {
+					writeErr(w, 502, out.Error)
+					return
+				}
+				if name == "model" || name == "thinking" {
+					s.hub.Broadcast(hub.NewEvent("agent_settled", id, nil))
+				}
+				s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{
+					"text": req.Text, "source": "remote", "command": "builtin"}))
+				data := json.RawMessage(payload)
+				if len(data) == 0 {
+					data = json.RawMessage("null")
+				}
+				writeJSON(w, 200, map[string]any{"ok": true, "command": "builtin", "data": data})
 				return
 			}
 		}
@@ -455,8 +488,19 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 	if list == nil {
 		list = []json.RawMessage{}
 	}
+	// hosted gets every mapped built-in; attached gets what the extension
+	// can actually drive (clone/fork are TUI-only there)
 	if s.hosted.IsHosted(id) {
 		for _, b := range builtinCommands {
+			if bj, err := json.Marshal(b); err == nil {
+				list = append(list, bj)
+			}
+		}
+	} else if s.hub.HasExt(id) {
+		for _, b := range builtinCommands {
+			if b["name"] == "clone" {
+				continue
+			}
 			if bj, err := json.Marshal(b); err == nil {
 				list = append(list, bj)
 			}
