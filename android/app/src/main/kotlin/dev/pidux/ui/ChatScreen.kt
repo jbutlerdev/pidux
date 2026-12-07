@@ -281,6 +281,45 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
 
     val live = session?.live == true
 
+    // Submit a prompt or slash command. Shared by the composer send button
+    // and inline actions (e.g. the context pie's "Compact now"), so both
+    // get identical slash handling: the working bubble, the built-in result
+    // snackbar, and the post-command command-catalogue refresh.
+    fun submit(text: String) {
+        val t = text.trim()
+        if (t.isEmpty() || sending) return
+        sending = true
+        pendingWhileScrolled = 0
+        scope.launch { listState.animateScrollToItem(0) }
+        scope.launch {
+            if (t.startsWith("/")) runningCommand = t.substringBefore(' ')
+            try {
+                val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null)
+                error = null // sent — any earlier transient error is stale
+                // Surface what the daemon did with the slash command:
+                // built-in results (compaction numbers, model switch,
+                // stats) and extension commands that consumed the prompt.
+                runCatching {
+                    val o = api.json.parseToJsonElement(resp).jsonObject
+                    when {
+                        o["command"]?.jsonPrimitive?.contentOrNull == "builtin" ->
+                            snackbar = builtinFeedback(t, o["data"] as? JsonObject)
+                        o["disposition"]?.jsonPrimitive?.contentOrNull == "handled" ->
+                            snackbar = "Ran " + t.substringBefore(' ')
+                    }
+                }
+                // slash commands can change the command
+                // catalogue itself (/reload re-discovers
+                // skills) — bypass the daemon's 20s cache
+                if (t.startsWith("/")) { refreshCommands(force = true); refreshStats() }
+            } catch (e: Exception) {
+                error = e.message
+            }
+            runningCommand = null
+            sending = false
+        }
+    }
+
     // immediate full resync when the app wakes from sleep; also probes the WS
     val lifecycleOwner = LocalLifecycleOwner.current
     var resumeTick by remember { mutableStateOf(0) }
@@ -402,7 +441,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                             if (pct >= 80f) {
                                                 Spacer(Modifier.height(4.dp))
                                                 Text(
-                                                    "Getting full — consider /compact",
+                                                    "Getting full — consider compacting",
                                                     style = MaterialTheme.typography.labelMedium,
                                                     color = MaterialTheme.colorScheme.error,
                                                 )
@@ -410,6 +449,18 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                         }
                                     },
                                     onClick = { ctxMenu = false },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Compact now") },
+                                    leadingIcon = {
+                                        Icon(Icons.Filled.Build, null,
+                                            tint = MaterialTheme.colorScheme.primary)
+                                    },
+                                    enabled = !sending,
+                                    onClick = {
+                                        ctxMenu = false
+                                        submit("/compact")
+                                    },
                                 )
                             }
                         }
@@ -664,36 +715,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         val text = input.trim()
                         if (text.isEmpty() || sending) return@FilledIconButton
                         input = ""
-                        sending = true
-                        pendingWhileScrolled = 0
-                        scope.launch { listState.animateScrollToItem(0) }
-                        scope.launch {
-                            if (text.startsWith("/")) runningCommand = text.substringBefore(' ')
-                            try {
-                                val resp = api.sendPrompt(sessionId, text, if (live) "steer" else null)
-                                error = null // sent — any earlier transient error is stale
-                                // Surface what the daemon did with the slash command:
-                                // built-in results (compaction numbers, model switch,
-                                // stats) and extension commands that consumed the prompt.
-                                runCatching {
-                                    val o = api.json.parseToJsonElement(resp).jsonObject
-                                    when {
-                                        o["command"]?.jsonPrimitive?.contentOrNull == "builtin" ->
-                                            snackbar = builtinFeedback(text, o["data"] as? JsonObject)
-                                        o["disposition"]?.jsonPrimitive?.contentOrNull == "handled" ->
-                                            snackbar = "Ran " + text.substringBefore(' ')
-                                    }
-                                }
-                                // slash commands can change the command
-                                // catalogue itself (/reload re-discovers
-                                // skills) — bypass the daemon's 20s cache
-                                if (text.startsWith("/")) { refreshCommands(force = true); refreshStats() }
-                            } catch (e: Exception) {
-                                error = e.message
-                            }
-                            runningCommand = null
-                            sending = false
-                        }
+                        submit(text)
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
             }
