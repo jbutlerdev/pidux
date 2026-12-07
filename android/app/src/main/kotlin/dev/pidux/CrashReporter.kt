@@ -77,6 +77,7 @@ object CrashReporter : Thread.UncaughtExceptionHandler {
                 .put("diagnostics", runCatching { PiduxRepo.diagDump() }.getOrDefault("").take(20_000))
                 .toString()
             val client = OkHttpClient.Builder()
+                .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
                 .connectTimeout(4, TimeUnit.SECONDS)
                 .writeTimeout(6, TimeUnit.SECONDS)
                 .readTimeout(6, TimeUnit.SECONDS)

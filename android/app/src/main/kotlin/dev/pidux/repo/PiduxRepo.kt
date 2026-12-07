@@ -351,6 +351,7 @@ object PiduxRepo {
 
         private fun connectOnce(myGen: Int) {
             val client = OkHttpClient.Builder()
+                .protocols(listOf(okhttp3.Protocol.HTTP_1_1))  // see PiduxApi: avoid nginx h2 reload resets
                 .pingInterval(10, java.util.concurrent.TimeUnit.SECONDS).build()
             val latch = java.util.concurrent.CountDownLatch(1)
             val request = api.withAccess(Request.Builder().url(api.wsUrl())).build()

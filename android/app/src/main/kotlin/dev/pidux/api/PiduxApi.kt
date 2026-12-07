@@ -25,6 +25,11 @@ class PiduxApi(
 
     private val http by lazy {
         OkHttpClient.Builder()
+            // NPM/nginx speaks HTTP/2 on :443 and RST_STREAMs every live h2
+            // stream with INTERNAL_ERROR on each worker reload (cert jobs,
+            // upstream re-point). The daemon is plain HTTP/1.1 — pinning h1
+            // removes the whole reset class; reconnect logic covers reload blips.
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
