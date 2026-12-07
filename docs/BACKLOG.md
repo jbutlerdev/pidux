@@ -169,3 +169,16 @@ res/assets. No bundled binaries or media to blame.
 minutes; the rest is long-tail. Verify with
 `./gradlew :app:assembleRelease` + the same dex-bucket script used in
 this investigation (dex class-count by package prefix).
+
+## Shipped drive-bys (not numbered backlog items)
+
+- **Queue messages typed during compaction** (v1.5.18). Sending while
+  `/compact` runs returned pi's "Cannot submit a prompt while compaction is
+  in progress" error and, because the composer clears the box before the
+  request, the draft was lost. The hosted Manager now parks such prompts
+  (FIFO, 10-min TTL) and flushes them when the session frees up (built-in
+  completion or `agent_settled`, covering auto-compaction too); the client
+  shows a "Queued — sends when the agent is ready" snackbar. Any failed send
+  also restores the composer text. Verified end-to-end against a scripted
+  fake `pi --mode rpc` that refuses prompts for a 5s compaction window.
+

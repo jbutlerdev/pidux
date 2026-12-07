@@ -285,7 +285,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     // and inline actions (e.g. the context pie's "Compact now"), so both
     // get identical slash handling: the working bubble, the built-in result
     // snackbar, and the post-command command-catalogue refresh.
-    fun submit(text: String) {
+    fun submit(text: String, fromComposer: Boolean = false) {
         val t = text.trim()
         if (t.isEmpty() || sending) return
         sending = true
@@ -296,9 +296,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             try {
                 val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null)
                 error = null // sent — any earlier transient error is stale
-                // Surface what the daemon did with the slash command:
-                // built-in results (compaction numbers, model switch,
-                // stats) and extension commands that consumed the prompt.
+                // Surface what the daemon did with the message / slash
+                // command: built-in results (compaction numbers, model
+                // switch, stats), extension commands that consumed the
+                // prompt, and messages parked behind a compaction.
                 runCatching {
                     val o = api.json.parseToJsonElement(resp).jsonObject
                     when {
@@ -306,6 +307,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             snackbar = builtinFeedback(t, o["data"] as? JsonObject)
                         o["disposition"]?.jsonPrimitive?.contentOrNull == "handled" ->
                             snackbar = "Ran " + t.substringBefore(' ')
+                        o["disposition"]?.jsonPrimitive?.contentOrNull == "queued" ->
+                            snackbar = "Queued — sends when the agent is ready"
                     }
                 }
                 // slash commands can change the command
@@ -314,6 +317,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 if (t.startsWith("/")) { refreshCommands(force = true); refreshStats() }
             } catch (e: Exception) {
                 error = e.message
+                // A failed send must not swallow the draft (transient 504s,
+                // busy rejections): put the text back — unless a fresh draft
+                // was started while the request was in flight.
+                if (fromComposer && input.isBlank()) input = t
             }
             runningCommand = null
             sending = false
@@ -715,7 +722,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         val text = input.trim()
                         if (text.isEmpty() || sending) return@FilledIconButton
                         input = ""
-                        submit(text)
+                        submit(text, fromComposer = true)
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
             }
