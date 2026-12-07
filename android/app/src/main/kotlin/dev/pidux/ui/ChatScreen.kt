@@ -107,8 +107,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var modelsOpen by remember { mutableStateOf(false) }
     var lastStatus by remember { mutableStateOf("") }
 
-    suspend fun refreshCommands() {
-        try { commands = api.commands(sessionId) } catch (_: Exception) {}
+    suspend fun refreshCommands(force: Boolean = false) {
+        try { commands = api.commands(sessionId, refresh = force) } catch (_: Exception) {}
     }
     LaunchedEffect(sessionId) { refreshCommands() }
 
@@ -684,7 +684,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                             snackbar = "Ran " + text.substringBefore(' ')
                                     }
                                 }
-                                if (text.startsWith("/")) { refreshCommands(); refreshStats() }
+                                // slash commands can change the command
+                                // catalogue itself (/reload re-discovers
+                                // skills) — bypass the daemon's 20s cache
+                                if (text.startsWith("/")) { refreshCommands(force = true); refreshStats() }
                             } catch (e: Exception) {
                                 error = e.message
                             }

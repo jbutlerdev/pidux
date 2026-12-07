@@ -44,6 +44,35 @@ function readToken(): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
+  // Shared turn-state for both modes: pi cannot reload while the agent is
+  // running (docs, ctx.reload), so /reload fails fast with a clear hint
+  // instead of silently no-opping. agent_settled (not agent_end) is the
+  // true idle signal — agent_end can still be followed by retries.
+  let agentRunning = false;
+  pi.on("agent_start", async () => { agentRunning = true; });
+  pi.on("agent_settled", async () => { agentRunning = false; });
+
+  // /reload: re-discovers extensions, skills, prompts, and themes so new
+  // skills dropped into the user (~/.agents/skills) or project
+  // (.agents/skills) folders reach RUNNING sessions without a daemon
+  // restart or a fresh session. Registered as an extension command, so it
+  // appears in pidux's slash palette for hosted AND attached sessions via
+  // get_commands (pi stays the source of truth) and executes over the
+  // normal prompt path in both modes. ctx.reload() is pi's own /reload
+  // flow; per docs it is terminal for this handler — the running frame
+  // continues pre-reload, so nothing may touch state after awaiting it.
+  pi.registerCommand("reload", {
+    description: "Re-discover skills, extensions, prompts, and themes",
+    handler: async (_args, ctx) => {
+      if (agentRunning) {
+        ctx.ui.notify("pidux: agent is running — wait for it to settle, then /reload", "warning");
+        return;
+      }
+      await ctx.reload();
+      return;
+    },
+  });
+
   if (process.env.PIDUX_HOSTED === "1") return; // daemon-owned child process
 
   let ws: WebSocket | undefined;
