@@ -65,6 +65,13 @@ A first-party pi extension: agent or user schedules future prompts
 
 ## 4. Customizable notifications
 
+**Phase 1 shipped (policy + needs-input + extension notify).** The
+foreground-service WS transport, per-event on/off matrix, three urgency
+levels (silent/normal/urgent → channel importance), needs-input pings
+(hosted ctx.ui dialogs) and the extension-initiated notify path are
+live. Remaining: the FCM relay transport below (survives service death /
+offline) and the Google project setup for it.
+
 - Baseline (audited 2026-12-07): **no webhooks/push**. `PiduxService`
   (foreground service, SPECIAL_USE type) holds a WS per server; on
   running→idle (`agent_settled`) it posts a *local* notification with

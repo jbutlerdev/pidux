@@ -210,6 +210,37 @@ object PiduxRepo {
     /** Called by the service to raise completion notifications. */
     var onAgentSettled: ((Session) -> Unit)? = null
 
+    // --- notification policy (phase 1) ------------------------------------
+    /** Per-event on/off + coarse urgency (0 silent, 1 normal, 2 urgent); the
+     *  service maps urgency to a notification channel so the OS settings
+     *  screen remains the fine-grained dial for sound/peeking. */
+    data class NotifPolicy(
+        val done: Boolean = true,
+        val input: Boolean = true,
+        val error: Boolean = true,
+        val urgDone: Int = 1,
+        val urgInput: Int = 2,
+        val urgError: Int = 2,
+    )
+    private val _notifPolicy = MutableStateFlow(NotifPolicy())
+    val notifPolicy: StateFlow<NotifPolicy> = _notifPolicy.asStateFlow()
+    fun setNotifPolicy(p: NotifPolicy) { _notifPolicy.value = p }
+
+    /** Sessions blocked on a ctx.ui dialog (select/confirm/input/editor),
+     *  i.e. waiting for someone to answer. */
+    private val _needsInput = MutableStateFlow<Set<String>>(emptySet())
+    val needsInput: StateFlow<Set<String>> = _needsInput.asStateFlow()
+
+    /** The chat the user is actively looking at; notifications for it are
+     *  suppressed (the user is already seeing the screen). */
+    @Volatile var openSession: Pair<String, String>? = null
+    @Volatile var appResumed: Boolean = true
+
+    var onNeedsInput: ((String) -> Unit)? = null   // sessionId
+    var onSessionError: ((String) -> Unit)? = null // sessionId, hosted proc died
+    /** sessionId?, message, urgency (0 silent | 1 normal | 2 urgent) */
+    var onExtensionNotify: ((String?, String, Int) -> Unit)? = null
+
     // --- app updates + markdown preference ---
     var updateChannel = "releases"
     private var updateChecked = false
@@ -469,14 +500,50 @@ object PiduxRepo {
                     sessions.value = sessions.value.map {
                         if (it.id == id) it.copy(status = st ?: it.status) else it
                     }
+                    when (st) {
+                        "exited" -> {
+                            _needsInput.value = _needsInput.value - id
+                            runCatching { onSessionError?.invoke(id) }
+                        }
+                        // answering a dialog unblocks the agent: any real
+                        // progress means nobody is waiting on input anymore
+                        "idle", "running" -> _needsInput.value = _needsInput.value - id
+                    }
+                }
+                "session_ui" -> {
+                    val id = ev.sessionId
+                    val o = ev.data?.jsonObject ?: return
+                    when (o["method"]?.jsonPrimitive?.contentOrNull) {
+                        "select", "confirm", "input", "editor" -> {
+                            if (id != null) {
+                                _needsInput.value = _needsInput.value + id
+                                runCatching { onNeedsInput?.invoke(id) }
+                            }
+                        }
+                        "ui_resolved" ->
+                            if (id != null) _needsInput.value = _needsInput.value - id
+                        "notify" -> {
+                            val msg = o["message"]?.jsonPrimitive?.contentOrNull ?: return
+                            val urg = when (o["urgency"]?.jsonPrimitive?.contentOrNull) {
+                                "silent" -> 0
+                                "urgent" -> 2
+                                else -> 1
+                            }
+                            runCatching { onExtensionNotify?.invoke(id, msg, urg) }
+                        }
+                        else -> Unit // setStatus/setWidget/setTitle: no surface yet
+                    }
                 }
                 "message" -> {
                     val id = ev.sessionId ?: return
                     val entry = ev.data?.jsonObject
                     val role = entry?.get("message")?.jsonObject?.get("role")?.jsonPrimitive?.contentOrNull ?: ""
-                    val text = extractText(entry)
-                    if (role == "user" || role == "assistant") {
-                        previews.value = previews.value + (id to text)
+                    val plain = plainText(entry)
+                    // Only ever preview *readable* text: a tool-call-only
+                    // assistant turn must not clobber the last real message
+                    // (that's what completion notifications show).
+                    if ((role == "user" || role == "assistant") && plain.isNotBlank()) {
+                        previews.value = previews.value + (id to plain)
                     }
                     sessions.value = sessions.value.map {
                         if (it.id == id) it.copy(messageCount = it.messageCount + 1) else it
@@ -484,6 +551,7 @@ object PiduxRepo {
                 }
                 "agent_settled" -> {
                     val id = ev.sessionId ?: return
+                    _needsInput.value = _needsInput.value - id
                     val s = sessions.value.find { it.id == id } ?: return
                     sessions.value = sessions.value.map {
                         if (it.id == id) it.copy(status = "idle", lastActiveAt = java.time.Instant.now().toString()) else it
@@ -530,7 +598,9 @@ object PiduxRepo {
                 for (s in known) if (!pv.containsKey(s.id)) {
                     try {
                         val msgs = api.messages(s.id, limit = 20)
-                        msgs.lastOrNull { it.role == "user" || it.role == "assistant" }?.let { pv[s.id] = it.text }
+                        msgs.lastOrNull {
+                            (it.role == "user" || it.role == "assistant") && it.text.isNotBlank()
+                        }?.let { pv[s.id] = it.text }
                     } catch (_: Exception) {
                     }
                 }
@@ -563,6 +633,22 @@ object PiduxRepo {
                         }
                     }
                 } else content.jsonPrimitive.contentOrNull ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        /** Text blocks only, no tool/image placeholders — used for previews
+         *  so a tool-call-only turn reads as "no new text" rather than
+         *  replacing the preview with ⟨tool:bash⟩. */
+        private fun plainText(entry: JsonObject?): String {
+            val content = entry?.get("message")?.jsonObject?.get("content") ?: return ""
+            return try {
+                if (content is JsonArray) {
+                    content.mapNotNull {
+                        it.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+                    }.joinToString("\n").trim()
+                } else content.jsonPrimitive.contentOrNull?.trim() ?: ""
             } catch (_: Exception) {
                 ""
             }

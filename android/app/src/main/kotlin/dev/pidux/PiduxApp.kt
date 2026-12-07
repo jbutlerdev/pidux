@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 
@@ -15,14 +16,34 @@ val KEY_CHANNEL = stringPreferencesKey("update_channel")
 val KEY_MD = booleanPreferencesKey("md_render")
 val KEY_SERVERS = stringPreferencesKey("servers")
 
+// Notification policy (phase 1): per-event on/off + urgency. Urgency maps
+// to a channel importance, so the OS settings screen stays the fine-grain
+// dial (sound, peeking) while the app offers a coarse, understandable pick.
+val KEY_NOTIF_DONE = booleanPreferencesKey("notif_done")
+val KEY_NOTIF_INPUT = booleanPreferencesKey("notif_input")
+val KEY_NOTIF_ERROR = booleanPreferencesKey("notif_error")
+val KEY_URG_DONE = intPreferencesKey("urg_done")       // 0 silent 1 normal 2 urgent
+val KEY_URG_INPUT = intPreferencesKey("urg_input")
+val KEY_URG_ERROR = intPreferencesKey("urg_error")
+
 class PiduxApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashReporter.install(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_SESSIONS, "Agent activity", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            NotificationChannel(CHANNEL_SESSIONS, "Agent done", NotificationManager.IMPORTANCE_DEFAULT).apply {
                 description = "Notifications when a pi agent finishes"
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_URGENT, "Urgent", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "Urgent extension notifications"
+            }
+        )
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_QUIET, "Quiet", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Silent extension notifications (no sound, no heads-up)"
             }
         )
         nm.createNotificationChannel(
@@ -34,6 +55,8 @@ class PiduxApp : Application() {
 
     companion object {
         const val CHANNEL_SESSIONS = "sessions"
+        const val CHANNEL_URGENT = "urgent"
+        const val CHANNEL_QUIET = "quiet"
         const val CHANNEL_SERVICE = "service"
         const val NOTIF_SERVICE = 1
     }
