@@ -170,6 +170,70 @@ minutes; the rest is long-tail. Verify with
 `./gradlew :app:assembleRelease` + the same dex-bucket script used in
 this investigation (dex class-count by package prefix).
 
+## 7. System-one features behind a feature flag (layad + Quick Chat)
+
+Enable the lab's System-One decision model — [`laya`](https://huggingface.co/convaiinnovations/laya)
+run as `layad` on pve-alc CT 212, `http://10.10.199.161:8321` (service
+docs: forge `layad/README.md`; deploy record: lab
+[`ct/layad/README.md`](../../lab/ct/layad/README.md); rollout gates: lab
+[`docs/ROUTING.md`](../../lab/docs/ROUTING.md)) — in
+the app — gated behind an off-by-default feature flag so nothing changes
+for users until it's proven. Reference client: the lab's forge already
+speaks this protocol (`crates/forge-api/src/laya.rs` — `decide()`,
+`session_match()`, `profile_pick()`, route-head gating, decision cache);
+pidux should follow that pattern, not invent one.
+
+**Feature flag.** Settings → "System one (lab)" toggle plus config
+fields: API URL (`http://10.10.199.161:8321`) and API token
+(`LAYA_API_KEY` from `/etc/layad/layad.env` on the CT). Wire protocol is
+the TypeSafe Jev `/v1/systemone` (+ `/v1/systemone/batch`, `GET /health`)
+— the same one vLLM Semantic Router's SystemOne signals speak. Store in
+DataStore like the other per-server settings.
+
+**Key placement (decision needed).** Preferred: daemon proxies
+`POST /api/systemone` → forwards to layad with a server-side token
+(daemon already holds all lab secrets; one config point; phones never
+see the key; works from any network the daemon can reach). Direct
+app→layad (LAN-only, token per device) is the fallback if we ever need
+sub-network-latency decisions. Either way the app flag governs visibility
+of the feature, and layad being unreachable must be a no-op, never an
+outage.
+
+**Quick Chat (the user-facing slice).** A prompt field on the
+conversations view: type anything, one tap, and it is *routed* — no
+session chosen by hand. Routing decisions come from laya heads:
+
+- *continue vs new*: `session_match`-style batched scoring of the text
+  against candidate sessions (existing sessions' names/recent topics);
+  strict-majority vote with abstention bias, exactly forge's shape.
+- *which project/cwd* if new: `profile_pick`-style `choice` over the
+  user's known project dirs (daemon already exposes `/api/fs/dirs`),
+  with a forced "other" → falls back to the new-session sheet.
+- Then the actual turn runs on the normal system-two path (hosted pi
+  prompt) — **laya never generates text**; it is a one-forward-pass
+  (~33 ms) decision model. Quick Chat is routing + handoff, not a chat
+  model.
+- UX: show the decision ("sent to *pidux — backlog work* · 0.94") as a
+  dismissible chip so misroutes are legible; one-tap "move to…" escape
+  hatch on the resulting session.
+
+**Gating posture (from the lab's rollout rules, `docs/ROUTING.md`).**
+Act on `route == auto` + min-probability only; any `abstain`, low prob,
+error, or timeout → the ordinary new-session flow, silently. Note the
+shipped checkpoint's temperature map is uncalibrated (confidence
+under-reports badly — 4/4 correct argmax at 0.12–0.17 confidence until
+`fit_temperatures` runs on the lab receipt corpus), so thresholds must
+start permissive and tighten with measured accuracy, and every decision
+should be logged client-side (lane, head, prob, chosen session) for the
+evaluation pass.
+
+**Open questions:** where session-topic candidates come from for
+`session_match` (session names only? first user message? daemon-side
+summaries?); decision-cache reuse (forge caches by normalized
+utterance — worth copying?); whether the flag should also unlock a
+voice/quick-capture entry point later; exposure to non-lab servers
+(flag should hard-require the URL+token pair, never guess).
+
 ## Shipped drive-bys (not numbered backlog items)
 
 - **Queue messages typed during compaction** (v1.5.18). Sending while
