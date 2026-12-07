@@ -138,7 +138,11 @@ object PiduxRepo {
             as android.net.ConnectivityManager
         val cb = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
-                mark("net onAvailable network=$network")
+                mark("net onAvailable network=$network — hard-cycling all sockets")
+                // Sockets opened on the previous network handle are zombies: the
+                // kernel tears them down silently and OkHttp won't notice until a
+                // ping times out. Cut everything and reconnect immediately.
+                forceReconnectAll()
             }
             override fun onLost(network: android.net.Network) {
                 mark("net onLost network=$network")
@@ -174,6 +178,11 @@ object PiduxRepo {
     }
 
     private val conns = java.util.concurrent.ConcurrentHashMap<String, ServerConn>()
+
+    /** Cancel every live socket (healthy or not) and make the connect loops retry now. */
+    fun forceReconnectAll() {
+        conns.values.forEach { it.hardCycle() }
+    }
     private var started = false
 
     private val _serverConfigs = MutableStateFlow<List<ServerConfig>>(emptyList())
@@ -318,6 +327,12 @@ object PiduxRepo {
                     delay(10_000)
                 }
             }
+        }
+
+        /** Drop the socket even if it looks healthy and retry immediately. */
+        fun hardCycle() {
+            runCatching { ws?.cancel() }
+            start()  // idempotent; restarts the loop if it died
         }
 
         fun shutdown() {

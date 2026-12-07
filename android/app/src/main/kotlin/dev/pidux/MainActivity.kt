@@ -49,8 +49,28 @@ fun PiduxTheme(content: @Composable () -> Unit) {
 
 class MainActivity : ComponentActivity() {
 
+    private fun requestDozeExemptionOnce() {
+        val prefs = getSharedPreferences("pidux", MODE_PRIVATE)
+        if (prefs.getBoolean("asked_doze", false)) return
+        val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            prefs.edit().putBoolean("asked_doze", true).apply()
+            return
+        }
+        prefs.edit().putBoolean("asked_doze", true).apply()
+        // A frozen process is the #1 cause of "both servers offline, recovers
+        // slowly": Doze stops the reconnect loops mid-flight. Ask once.
+        runCatching {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                       Uri.parse("package:$packageName"))
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestDozeExemptionOnce()
         enableEdgeToEdge()
         setContent {
             PiduxTheme {
