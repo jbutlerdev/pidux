@@ -45,6 +45,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
     val selected = remember { mutableStateListOf<String>() }
     val connected by PiduxRepo.connected.collectAsState()
     val previews by PiduxRepo.previews.collectAsState()
+    val needsInput by PiduxRepo.needsInput.collectAsState()
     val configs by PiduxRepo.serverConfigs.collectAsState()
     val connStates by PiduxRepo.connStates.collectAsState()
     var serverFilter by remember { mutableStateOf<Set<String>?>(null) } // null = all servers
@@ -234,6 +235,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                 serverTint = if (multi && s.serverId.isNotBlank())
                                     serverColor(s.serverId) else null,
                                 unread = false,
+                                waiting = s.id in needsInput,
                                 isSelected = selected.contains(s.id),
                                 onClick = {
                                     if (selected.isNotEmpty()) {
@@ -258,6 +260,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
 fun ConversationRow(s: Session, preview: String, unread: Boolean,
                     isSelected: Boolean = false,
                     serverLabel: String? = null, serverTint: Color? = null,
+                    waiting: Boolean = false,
                     onClick: () -> Unit, onLongClick: () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth()
@@ -306,6 +309,10 @@ fun ConversationRow(s: Session, preview: String, unread: Boolean,
                 if (serverLabel != null && serverTint != null) {
                     Spacer(Modifier.width(8.dp))
                     ServerPill(serverLabel, serverTint)
+                }
+                if (waiting) {
+                    Spacer(Modifier.width(8.dp))
+                    ServerPill("waiting", Color(0xFFE8A317))
                 }
             }
             Text(

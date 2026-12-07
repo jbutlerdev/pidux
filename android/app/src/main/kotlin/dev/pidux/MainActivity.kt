@@ -68,6 +68,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Notification suppression gate: the service uses this (together with
+    // ChatScreen's openSession) to skip events the user is already seeing.
+    override fun onStart() {
+        super.onStart()
+        PiduxRepo.appResumed = true
+    }
+
+    override fun onStop() {
+        super.onStop()
+        PiduxRepo.appResumed = false
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestDozeExemptionOnce()
@@ -93,6 +105,14 @@ class MainActivity : ComponentActivity() {
                     PiduxRepo.configure(servers)
                     PiduxRepo.updateChannel = prefs[KEY_CHANNEL] ?: "releases"
                     PiduxRepo.setMdDefault(prefs[KEY_MD] ?: true)
+                    PiduxRepo.setNotifPolicy(PiduxRepo.NotifPolicy(
+                        done = prefs[KEY_NOTIF_DONE] ?: true,
+                        input = prefs[KEY_NOTIF_INPUT] ?: true,
+                        error = prefs[KEY_NOTIF_ERROR] ?: true,
+                        urgDone = prefs[KEY_URG_DONE] ?: 1,
+                        urgInput = prefs[KEY_URG_INPUT] ?: 2,
+                        urgError = prefs[KEY_URG_ERROR] ?: 2,
+                    ))
                     configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")
                     if (configured == true) startService(Intent(this@MainActivity, PiduxService::class.java))

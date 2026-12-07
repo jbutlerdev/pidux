@@ -688,6 +688,9 @@ func (s *Server) handleUIResponse(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, err.Error())
 		return
 	}
+	// Any client (or the TUI, or another app window) may have answered;
+	// tell everyone the blocked dialog is gone so needs-input badges clear.
+	s.hub.Broadcast(hub.NewEvent("session_ui", id, map[string]any{"method": "ui_resolved"}))
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -922,6 +925,7 @@ type extMsg struct {
 	Event       string          `json:"event"`
 	Text        string          `json:"text"`
 	ReqID       string          `json:"req_id"`
+	Urgency     string          `json:"urgency"`
 	Commands    json.RawMessage `json:"commands"`
 	Context     json.RawMessage `json:"context"`
 	Payload     json.RawMessage `json:"payload"`
@@ -1030,6 +1034,22 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 			if m.ReqID != "" {
 				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Payload)
 			}
+
+		case "notify":
+			// extension-initiated user-facing notification (cron check-ins,
+			// subagent milestones, ...). Broadcast as a session_ui notify so
+			// clients handle one event shape for hosted ctx.ui and extensions.
+			// urgency: silent | normal | urgent (default normal).
+			if m.SessionID == "" || m.Text == "" {
+				continue
+			}
+			urg := m.Urgency
+			if urg == "" {
+				urg = "normal"
+			}
+			s.hub.Broadcast(hub.NewEvent("session_ui", m.SessionID, map[string]any{
+				"method": "notify", "message": m.Text, "urgency": urg,
+			}))
 
 		case "shutdown":
 			graceful[m.SessionID] = true

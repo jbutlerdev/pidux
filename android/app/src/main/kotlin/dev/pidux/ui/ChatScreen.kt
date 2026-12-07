@@ -153,6 +153,14 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
 
     LaunchedEffect(sessionId) { loadInitial() }
 
+    // Tell the notification layer which chat is on screen (it skips events
+    // for the session the user is already looking at).
+    LaunchedEffect(sessionId) {
+        PiduxRepo.openSession = serverId to sessionId
+        try { kotlinx.coroutines.awaitCancellation() }
+        finally { if (PiduxRepo.openSession?.second == sessionId) PiduxRepo.openSession = null }
+    }
+
     // periodic resync: guarantees convergence even if a websocket event is lost
     LaunchedEffect(sessionId) {
         while (true) {

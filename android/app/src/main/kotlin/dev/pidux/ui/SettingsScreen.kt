@@ -23,6 +23,12 @@ import androidx.datastore.preferences.core.edit
 import dev.pidux.BuildConfig
 import dev.pidux.KEY_CHANNEL
 import dev.pidux.KEY_MD
+import dev.pidux.KEY_NOTIF_DONE
+import dev.pidux.KEY_NOTIF_INPUT
+import dev.pidux.KEY_NOTIF_ERROR
+import dev.pidux.KEY_URG_DONE
+import dev.pidux.KEY_URG_INPUT
+import dev.pidux.KEY_URG_ERROR
 import dev.pidux.dataStore
 import dev.pidux.api.DaemonUpdateStatus
 import dev.pidux.api.PiduxApi
@@ -264,6 +270,58 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(8.dp))
             HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+
+            // ---------------- notifications ----------------
+            Text("Notifications", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Delivered while pidux holds its connection (app backgrounded is fine). " +
+                    "silent = no sound or heads-up · urgent = heads-up over other apps. " +
+                    "System settings can tune each channel further.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(4.dp))
+            val policy by PiduxRepo.notifPolicy.collectAsState()
+            NotifEventRow(
+                "Agent finished", "When an agent completes a turn",
+                policy.done, policy.urgDone,
+                onEnabled = { v ->
+                    PiduxRepo.setNotifPolicy(policy.copy(done = v))
+                    scope.launch { context.dataStore.edit { it[KEY_NOTIF_DONE] = v } }
+                },
+                onUrgency = { v ->
+                    PiduxRepo.setNotifPolicy(policy.copy(urgDone = v))
+                    scope.launch { context.dataStore.edit { it[KEY_URG_DONE] = v } }
+                },
+            )
+            NotifEventRow(
+                "Waiting for input", "When an agent asks a question and nobody answers",
+                policy.input, policy.urgInput,
+                onEnabled = { v ->
+                    PiduxRepo.setNotifPolicy(policy.copy(input = v))
+                    scope.launch { context.dataStore.edit { it[KEY_NOTIF_INPUT] = v } }
+                },
+                onUrgency = { v ->
+                    PiduxRepo.setNotifPolicy(policy.copy(urgInput = v))
+                    scope.launch { context.dataStore.edit { it[KEY_URG_INPUT] = v } }
+                },
+            )
+            NotifEventRow(
+                "Agent died", "When a hosted agent process exits unexpectedly",
+                policy.error, policy.urgError,
+                onEnabled = { v ->
+                    PiduxRepo.setNotifPolicy(policy.copy(error = v))
+                    scope.launch { context.dataStore.edit { it[KEY_NOTIF_ERROR] = v } }
+                },
+                onUrgency = { v ->
+                    PiduxRepo.setNotifPolicy(policy.copy(urgError = v))
+                    scope.launch { context.dataStore.edit { it[KEY_URG_ERROR] = v } }
+                },
+            )
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
             Spacer(Modifier.height(4.dp))
             Text(
                 "pidux v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) · " +
@@ -475,5 +533,37 @@ private fun VersionBadge(label: String, primary: Boolean, onClick: (() -> Unit)?
                     else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
+    }
+}
+
+/** One row of the notification policy: event switch + urgency chips. */
+@Composable
+private fun NotifEventRow(
+    label: String,
+    desc: String,
+    enabled: Boolean,
+    urgency: Int,
+    onEnabled: (Boolean) -> Unit,
+    onUrgency: (Int) -> Unit,
+) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge)
+            Text(desc, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = enabled, onCheckedChange = onEnabled)
+    }
+    if (enabled) Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+    ) {
+        listOf(0 to "silent", 1 to "normal", 2 to "urgent").forEach { (v, n) ->
+            FilterChip(
+                selected = urgency == v,
+                onClick = { onUrgency(v) },
+                label = { Text(n, style = MaterialTheme.typography.labelMedium) },
+            )
+        }
     }
 }
