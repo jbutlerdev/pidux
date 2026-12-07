@@ -145,6 +145,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             lastRowid = page.maxOfOrNull { it.rowid } ?: 0
             noMoreOlder = page.size < 100
             listState.scrollToItem(0)
+            error = null // a successful load retires any stale transient failure
         } catch (e: Exception) {
             error = e.message
         }
@@ -166,6 +167,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 val page = api.messages(sessionId, limit = 50, after = lastRowid)
                 for (m in page) if (seen.add(m.entryId)) messages.add(m)
                 if (page.isNotEmpty()) lastRowid = maxOf(lastRowid, page.maxOf { it.rowid })
+                // recovery from a transient failure (e.g. HTTP/2 stream reset that
+                // OkHttp retried) must retire the error banner — it was sticking
+                // on screen long after the conversation had loaded fine
+                if (error != null) error = null
             } catch (_: Exception) {
             }
         }
@@ -651,6 +656,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             if (text.startsWith("/")) runningCommand = text.substringBefore(' ')
                             try {
                                 val resp = api.sendPrompt(sessionId, text, if (live) "steer" else null)
+                                error = null // sent — any earlier transient error is stale
                                 // Surface what the daemon did with the slash command:
                                 // built-in results (compaction numbers, model switch,
                                 // stats) and extension commands that consumed the prompt.
