@@ -1,0 +1,21 @@
+# pidux — agent notes
+
+## Versioning
+
+**Only ever increment the third (trailing) version number** — v1.5.1 →
+v1.5.2 → v1.5.3 — unless the operator explicitly asks for a major or minor
+bump. Feature or fix, it doesn't matter: trailing number only.
+
+A version bump means editing `android/app/build.gradle.kts`:
+
+- `versionName` — e.g. `"1.5.2"`
+- `versionCode` — always +1 from the previous (it is the Play-style build
+  number and must strictly increase)
+
+Releases are cut from `versionName` by manually triggering the **Release**
+workflow (`workflow_dispatch`, input `version: v1.5.2`); it tags, builds the
+daemon (linux amd64 + arm64) and the signed APK, and publishes the GitHub
+release. Rolling artifacts also exist: the `main` prerelease always carries
+the latest debug APK (`releases/download/main/app-debug.apk`).
+
+Ship the usual way: branch → PR → wait for CI green → rebase-merge to main.
