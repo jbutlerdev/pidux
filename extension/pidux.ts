@@ -196,6 +196,68 @@ export default function (pi: ExtensionAPI) {
             }
           })();
         }
+      } else if (msg.type === "run_builtin") {
+        // pi's built-in TUI commands don't execute through sendUserMessage,
+        // so remote clients ask the extension to drive them explicitly.
+        const name = String(msg.name ?? "");
+        const args = String(msg.args ?? "").trim();
+        const respond = (payload: any) =>
+          send({ type: "result", req_id: msg.req_id, session_id: ctx.sessionManager.getSessionId(), payload });
+        void (async () => {
+          try {
+            if (name === "compact") {
+              const result = await new Promise<any>((resolve, reject) => {
+                try {
+                  ctx.compact({
+                    customInstructions: args || undefined,
+                    onComplete: (r: any) => resolve(r),
+                    onError: (e: any) => reject(e instanceof Error ? e : new Error(String(e?.message ?? e))),
+                  });
+                } catch (e) {
+                  reject(e instanceof Error ? e : new Error(String(e)));
+                }
+              });
+              respond(result ?? { command: "compact" });
+            } else if (name === "thinking") {
+              const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+              if (!levels.includes(args)) {
+                respond({ error: `invalid thinking level "${args}" (${levels.join("|")})` });
+              } else {
+                pi.setThinkingLevel(args as any);
+                respond({ level: args });
+              }
+            } else if (name === "model") {
+              if (!args) {
+                respond({ error: "usage: /model provider/model" });
+              } else {
+                // provider is everything before the first slash; model ids
+                // may themselves contain slashes (proxy/… models)
+                const idx = args.indexOf("/");
+                const provider = idx >= 0 ? args.slice(0, idx) : "";
+                const modelId = idx >= 0 ? args.slice(idx + 1) : args;
+                const model = ctx.modelRegistry.find(provider, modelId);
+                if (!model) {
+                  respond({ error: `Model not found: ${args}` });
+                } else {
+                  const ok = await pi.setModel(model);
+                  respond(ok ? stripModel(model) : { error: "provider not authenticated (missing API key?)" });
+                }
+              }
+            } else if (name === "session") {
+              respond({
+                sessionId: ctx.sessionManager.getSessionId(),
+                sessionFile: ctx.sessionManager.getSessionFile() ?? undefined,
+                contextUsage: ctx.getContextUsage() ?? null,
+              });
+            } else if (name === "clone" || name === "fork") {
+              respond({ error: `/${name} is not supported in attached sessions — run it in the pi terminal` });
+            } else {
+              respond({ error: `builtin /${name} not supported in attached sessions` });
+            }
+          } catch (err: any) {
+            respond({ error: String(err?.message ?? err) });
+          }
+        })();
       } else if (msg.type === "set_name") {
         try {
           pi.setSessionName(String(msg.name ?? ""));
