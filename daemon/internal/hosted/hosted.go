@@ -298,10 +298,12 @@ func (m *Manager) attachTail(id, cwd string) {
 				}
 				if json.Unmarshal(resp.Data, &st) == nil && st.Model.ID != "" {
 					if s, _ := m.db.GetSession(id); s != nil {
-						s.Model = &st.Model.ID
+						mid := st.Model.ID
 						if st.Model.Provider != "" {
+							mid = st.Model.Provider + "/" + st.Model.ID
 							s.Provider = &st.Model.Provider
 						}
+						s.Model = &mid
 						_ = m.db.UpsertSession(s)
 						ingest.BroadcastSession(m.db, m.hub, id)
 					}
@@ -421,6 +423,44 @@ func (m *Manager) SessionStats(id string) (json.RawMessage, error) {
 	return resp.Data, nil
 }
 
+// GetModels returns the raw get_available_models payload ({"models":[...]})
+// — pi's full configured catalogue, including per-model contextWindow/cost.
+func (m *Manager) GetModels(id string) (json.RawMessage, error) {
+	resp, err := m.Command(id, map[string]any{"type": "get_available_models"}, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Data, nil
+}
+
+// SetModel switches the session's model (RPC set_model) and mirrors the
+// choice into the session row so pickers and cards reflect reality.
+func (m *Manager) SetModel(id, provider, modelID string) (*Response, error) {
+	resp, err := m.Command(id, map[string]any{"type": "set_model", "provider": provider, "modelId": modelID}, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	m.updateModel(id, provider, modelID)
+	return resp, nil
+}
+
+// updateModel persists a model switch ("provider/modelId") and re-broadcasts
+// the session so connected clients update their subtitles immediately.
+func (m *Manager) updateModel(id, provider, modelID string) {
+	full := modelID
+	if provider != "" {
+		full = provider + "/" + modelID
+	}
+	if s, _ := m.db.GetSession(id); s != nil {
+		s.Model = &full
+		if provider != "" {
+			s.Provider = &provider
+		}
+		_ = m.db.UpsertSession(s)
+		ingest.BroadcastSession(m.db, m.hub, id)
+	}
+}
+
 // RunBuiltin maps a built-in TUI slash command to its dedicated RPC command.
 // Built-ins do NOT execute through prompt (pi only checks extension
 // commands, templates, and skills there), so the daemon must translate them.
@@ -441,7 +481,7 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 		if !ok {
 			provider, modelID = "", args
 		}
-		cmd = map[string]any{"type": "set_model", "provider": provider, "modelId": modelID}
+		return m.SetModel(id, provider, modelID)
 	case "thinking":
 		switch args {
 		case "off", "minimal", "low", "medium", "high", "xhigh", "max":
@@ -459,7 +499,7 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 	// Compaction summarises with an LLM call and clone copies the transcript;
 	// both can run for minutes. Mark the session running (and show it in the
 	// clients' working bubble) instead of silently blocking the HTTP call.
-	if name != "session" {
+	if name == "compact" || name == "clone" {
 		m.db.SetSessionStatus(id, "running")
 		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
 		defer func() {

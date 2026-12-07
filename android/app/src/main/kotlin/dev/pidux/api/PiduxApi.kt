@@ -136,6 +136,18 @@ class PiduxApi(
         json.decodeFromString<SessionStats>(execute(req("/api/sessions/$id/stats")))
     }
 
+    /** Models pi has configured for this session (catalogue + scoped set). */
+    suspend fun sessionModels(id: String): ModelsResponse = call {
+        json.decodeFromString<ModelsResponse>(execute(req("/api/sessions/$id/models")))
+    }
+
+    /** Switch the session's model (pi validates existence and auth). */
+    suspend fun setModel(id: String, provider: String, modelId: String) = call {
+        execute(req("/api/sessions/$id/model",
+            "{\"provider\":${js(provider)},\"modelId\":${js(modelId)}}"))
+        Unit
+    }
+
     /** Answer a blocked ctx.ui dialog (extension_ui_request) on a hosted session. */
     suspend fun uiRespond(id: String, dialogId: String, value: String? = null,
                           confirmed: Boolean? = null, cancelled: Boolean = false) = call {

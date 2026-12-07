@@ -25,6 +25,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
@@ -48,6 +49,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.pidux.api.AiModel
 import dev.pidux.api.ChatMessage
 import dev.pidux.api.ContextUsage
 import dev.pidux.api.Session
@@ -102,6 +104,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var ctxUsage by remember { mutableStateOf<ContextUsage?>(null) }
     var ctxStats by remember { mutableStateOf<SessionStats?>(null) }
     var ctxMenu by remember { mutableStateOf(false) }
+    var modelsOpen by remember { mutableStateOf(false) }
     var lastStatus by remember { mutableStateOf("") }
 
     suspend fun refreshCommands() {
@@ -395,6 +398,11 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, "More") }
                         DropdownMenu(menuOpen, { menuOpen = false }) {
                             DropdownMenuItem(
+                                text = { Text("Model…") },
+                                leadingIcon = { Icon(Icons.Filled.AutoAwesome, null) },
+                                onClick = { menuOpen = false; modelsOpen = true },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Rename…") },
                                 onClick = {
                                     menuOpen = false
@@ -673,6 +681,129 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 )
             }
         }
+    }
+
+    if (modelsOpen) {
+        var modelFilter by remember { mutableStateOf("") }
+        var modelList by remember { mutableStateOf<List<AiModel>?>(null) }
+        var modelErr by remember { mutableStateOf<String?>(null) }
+        var curModel by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(Unit) {
+            try {
+                val r = api.sessionModels(sessionId)
+                // mirror the TUI /model list: scoped (enabled) set when set,
+                // otherwise the full catalogue; current model first
+                val base = when {
+                    r.scoped.isNotEmpty() -> r.scoped
+                    r.scopedPatterns.isNotEmpty() -> r.models.filter { m ->
+                        r.scopedPatterns.any { p -> globMatch(p, m.full) || globMatch(p, m.id) }
+                    }.ifEmpty { r.models }
+                    else -> r.models
+                }
+                curModel = r.current?.full ?: session?.model
+                modelList = base.sortedWith(
+                    compareBy<AiModel> { if (it.full == curModel || it.id == curModel) 0 else 1 }
+                        .thenBy { it.provider }.thenBy { it.label.lowercase() }
+                )
+            } catch (e: Exception) {
+                modelErr = e.message
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { modelsOpen = false },
+            title = { Text("Switch model") },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    OutlinedTextField(
+                        value = modelFilter, onValueChange = { modelFilter = it },
+                        placeholder = { Text("Filter models…") }, singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    when {
+                        modelErr != null -> Text(
+                            "Model list unavailable: ${modelErr}",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        modelList == null -> Text(
+                            "Loading models…", style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    val shown = (modelList ?: emptyList()).filter {
+                        modelFilter.isBlank() || it.full.contains(modelFilter, true) ||
+                            it.label.contains(modelFilter, true)
+                    }
+                    if (modelList != null && shown.isEmpty()) {
+                        Text(
+                            "No models match.", style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    LazyColumn(Modifier.heightIn(max = 380.dp)) {
+                        items(shown, key = { it.full }) { m ->
+                            val isCur = m.full == curModel || m.id == curModel
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        modelsOpen = false
+                                        scope.launch {
+                                            runCatching { api.setModel(sessionId, m.provider, m.id) }
+                                                .onSuccess {
+                                                    snackbar = "Switched to ${m.label}"
+                                                    runCatching { session = api.session(sessionId) }
+                                                    refreshStats()
+                                                }
+                                                .onFailure { snackbar = "Model switch failed: ${it.message}" }
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        m.label, style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = if (isCur) FontWeight.Bold else FontWeight.Normal,
+                                    )
+                                    Text(
+                                        m.full, style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                Column(horizontalAlignment = Alignment.End) {
+                                    m.contextWindow?.let {
+                                        Text(
+                                            "${fmtTok(it)} ctx", style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    m.cost?.let { c ->
+                                        if (c.input != null && c.output != null) Text(
+                                            "\$${fmtCost(c.input)}/\$${fmtCost(c.output)} /M",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (isCur) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        Icons.Filled.Check, "current",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { modelsOpen = false }) { Text("Close") } },
+        )
     }
 
     if (renameOpen) {
@@ -997,6 +1128,20 @@ private fun fmtTok(n: Long?): String = when {
     n >= 1_000_000 -> String.format("%.1fM", n / 1e6)
     n >= 1_000 -> String.format("%.1fk", n / 1e3)
     else -> n.toString()
+}
+
+/** USD-per-M token cost without trailing noise: 3, 15, 0.3. */
+private fun fmtCost(d: Double): String =
+    if (d == d.toLong().toDouble()) d.toLong().toString() else String.format("%.2f", d)
+
+/** pi's enabledModels minimatch, pared to what settings actually use:
+ *  "*"/"?" wildcards against "provider/modelId" or a bare "modelId". */
+private fun globMatch(pattern: String, value: String): Boolean {
+    val rx = Regex(
+        "^" + Regex.escape(pattern.trim()).replace("\\*", ".*").replace("\\?", ".") + "$",
+        RegexOption.IGNORE_CASE,
+    )
+    return rx.matches(value)
 }
 
 /** "Agent is working" bubble with animated dots; label overrides the text
