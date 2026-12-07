@@ -144,6 +144,9 @@ function connect() {
   ws = new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/ws?token=${encodeURIComponent(token)}`);
   ws.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    // server data-frame keepalive (proxies ignore ws control frames) — answer
+    // so the daemon sees inbound activity and keeps the socket open
+    if (ev.type === 'ping') { try { ws.send('{"type":"pong"}'); } catch (ignored) {} return; }
     if (ev.session_id && ev.session_id !== current) {
       if (ev.type === 'agent_settled' || ev.type === 'message') loadSessions();
       return;

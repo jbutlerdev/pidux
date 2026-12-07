@@ -83,10 +83,18 @@ func (h *Hub) readPump(cl *client) {
 	cl.conn.SetPongHandler(func(string) error {
 		return cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	})
+	// OkHttp clients keepalive with control pings; answer them AND count them
+	// as activity, or the 90s read deadline would drop the app socket.
+	cl.conn.SetPingHandler(func(appData string) error {
+		_ = cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		return cl.conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
+	})
 	for {
 		if _, _, err := cl.conn.ReadMessage(); err != nil {
 			return
 		}
+		// any client frame (incl. our ping's pong reply from the webui) is activity
+		_ = cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	}
 }
 
@@ -105,7 +113,12 @@ func (h *Hub) writePump(cl *client) {
 				return
 			}
 		case <-ticker.C:
-			if err := cl.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(10*time.Second)); err != nil {
+			// Data frame, not a websocket control Ping: nginx's proxy_read_timeout
+			// (~60s) and Cloudflare's idle timeout (~100s) do NOT count control
+			// frames as activity, so an idle-but-pinged socket was reset every
+			// minute (webui reconnect loops, "connection resets"). A text frame
+			// keeps the whole chain alive; clients ignore unknown types.
+			if err := cl.conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
 				return
 			}
 		}
