@@ -130,3 +130,42 @@ Let users edit files on the server directly from the app.
   per-server config allow-list), diff/preview before save, and whether
   saves should tell pi (e.g. inject "user edited X" so the agent's
   context stays honest).
+
+## 6. Ship a smaller APK ("only what's necessary")
+
+Measured 2026-12-07 against the 19 MB rolling `app-debug.apk`
+(v1.5.14) vs ranch-native (1.2 MB, `/root/src/ranch-2/mobile-native`,
+same 12.5k-LOC problem domain, Views-only, deps = okhttp+okio only).
+
+**Where the 19 MB lives:** essentially all DEX. Uncompressed: 61.5 MB
+dex, 0.42 MB resources.arsc, 0.08 MB native libs (4 ABIs), 0.04 MB
+res/assets. No bundled binaries or media to blame.
+
+**Three stacked causes, biggest levers first:**
+
+1. **Unshrunk builds ship.** Rolling APK = `:app:assembleDebug`, and
+   even release has `isMinifyEnabled = false` — R8 never runs. Fix:
+   `isMinifyEnabled = true` + `shrinkResources = true` on release
+   (needs proguard rules for kotlinx-serialization `@Serializable`
+   models + Markwon if it degrades), and point the rolling `main`
+   prerelease at the release artifact instead of debug. Typically
+   −50–70% on a Compose app → ~7–9 MB with zero refactor.
+2. **`material-icons-extended`** bundles thousands of icons; we
+   reference 17 (`grep -rho "Icons\.[A-Za-z]*\.[A-Za-z]*"`). Replace
+   with `icons.filled` defaults / per-icon imports from
+   `material-icons-core`.
+3. **Compose + AndroidX tax (structural).** ~27.6k dex classes:
+   ~14k `androidx/compose/*`, 1.1k core, 0.9k coroutines, 0.7k
+   datastore, 0.5k work-runtime (**pulls room transitively** — check
+   if WorkManager is still used anywhere; deleting it drops room too),
+   0.4k serialization, 0.3k navigation, markwon 0.18k. ranch-native
+   skips ALL of this with raw Views + platform theme. Not worth
+   rewriting pidux to Views; just don't add more to this pile without
+   asking whether each dep earns its bytes (datastore-preferences and
+   kotlinx-serialization are small and earn it; a second JSON lib
+   would not).
+
+**Do-not-both list:** R8 over Compose is the whole game; icon swap is
+minutes; the rest is long-tail. Verify with
+`./gradlew :app:assembleRelease` + the same dex-bucket script used in
+this investigation (dex class-count by package prefix).
