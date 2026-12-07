@@ -99,6 +99,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/sessions/{id}/messages", s.auth(s.handleMessages))
 	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
 	mux.Handle("GET /api/sessions/{id}/commands", s.auth(s.handleCommands))
+	mux.Handle("GET /api/sessions/{id}/stats", s.auth(s.handleSessionStats))
 	mux.Handle("POST /api/sessions/{id}/ui", s.auth(s.handleUIResponse))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
@@ -462,6 +463,40 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"commands": list})
 }
 
+// handleSessionStats returns pi's context-window usage for the session
+// (contextUsage: {tokens, contextWindow, percent}) plus, for hosted
+// sessions, whole-session token/cost totals. Hosted sessions answer via the
+// get_session_stats RPC; attached sessions via ctx.getContextUsage() over
+// the extension websocket.
+func (s *Server) handleSessionStats(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	switch {
+	case s.hosted.IsHosted(id):
+		raw, err := s.hosted.SessionStats(id)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		w.Write(raw)
+	case s.hub.HasExt(id):
+		reqID := "stats-" + hosted.NewUUID()
+		payload, err := s.hub.RequestExt(id, reqID, map[string]any{
+			"type": "get_stats", "req_id": reqID, "session_id": id}, 10*time.Second)
+		if err != nil {
+			writeErr(w, 502, err.Error())
+			return
+		}
+		if len(payload) == 0 {
+			payload = json.RawMessage("null")
+		}
+		writeJSON(w, 200, map[string]any{"contextUsage": payload})
+	default:
+		writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
+	}
+}
+
 // handleUIResponse forwards a client's answer for a blocked ctx.ui dialog
 // (select/confirm/input/editor) into the hosted RPC child's stdin.
 func (s *Server) handleUIResponse(w http.ResponseWriter, r *http.Request) {
@@ -715,6 +750,7 @@ type extMsg struct {
 	Text        string          `json:"text"`
 	ReqID       string          `json:"req_id"`
 	Commands    json.RawMessage `json:"commands"`
+	Context     json.RawMessage `json:"context"`
 }
 
 func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
@@ -800,6 +836,12 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 			// reply to a RequestExt get_commands (pi.getCommands() from the extension)
 			if m.ReqID != "" {
 				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Commands)
+			}
+
+		case "stats":
+			// reply to a RequestExt get_stats (ctx.getContextUsage() from the extension)
+			if m.ReqID != "" {
+				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Context)
 			}
 
 		case "shutdown":

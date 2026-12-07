@@ -116,6 +116,20 @@ export default function (pi: ExtensionAPI) {
         } catch {
           send({ type: "commands", req_id: msg.req_id, session_id: ctx.sessionManager.getSessionId(), commands: [] });
         }
+      } else if (msg.type === "get_stats") {
+        // Context-window usage for the client's usage gauge. Same shape pi
+        // uses for its footer/compaction decisions (tokens, contextWindow,
+        // percent); null right after compaction until the next response.
+        try {
+          send({
+            type: "stats",
+            req_id: msg.req_id,
+            session_id: ctx.sessionManager.getSessionId(),
+            context: ctx.getContextUsage() ?? null,
+          });
+        } catch {
+          send({ type: "stats", req_id: msg.req_id, session_id: ctx.sessionManager.getSessionId(), context: null });
+        }
       } else if (msg.type === "set_name") {
         try {
           pi.setSessionName(String(msg.name ?? ""));

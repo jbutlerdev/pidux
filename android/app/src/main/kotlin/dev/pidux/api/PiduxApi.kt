@@ -131,6 +131,11 @@ class PiduxApi(
         json.decodeFromString<CommandsResponse>(execute(req("/api/sessions/$id/commands$q"))).commands
     }
 
+    /** Context-window usage (pi's own estimate) + session token/cost totals. */
+    suspend fun sessionStats(id: String): SessionStats = call {
+        json.decodeFromString<SessionStats>(execute(req("/api/sessions/$id/stats")))
+    }
+
     /** Answer a blocked ctx.ui dialog (extension_ui_request) on a hosted session. */
     suspend fun uiRespond(id: String, dialogId: String, value: String? = null,
                           confirmed: Boolean? = null, cancelled: Boolean = false) = call {
