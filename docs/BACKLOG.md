@@ -78,12 +78,31 @@ A first-party pi extension: agent or user schedules future prompts
   notification hint — `silent | normal | urgent` — agent- or
   extension-provided; app policy can override (e.g. always notify on
   needs-input).
-- FCM/push vs foreground-only is the big architectural fork; consider
-  ntfy-style webhook bridge for self-hosted users.
-- Open questions: exactness of "agent is aware it's noteworthy" — expose
-  a `pi.notifyUser(title, body, level)` extension API? (pi may already
-  route `ctx.ui.notify` — decide whether that gains a "user-facing push"
-  variant on our channel.)
+- FCM/push transport — **researched 2026-12-07, pattern chosen**: copy
+  Home Assistant's relay architecture (verified against their source).
+  FCM (Firebase Cloud Messaging) is indeed the standardized Android
+  push transport. HA's trick: the *app* owns the Firebase identity —
+  it gets an FCM token from HA's hosted relay (`mobile-api.home-
+  assistant.io`) and receives a opaque `remote_push` URL; the *server*
+  (any HA install, home-built included) just POSTs notification JSON
+  to that URL and never touches Firebase. Translating to pidux:
+  1. App (with `google-services.json` from the operator's Google
+     project — set up when this item starts) registers an FCM token
+     with the pidux relay → gets back a per-device push URL.
+  2. App hands each daemon its push URL (ServerConfig field or WS
+     registration); daemon POSTs `{title, body, server, session}` on
+     noteworthy events (agent settled, needs-input, cron w/ urgency).
+  3. Anyone self-building the app/daemon can point at their own relay
+     instance (same open-source relay, their Firebase config) — same
+     guarantee HA gives: no Google project needed for BYO servers.
+  Keep the WS/local-notification path as the zero-config default; push
+  is additive. Consider **UnifiedPush** support (ntfy-compatible,
+  Google-free) as the opt-out transport.
+- Open questions: relay hosting (who runs the official one, rate
+  limits, privacy of push payloads — encrypt payload client-side so
+  the relay only routes?), urgency levels (`silent|normal|urgent`) —
+  agent- or extension-provided; app policy can override (e.g. always
+  notify on needs-input); per-event matrix in app settings.
 
 ## 5. File editing (in-app editor)
 
