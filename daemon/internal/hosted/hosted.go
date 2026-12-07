@@ -34,6 +34,11 @@ type Manager struct {
 	mu    sync.Mutex
 	procs map[string]*Proc
 
+	// Prompts pi rejected because compaction was in progress, held here and
+	// retried (in send order) when the session frees up; see Prompt/flushQueued.
+	qmu    sync.Mutex
+	queued map[string][]*queuedPrompt
+
 	// stopping is set during daemon Shutdown so waitExit records children as
 	// "idle" (resume-all material) rather than "exited" (observed death).
 	stopping atomic.Bool
@@ -63,8 +68,19 @@ func NewManager(d *db.DB, h *hub.Hub, t *tail.Manager, sessionsDir, piBin string
 	if piBin == "" {
 		piBin = "pi"
 	}
-	return &Manager{db: d, hub: h, tails: t, sessionsDir: sessionsDir, piBin: piBin, procs: map[string]*Proc{}}
+	return &Manager{db: d, hub: h, tails: t, sessionsDir: sessionsDir, piBin: piBin,
+		procs: map[string]*Proc{}, queued: map[string][]*queuedPrompt{}}
 }
+
+// queuedPrompt is a prompt the agent (pi) refused because compaction was
+// running. It is held in memory only — a daemon restart drops it — and
+// dropped entirely after queuedPromptTTL.
+type queuedPrompt struct {
+	text     string
+	received time.Time
+}
+
+const queuedPromptTTL = 10 * time.Minute
 
 func NewUUID() string {
 	b := make([]byte, 16)
@@ -403,6 +419,22 @@ func (m *Manager) Prompt(id, text, deliverAs string) (*Response, error) {
 	}
 	resp, err := m.Command(id, cmd, 30*time.Second)
 	if err != nil {
+		// pi refuses prompts while compaction runs ("Cannot submit a prompt
+		// while compaction is in progress"). Remote clients should not have to
+		// babysit retries for an LLM call they cannot see: hold the message
+		// here and deliver it when the session frees up.
+		if deliverAs == "" && strings.Contains(err.Error(), "compaction is in progress") {
+			m.qmu.Lock()
+			// Append (FIFO): several messages typed during one compaction must
+			// all be delivered, in order — a single slot would silently drop
+			// all but the last.
+			m.queued[id] = append(m.queued[id], &queuedPrompt{text: text, received: time.Now()})
+			m.qmu.Unlock()
+			log.Printf("hosted %s: queued prompt behind compaction (%d chars)", id, len(text))
+			// handlePrompt broadcasts the user_prompt event (disposition
+			// "queued") — broadcasting here too would double the client bubble.
+			return &Response{Success: true, Data: json.RawMessage(`{"disposition":"queued"}`)}, nil
+		}
 		return resp, err
 	}
 	// "handled" means an extension command consumed the prompt: no agent
@@ -488,6 +520,48 @@ func (m *Manager) updateModel(id, provider, modelID string) {
 	}
 }
 
+// flushQueued delivers prompts that were held behind compaction, in send
+// order. Safe to call on every session-freeing occasion; it does nothing
+// when nothing is queued. A failed flush keeps the undelivered remainder so
+// the next trigger retries.
+func (m *Manager) flushQueued(id string) {
+	m.qmu.Lock()
+	defer m.qmu.Unlock()
+	q := m.queued[id]
+	if len(q) == 0 {
+		return
+	}
+	// Drop anything that waited too long (the session was likely never
+	// freed); deliver the rest in order.
+	cutoff := time.Now().Add(-queuedPromptTTL)
+	live := make([]*queuedPrompt, 0, len(q))
+	for _, p := range q {
+		if p.received.Before(cutoff) {
+			log.Printf("hosted %s: dropped queued prompt (older than %v)", id, queuedPromptTTL)
+			continue
+		}
+		live = append(live, p)
+	}
+	for i, p := range live {
+		resp, err := m.Command(id, map[string]any{"type": "prompt", "message": p.text}, 30*time.Second)
+		if err != nil {
+			// Still busy (a fresh auto-compaction, e.g.): keep the undelivered
+			// remainder — including p — and let the next settle retry.
+			if rest := live[i:]; len(rest) > 0 {
+				m.queued[id] = rest
+			}
+			log.Printf("hosted %s: queued prompt flush failed: %v (retrying on next settle)", id, err)
+			return
+		}
+		if Disposition(resp) != "handled" {
+			m.db.SetSessionStatus(id, "running")
+			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+		}
+		log.Printf("hosted %s: flushed queued prompt (%d chars)", id, len(p.text))
+	}
+	delete(m.queued, id)
+}
+
 // RunBuiltin maps a built-in TUI slash command to its dedicated RPC command.
 // Built-ins do NOT execute through prompt (pi only checks extension
 // commands, templates, and skills there), so the daemon must translate them.
@@ -532,6 +606,9 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 		defer func() {
 			m.db.SetSessionStatus(id, "idle")
 			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+			// The session just freed up — deliver anything that was typed
+			// (and sent) while this was running.
+			m.flushQueued(id)
 		}()
 		return m.Command(id, cmd, 5*time.Minute)
 	}
@@ -644,6 +721,9 @@ func (m *Manager) readLoop(p *Proc) {
 			m.db.SetSessionStatus(p.SessionID, "idle")
 			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "idle"}))
 			m.hub.Broadcast(hub.NewEvent("agent_settled", p.SessionID, nil))
+			// The turn freed the session: deliver prompts queued behind a
+			// compaction (auto-compaction ends here, unlike /compact).
+			go m.flushQueued(p.SessionID)
 		case "extension_ui_request":
 			// Relay the whole record (method, id, title, options, …) so remote
 			// clients can render ctx.ui dialogs; dialogs block until a client
