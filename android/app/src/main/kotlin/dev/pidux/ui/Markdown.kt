@@ -9,6 +9,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import android.widget.TextView
 import io.noties.markwon.Markwon
+import io.noties.markwon.core.CorePlugin
+import io.noties.markwon.ext.tables.TablePlugin
 
 /** Plain text that can be selected (native handles + copy menu), like a TextView. */
 @Composable
@@ -54,7 +56,13 @@ fun MarkdownText(
     textSizeSp: Float = 15f,
 ) {
     val context = LocalContext.current
-    val markwon = remember(context) { Markwon.create(context) }
+    // Markwon with the official tables extension — no hand-rolled parsing
+    val markwon = remember(context) {
+        Markwon.builder(context)
+            .usePlugin(CorePlugin.create())
+            .usePlugin(TablePlugin.create(context))
+            .build()
+    }
     var applied = remember { "" }
     AndroidView(
         factory = { ctx ->
