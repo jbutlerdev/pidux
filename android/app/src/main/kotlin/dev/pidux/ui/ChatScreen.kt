@@ -10,6 +10,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,13 +42,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pidux.api.ChatMessage
+import dev.pidux.api.ContextUsage
 import dev.pidux.api.Session
+import dev.pidux.api.SessionStats
 import dev.pidux.api.SlashCommand
 import dev.pidux.repo.PiduxRepo
 import androidx.lifecycle.Lifecycle
@@ -61,6 +65,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -93,11 +98,25 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var uiText by remember { mutableStateOf("") }
     var snackbar by remember { mutableStateOf<String?>(null) }
     var runningCommand by remember { mutableStateOf<String?>(null) }
+    // context-window gauge (pi's own estimate): pie in the top bar
+    var ctxUsage by remember { mutableStateOf<ContextUsage?>(null) }
+    var ctxStats by remember { mutableStateOf<SessionStats?>(null) }
+    var ctxMenu by remember { mutableStateOf(false) }
+    var lastStatus by remember { mutableStateOf("") }
 
     suspend fun refreshCommands() {
         try { commands = api.commands(sessionId) } catch (_: Exception) {}
     }
     LaunchedEffect(sessionId) { refreshCommands() }
+
+    suspend fun refreshStats() {
+        try {
+            val st = api.sessionStats(sessionId)
+            ctxStats = st
+            ctxUsage = st.contextUsage
+        } catch (_: Exception) {}
+    }
+    LaunchedEffect(sessionId) { refreshStats() }
     LaunchedEffect(snackbar) {
         if (snackbar != null) { delay(5000); snackbar = null }
     }
@@ -138,6 +157,9 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 val s = api.session(sessionId)
                 session = s
                 if (s.status != "running" && streaming != null) streaming = null
+                // the pie should track reality: re-read usage once the agent settles
+                if (s.status == "idle" && lastStatus == "running") refreshStats()
+                lastStatus = s.status
                 val page = api.messages(sessionId, limit = 50, after = lastRowid)
                 for (m in page) if (seen.add(m.entryId)) messages.add(m)
                 if (page.isNotEmpty()) lastRowid = maxOf(lastRowid, page.maxOf { it.rowid })
@@ -302,6 +324,71 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     if (live) {
                         IconButton(onClick = { scope.launch { runCatching { api.abort(sessionId) } } }) {
                             Icon(Icons.Filled.Stop, "Abort", tint = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    // context-window pie: green <50%, amber 50–80%, red >80%;
+                    // tap for the breakdown (tokens, window size, session totals)
+                    ctxUsage?.percent?.let { pctD ->
+                        val pct = pctD.toFloat().coerceIn(0f, 100f)
+                        val pieColor = when {
+                            pct < 50f -> Color(0xFF4CAF50)
+                            pct < 80f -> Color(0xFFFFC107)
+                            else -> Color(0xFFF44336)
+                        }
+                        Box {
+                            val trackColor = MaterialTheme.colorScheme.surfaceVariant
+                            Box(
+                                Modifier.size(34.dp).clip(CircleShape)
+                                    .clickable { ctxMenu = true },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Canvas(Modifier.size(18.dp)) {
+                                    val r = size.minDimension / 2f
+                                    drawCircle(color = trackColor, radius = r)
+                                    drawArc(
+                                        color = pieColor,
+                                        startAngle = -90f,
+                                        sweepAngle = 360f * pct / 100f,
+                                        useCenter = true,
+                                    )
+                                    drawCircle(color = pieColor, radius = r, style = Stroke(width = 1.5.dp.toPx()))
+                                }
+                            }
+                            DropdownMenu(ctxMenu, { ctxMenu = false }) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                "Context · ${pct.roundToInt()}% used",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            Text(
+                                                "${fmtTok(ctxUsage?.tokens)} / ${fmtTok(ctxUsage?.contextWindow)} tokens",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                            )
+                                            ctxStats?.tokens?.let { t ->
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    "Session total: ${fmtTok(t.total)} tokens" +
+                                                        (ctxStats?.cost?.let { " · \$%.2f".format(it) } ?: ""),
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (pct >= 80f) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    "Getting full — consider /compact",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.error,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onClick = { ctxMenu = false },
+                                )
+                            }
                         }
                     }
                     Box {
@@ -568,7 +655,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                             snackbar = "Ran " + text.substringBefore(' ')
                                     }
                                 }
-                                if (text.startsWith("/")) refreshCommands()
+                                if (text.startsWith("/")) { refreshCommands(); refreshStats() }
                             } catch (e: Exception) {
                                 error = e.message
                             }
@@ -902,6 +989,14 @@ private fun ToolBubble(m: ChatMessage) {
             }
         }
     }
+}
+
+/** Compact token count for the context tooltip: 12.3k / 1.2M. */
+private fun fmtTok(n: Long?): String = when {
+    n == null -> "?"
+    n >= 1_000_000 -> String.format("%.1fM", n / 1e6)
+    n >= 1_000 -> String.format("%.1fk", n / 1e3)
+    else -> n.toString()
 }
 
 /** "Agent is working" bubble with animated dots; label overrides the text

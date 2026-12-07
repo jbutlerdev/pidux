@@ -75,6 +75,35 @@ data class CommandSourceInfo(
 @Serializable
 data class CommandsResponse(val commands: List<SlashCommand> = emptyList())
 
+/**
+ * Context-window gauge data, straight from pi: the same estimate pi uses
+ * for its TUI footer and compaction decisions. All fields nullable — right
+ * after compaction they stay null until the next assistant response.
+ */
+@Serializable
+data class ContextUsage(
+    val tokens: Long? = null,
+    @SerialName("contextWindow") val contextWindow: Long? = null,
+    val percent: Double? = null,
+)
+
+/** GET /api/sessions/{id}/stats — hosted sessions also carry session totals. */
+@Serializable
+data class SessionStats(
+    @SerialName("contextUsage") val contextUsage: ContextUsage? = null,
+    val tokens: SessionTokens? = null,
+    val cost: Double? = null,
+)
+
+@Serializable
+data class SessionTokens(
+    val input: Long = 0,
+    val output: Long = 0,
+    @SerialName("cacheRead") val cacheRead: Long = 0,
+    @SerialName("cacheWrite") val cacheWrite: Long = 0,
+    val total: Long = 0,
+)
+
 @Serializable
 data class ServerEvent(
     val type: String = "",

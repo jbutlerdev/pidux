@@ -410,6 +410,17 @@ func (m *Manager) GetCommands(id string) (json.RawMessage, error) {
 	return resp.Data, nil
 }
 
+// SessionStats returns the raw get_session_stats payload, including
+// contextUsage {tokens, contextWindow, percent} — pi's own estimate used for
+// the TUI footer and compaction decisions.
+func (m *Manager) SessionStats(id string) (json.RawMessage, error) {
+	resp, err := m.Command(id, map[string]any{"type": "get_session_stats"}, 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Data, nil
+}
+
 // RunBuiltin maps a built-in TUI slash command to its dedicated RPC command.
 // Built-ins do NOT execute through prompt (pi only checks extension
 // commands, templates, and skills there), so the daemon must translate them.
