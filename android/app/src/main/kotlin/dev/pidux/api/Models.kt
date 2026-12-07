@@ -147,6 +147,18 @@ data class ModelsResponse(
     @SerialName("scopedPatterns") val scopedPatterns: List<String> = emptyList(),
 )
 
+/** GET /api/update/status — the daemon's view of its own freshness. */
+@Serializable
+data class DaemonUpdateStatus(
+    val current: String = "",
+    val latest: String = "",
+    val available: Boolean = false,
+    val url: String = "",
+    val supported: Boolean = false,
+    val reason: String = "",
+    val checkError: String = "",
+)
+
 @Serializable
 data class ServerEvent(
     val type: String = "",
