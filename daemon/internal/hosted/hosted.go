@@ -655,6 +655,26 @@ func (m *Manager) waitExit(p *Proc) {
 	}
 }
 
+// RunningCount returns how many hosted agents are mid-turn (status
+// "running"), including any blocked on an unattended dialog. Restart
+// schedulers (piduxd-deploy, self-update) drain on this so the agent
+// turn that triggered the restart — usually a `piduxd-deploy` bash call
+// inside that very turn — is not cut off; the session settles to idle
+// once the agent finishes speaking.
+func (m *Manager) RunningCount() int {
+	sess, err := m.db.ListSessions(nil)
+	if err != nil {
+		return 1 // fail safe: assume busy, the timeout will fire eventually
+	}
+	n := 0
+	for _, s := range sess {
+		if s.Mode == "hosted" && !s.Archived && s.Status == "running" {
+			n++
+		}
+	}
+	return n
+}
+
 // Shutdown stops all hosted processes.
 func (m *Manager) Shutdown() {
 	m.stopping.Store(true)

@@ -395,9 +395,17 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	log.Printf("self-update: %s -> %s installed; restarting", config.Version, tag)
 	writeJSON(w, 200, map[string]any{"ok": true, "from": config.Version, "to": tag, "extension": extNote})
 	// respond first, then exit gracefully — the supervisor restarts us
-	// (RestartSec=3) and hosted sessions auto-resume
+	// (RestartSec=3) and hosted sessions auto-resume. Drain first: an
+	// agent turn may be mid-flight (possibly the very session that
+	// triggered this update via the app); killing it produces the
+	// zombie-session dance. Bounded so a stuck dialog can't block the
+	// update forever.
 	go func() {
-		time.Sleep(1500 * time.Millisecond)
+		deadline := time.Now().Add(10 * time.Minute)
+		for s.hosted.RunningCount() > 0 && time.Now().Before(deadline) {
+			time.Sleep(2 * time.Second)
+		}
+		time.Sleep(500 * time.Millisecond)
 		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
 	}()
 }

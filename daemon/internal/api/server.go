@@ -89,7 +89,9 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": s.hub.ClientCount(), "version": config.Version, "commit": config.Commit, "build_date": config.BuildDate})
+		// unauthenticated + carries `running` so piduxd-deploy can drain
+		// hosted turns before restarting without needing the token
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "clients": s.hub.ClientCount(), "running": s.hosted.RunningCount(), "version": config.Version, "commit": config.Commit, "build_date": config.BuildDate})
 	})
 	mux.Handle("GET /api/update/status", s.auth(s.handleUpdateStatus))
 	mux.Handle("POST /api/update/apply", s.auth(s.handleUpdateApply))
