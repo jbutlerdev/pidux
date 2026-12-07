@@ -108,7 +108,7 @@ func main() {
 
 	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: srv.Handler()}
 	go func() {
-		log.Printf("listening on http://%s (token: %s…)", cfg.BindAddr, cfg.Token[:8])
+		log.Printf("listening on http://%s (token: %s…)", cfg.BindAddr, tokenPrefix(cfg.Token))
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
@@ -130,4 +130,13 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	httpSrv.Shutdown(ctx)
+}
+
+// tokenPrefix returns up to 8 chars of the token for the startup log —
+// short operator-set tokens must not panic the daemon at boot.
+func tokenPrefix(t string) string {
+	if len(t) > 8 {
+		return t[:8]
+	}
+	return t
 }
