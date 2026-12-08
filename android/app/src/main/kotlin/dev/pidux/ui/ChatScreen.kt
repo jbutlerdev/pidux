@@ -30,7 +30,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import android.content.Intent
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -133,6 +135,23 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var generating by remember { mutableStateOf(false) }
     var renderMd by remember(sessionId) { mutableStateOf(PiduxRepo.mdRender.value) }
     val context = androidx.compose.ui.platform.LocalContext.current
+
+    // Native speech-to-text: launches the system recognition sheet (the same
+    // one Gboard's mic uses). pidux needs no RECORD_AUDIO permission — the
+    // recognizer owns the mic — and it uses on-device recognition when the
+    // language pack is installed (PREFER_OFFLINE).
+    val speechLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            res.data?.getStringArrayExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()?.let { spoken ->
+                    val t = spoken.trim()
+                    if (t.isNotEmpty())
+                        input = if (input.isBlank()) t else "${input.trimEnd()} $t"
+                }
+        }
+    }
 
     // ── slash commands (extensions, prompt templates, skills, built-ins) ──
     var commands by remember { mutableStateOf<List<SlashCommand>>(emptyList()) }
@@ -974,7 +993,20 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     maxLines = 6,
                     shape = RoundedCornerShape(24.dp),
                 )
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(4.dp))
+                IconButton(onClick = {
+                    val i = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                        putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                            android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                        putExtra(android.speech.RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+                        putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+                        if (android.os.Build.VERSION.SDK_INT >= 23)
+                            putExtra("android.speech.extra.PREFER_OFFLINE", true)
+                    }
+                    runCatching { speechLauncher.launch(i) }
+                        .onFailure { snackbar = "No speech recognizer on this device" }
+                }) { Icon(Icons.Filled.Mic, "Dictate") }
+                Spacer(Modifier.width(4.dp))
                 FilledIconButton(
                     enabled = !sending,
                     onClick = {
