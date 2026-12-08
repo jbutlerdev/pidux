@@ -90,6 +90,8 @@ func main() {
 
 	h := hub.New()
 	tails := tail.NewManager(d, h)
+	// Image blobs extracted during ingest land here (see ingest/blobs.go).
+	ingest.AttachDir = cfg.AttachmentsDir
 	piBin := cfg.ResolvePiBin()
 	if piBin == "" {
 		log.Printf("warning: pi executable not found — hosted sessions and LLM naming disabled; set pi_bin in config.json or install pi")

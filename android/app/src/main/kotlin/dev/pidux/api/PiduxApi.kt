@@ -119,14 +119,47 @@ class PiduxApi(
         json.decodeFromString<Session>(execute(req("/api/sessions", body)))
     }
 
-    suspend fun sendPrompt(id: String, text: String, deliverAs: String? = null): String = call {
-        var body = "{\"text\":${js(text)}}"
-        if (deliverAs != null) {
-            body = "{\"text\":${js(text)},\"deliverAs\":${js(deliverAs)}}"
+    /** One base64 vision attachment travelling with a prompt. */
+    data class PromptImage(val mime: String, val dataBase64: String)
+
+    suspend fun sendPrompt(
+        id: String,
+        text: String,
+        deliverAs: String? = null,
+        images: List<PromptImage> = emptyList(),
+    ): String = call {
+        val body = buildString {
+            append("{\"text\":").append(js(text))
+            if (deliverAs != null) append(",\"deliverAs\":").append(js(deliverAs))
+            if (images.isNotEmpty()) {
+                append(",\"images\":[")
+                images.forEachIndexed { i, im ->
+                    if (i > 0) append(",")
+                    // base64 is [A-Za-z0-9+/=] only — safe to splice raw
+                    append("{\"type\":\"image\",\"data\":\"").append(im.dataBase64)
+                    append("\",\"mimeType\":\"").append(im.mime).append("\"}")
+                }
+                append("]")
+            }
+            append("}")
         }
         // Slash commands block until the command completes (minutes for
-        // /compact, longer if an extension waits on a dialog).
-        execute(req("/api/sessions/$id/prompt", body), if (text.trimStart().startsWith("/")) longHttp else http)
+        // /compact, longer if an extension waits on a dialog). Image prompts
+        // upload megabytes — they get the long client too.
+        val slow = text.trimStart().startsWith("/") || images.isNotEmpty()
+        execute(req("/api/sessions/$id/prompt", body), if (slow) longHttp else http)
+    }
+
+    /** Fetch an attachment blob (daemon-extracted image) by its /api/... url. */
+    suspend fun attachmentBytes(path: String): ByteArray = call {
+        val rb = Request.Builder()
+            .url(base() + path)
+            .header("Authorization", "Bearer $token")
+        withAccess(rb)
+        http.newCall(rb.build()).execute().use { resp ->
+            if (!resp.isSuccessful) error("HTTP ${resp.code}")
+            resp.body?.bytes() ?: ByteArray(0)
+        }
     }
 
     /** Slash commands available in a session: pi's extension commands, prompt

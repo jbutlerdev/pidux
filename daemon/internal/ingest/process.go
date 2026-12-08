@@ -37,14 +37,18 @@ func ProcessEntries(d *db.DB, h *hub.Hub, sessionID, path, mode string, entries 
 				continue
 			}
 			role, text := e.RoleText()
-			new, err := d.InsertMessage(sessionID, e.ID, role, text, e.Timestamp, e.Raw())
+			// Pull base64 image blobs out to the attachments dir before
+			// storing/broadcasting: transcripts stay lean, clients fetch
+			// pixels lazily by url. Fails soft to the original raw.
+			raw, _ := extractImageBlobs(sessionID, e.Raw())
+			new, err := d.InsertMessage(sessionID, e.ID, role, text, e.Timestamp, raw)
 			if err != nil || !new {
 				continue
 			}
 			stored++
 			_ = d.TouchSession(sessionID)
 			if h != nil {
-				h.Broadcast(hub.NewEvent("message", sessionID, json.RawMessage(e.Raw())))
+				h.Broadcast(hub.NewEvent("message", sessionID, json.RawMessage(raw)))
 			}
 			if OnNewMessage != nil && mode != "history" {
 				OnNewMessage(sessionID, role, mode)

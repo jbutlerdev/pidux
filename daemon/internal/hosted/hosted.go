@@ -77,6 +77,7 @@ func NewManager(d *db.DB, h *hub.Hub, t *tail.Manager, sessionsDir, piBin string
 // dropped entirely after queuedPromptTTL.
 type queuedPrompt struct {
 	text     string
+	images   []ImageContent
 	received time.Time
 }
 
@@ -409,13 +410,25 @@ func (m *Manager) Command(id string, cmd map[string]any, timeout time.Duration) 
 	}
 }
 
+// ImageContent mirrors pi's RPC image block (docs/rpc-commands.md):
+// {"type":"image","data":"<base64>","mimeType":"image/png"}.
+type ImageContent struct {
+	Type     string `json:"type"`
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType"`
+}
+
 // Prompt sends a user prompt. deliverAs: "" (idle), "steer", or "followUp".
 // Slash-command text is passed through verbatim: pi itself runs extension
 // commands and expands prompt templates and skill commands (/skill:name).
-func (m *Manager) Prompt(id, text, deliverAs string) (*Response, error) {
+// images carries optional base64 image attachments (vision prompts).
+func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*Response, error) {
 	cmd := map[string]any{"type": "prompt", "message": text}
 	if deliverAs != "" {
 		cmd["streamingBehavior"] = deliverAs
+	}
+	if len(images) > 0 {
+		cmd["images"] = images
 	}
 	resp, err := m.Command(id, cmd, 30*time.Second)
 	if err != nil {
@@ -428,7 +441,7 @@ func (m *Manager) Prompt(id, text, deliverAs string) (*Response, error) {
 			// Append (FIFO): several messages typed during one compaction must
 			// all be delivered, in order — a single slot would silently drop
 			// all but the last.
-			m.queued[id] = append(m.queued[id], &queuedPrompt{text: text, received: time.Now()})
+			m.queued[id] = append(m.queued[id], &queuedPrompt{text: text, images: images, received: time.Now()})
 			m.qmu.Unlock()
 			log.Printf("hosted %s: queued prompt behind compaction (%d chars)", id, len(text))
 			// handlePrompt broadcasts the user_prompt event (disposition
@@ -543,7 +556,11 @@ func (m *Manager) flushQueued(id string) {
 		live = append(live, p)
 	}
 	for i, p := range live {
-		resp, err := m.Command(id, map[string]any{"type": "prompt", "message": p.text}, 30*time.Second)
+		cmd := map[string]any{"type": "prompt", "message": p.text}
+		if len(p.images) > 0 {
+			cmd["images"] = p.images
+		}
+		resp, err := m.Command(id, cmd, 30*time.Second)
 		if err != nil {
 			// Still busy (a fresh auto-compaction, e.g.): keep the undelivered
 			// remainder — including p — and let the next settle retry.

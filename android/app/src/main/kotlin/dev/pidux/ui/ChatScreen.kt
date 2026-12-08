@@ -21,6 +21,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -61,7 +70,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.datastore.preferences.core.edit
 import dev.pidux.dataStore
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import dev.pidux.api.PiduxApi
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -100,6 +112,47 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var uiText by remember { mutableStateOf("") }
     var snackbar by remember { mutableStateOf<String?>(null) }
     var runningCommand by remember { mutableStateOf<String?>(null) }
+    // Images picked in the composer, waiting to ride along with the next
+    // prompt (vision attachments). Downscaled + re-encoded on pick.
+    var pendingImages by remember { mutableStateOf<List<DraftImage>>(emptyList()) }
+    val appContext = context
+    val imagePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(4),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val added = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    runCatching {
+                        val raw = appContext.contentResolver.openInputStream(uri)?.use { ins ->
+                            android.graphics.BitmapFactory.decodeStream(ins)
+                        } ?: return@runCatching null
+                        // models downscale anyway; keep uploads small
+                        val maxEdge = maxOf(raw.width, raw.height)
+                        val scaled = if (maxEdge > 1568) {
+                            val s = 1568f / maxEdge
+                            android.graphics.Bitmap.createScaledBitmap(
+                                raw,
+                                (raw.width * s).toInt().coerceAtLeast(1),
+                                (raw.height * s).toInt().coerceAtLeast(1), true)
+                        } else raw
+                        val out = java.io.ByteArrayOutputStream()
+                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)
+                        val bytes = out.toByteArray()
+                        if (bytes.size > 8 * 1024 * 1024) return@runCatching null
+                        val preview = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            ?: return@runCatching null
+                        DraftImage(
+                            "image/jpeg",
+                            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                            preview.asImageBitmap(),
+                        )
+                    }.getOrNull()
+                }
+            }
+            if (added.isNotEmpty()) pendingImages = (pendingImages + added).take(8)
+        }
+    }
     // context-window gauge (pi's own estimate): pie in the top bar
     var ctxUsage by remember { mutableStateOf<ContextUsage?>(null) }
     var ctxStats by remember { mutableStateOf<SessionStats?>(null) }
@@ -285,16 +338,21 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     // and inline actions (e.g. the context pie's "Compact now"), so both
     // get identical slash handling: the working bubble, the built-in result
     // snackbar, and the post-command command-catalogue refresh.
-    fun submit(text: String, fromComposer: Boolean = false) {
+    fun submit(
+        text: String,
+        fromComposer: Boolean = false,
+        images: List<PiduxApi.PromptImage> = emptyList(),
+        restoreDraft: List<DraftImage> = emptyList(),
+    ) {
         val t = text.trim()
-        if (t.isEmpty() || sending) return
+        if ((t.isEmpty() && images.isEmpty()) || sending) return
         sending = true
         pendingWhileScrolled = 0
         scope.launch { listState.animateScrollToItem(0) }
         scope.launch {
             if (t.startsWith("/")) runningCommand = t.substringBefore(' ')
             try {
-                val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null)
+                val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null, images)
                 error = null // sent — any earlier transient error is stale
                 // Surface what the daemon did with the message / slash
                 // command: built-in results (compaction numbers, model
@@ -318,9 +376,14 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             } catch (e: Exception) {
                 error = e.message
                 // A failed send must not swallow the draft (transient 504s,
-                // busy rejections): put the text back — unless a fresh draft
-                // was started while the request was in flight.
-                if (fromComposer && input.isBlank()) input = t
+                // busy rejections): put the text and picked images back —
+                // unless a fresh draft started while the request was in flight.
+                if (fromComposer) {
+                    if (input.isBlank()) input = t
+                    if (restoreDraft.isNotEmpty() && pendingImages.isEmpty()) {
+                        pendingImages = restoreDraft
+                    }
+                }
             }
             runningCommand = null
             sending = false
@@ -572,6 +635,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             CenterHint(m.text.ifBlank { m.role })
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
                                        time = fmtClock(m.ts),
+                                       api = api,
                                        markdown = renderMd && m.role == "assistant")
                     }
                 }
@@ -694,6 +758,29 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 }
             }
 
+            if (pendingImages.isNotEmpty()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    pendingImages.forEachIndexed { i, d ->
+                        Box {
+                            Image(
+                                bitmap = d.preview, contentDescription = "pending image",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(54.dp).clip(RoundedCornerShape(10.dp)),
+                            )
+                            IconButton(
+                                onClick = { pendingImages = pendingImages.filterIndexed { j, _ -> j != i } },
+                                modifier = Modifier.align(Alignment.TopEnd).size(24.dp),
+                            ) {
+                                Icon(Icons.Filled.Close, "remove image",
+                                    modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                }
+            }
             Row(
                 Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.Bottom
@@ -703,6 +790,12 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 ) {
                     Text("/", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 }
+                IconButton(
+                    onClick = {
+                        imagePicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                ) { Icon(Icons.Filled.Image, "Add image") }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
@@ -720,9 +813,15 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     enabled = !sending,
                     onClick = {
                         val text = input.trim()
-                        if (text.isEmpty() || sending) return@FilledIconButton
+                        val imgs = pendingImages
+                        if ((text.isEmpty() && imgs.isEmpty()) || sending) return@FilledIconButton
                         input = ""
-                        submit(text, fromComposer = true)
+                        pendingImages = emptyList()
+                        submit(
+                            text, fromComposer = true,
+                            images = imgs.map { PiduxApi.PromptImage(it.mime, it.b64) },
+                            restoreDraft = imgs,
+                        )
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
             }
@@ -980,15 +1079,32 @@ private fun CenterHint(text: String) {
     }
 }
 
+/** A picked + downscaled image waiting in the composer (base64 is the
+ *  wire payload, preview the thumbnail bitmap). */
+private class DraftImage(
+    val mime: String,
+    val b64: String,
+    val preview: ImageBitmap,
+)
+
 /** Assistant/user bubble. Tool calls (if any) render as chips inside the assistant bubble. */
 @Composable
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    time: String = "",
                    markdown: Boolean = false,
+                   api: PiduxApi? = null,
                    entry: kotlinx.serialization.json.JsonElement? = null) {
-    val shown = text.trim()
     val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
-    if (shown.isBlank() && !streaming && calls.isEmpty()) return
+    val images = if (!streaming && api != null) imagesOf(entry) else emptyList()
+    var shown = text.trim()
+    if (images.isNotEmpty()) {
+        // the extractText placeholder would render as literal ⟨image⟩ next
+        // to the actual pixels — the images replace it, not decorate it
+        shown = shown.lines().filterNot { it.trim() == "⟨image⟩" }.joinToString("\n").trim()
+    }
+    if (shown.isBlank() && !streaming && calls.isEmpty() && images.isEmpty()) return
+    var viewer by remember { mutableStateOf<ImageBitmap?>(null) }
+    val decoded = remember { mutableMapOf<String, ImageBitmap>() }
     val user = role == "user"
     Row(
         Modifier.fillMaxWidth().padding(vertical = 3.dp),
@@ -1031,6 +1147,20 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+                if (images.isNotEmpty() && api != null) {
+                    Row(
+                        Modifier.padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        images.forEach { im ->
+                            val key = im.url ?: ("b64:" + (im.data?.hashCode() ?: 0))
+                            AttachedImage(im, api,
+                                onDecoded = { decoded[key] = it },
+                                onClick = { decoded[key]?.let { viewer = it } })
+                        }
+                    }
+                    viewer?.let { v -> ImageViewer(v) { viewer = null } }
                 }
                 calls.forEach { ToolCallChip(it) }
                 if (streaming) {

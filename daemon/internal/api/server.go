@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net/http"
@@ -101,6 +103,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/sessions/{id}", s.auth(s.handleGetSession))
 	mux.Handle("DELETE /api/sessions/{id}", s.auth(s.handleDeleteSession))
 	mux.Handle("GET /api/sessions/{id}/messages", s.auth(s.handleMessages))
+	mux.Handle("GET /api/attachments/{session}/{name}", s.auth(s.handleAttachment))
 	mux.Handle("POST /api/sessions/{id}/prompt", s.auth(s.handlePrompt))
 	mux.Handle("GET /api/sessions/{id}/commands", s.auth(s.handleCommands))
 	mux.Handle("GET /api/sessions/{id}/stats", s.auth(s.handleSessionStats))
@@ -247,6 +250,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 	s.tails.Unwatch(id)
 	if purge {
+		// Best-effort: image blobs go with the session they belong to.
+		if sid := ingest.SanitizeComponent(id); sid != "" && s.cfg.AttachmentsDir != "" {
+			_ = os.RemoveAll(filepath.Join(s.cfg.AttachmentsDir, sid))
+		}
 		if err := s.db.DeleteSession(id); err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -276,11 +283,17 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Text      string `json:"text"`
-		DeliverAs string `json:"deliverAs"` // "", "steer", "followUp"
+		Text      string                 `json:"text"`
+		DeliverAs string                 `json:"deliverAs"` // "", "steer", "followUp"
+		Images    []hosted.ImageContent  `json:"images"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Text) == "" {
-		writeErr(w, 400, "text required")
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
+		(strings.TrimSpace(req.Text) == "" && len(req.Images) == 0) {
+		writeErr(w, 400, "text required (unless images are attached)")
+		return
+	}
+	if err := validateImages(req.Images); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	// swallow accidental double-submits (double click / client retry)
@@ -351,7 +364,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	disposition := ""
 	switch {
 	case s.hosted.IsHosted(id):
-		resp, err := s.hosted.Prompt(id, req.Text, req.DeliverAs)
+		resp, err := s.hosted.Prompt(id, req.Text, req.DeliverAs, req.Images...)
 		if err != nil {
 			writeErr(w, 502, err.Error())
 			return
@@ -361,6 +374,9 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		cmd := map[string]any{"type": "prompt", "text": req.Text}
 		if req.DeliverAs != "" {
 			cmd["deliverAs"] = req.DeliverAs
+		}
+		if len(req.Images) > 0 {
+			cmd["images"] = req.Images
 		}
 		if err := s.hub.SendToExt(id, cmd); err != nil {
 			writeErr(w, 502, err.Error())
@@ -385,7 +401,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 502, err.Error())
 			return
 		}
-		if _, err := s.hosted.Prompt(id, req.Text, req.DeliverAs); err != nil {
+		if _, err := s.hosted.Prompt(id, req.Text, req.DeliverAs, req.Images...); err != nil {
 			writeErr(w, 502, err.Error())
 			return
 		}
@@ -396,6 +412,82 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hub.Broadcast(hub.NewEvent("user_prompt", id, evData))
 	writeJSON(w, 200, map[string]any{"ok": true, "disposition": disposition})
+}
+
+// validateImages guards the prompt image surface: a small whitelist of
+// types, a per-image and per-request size budget (base64 is ~4/3 of the
+// bytes), and a real base64 decode so junk is rejected before it ever
+// reaches pi. Prompts without images are untouched.
+func validateImages(imgs []hosted.ImageContent) error {
+	if len(imgs) == 0 {
+		return nil
+	}
+	if len(imgs) > 8 {
+		return fmt.Errorf("too many images (max 8)")
+	}
+	const maxB64 = (8 << 20) * 4 / 3 // ~8 MB per image
+	total := 0
+	for _, im := range imgs {
+		if im.Type != "" && im.Type != "image" {
+			return fmt.Errorf("image block type must be \"image\"")
+		}
+		switch im.MimeType {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+		default:
+			return fmt.Errorf("unsupported image mimeType %q (png/jpeg/gif/webp)", im.MimeType)
+		}
+		if im.Data == "" {
+			return fmt.Errorf("image block has no data")
+		}
+		if len(im.Data) > maxB64 {
+			return fmt.Errorf("image too large (max 8 MB)")
+		}
+		if _, err := base64.StdEncoding.DecodeString(im.Data); err != nil {
+			return fmt.Errorf("image data is not valid base64")
+		}
+		total += len(im.Data)
+	}
+	if total > (24<<20)*4/3 {
+		return fmt.Errorf("images too large in total (max 24 MB)")
+	}
+	return nil
+}
+
+// handleAttachment serves extracted image blobs. Names are content
+// addressed (sha256 prefix), so responses are immutable and cacheable;
+// path components are whitelist-validated and re-checked for containment.
+func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
+	sid := ingest.SanitizeComponent(r.PathValue("session"))
+	name := ingest.SanitizeComponent(r.PathValue("name"))
+	if sid == "" || name == "" || !strings.Contains(name, ".") || s.cfg.AttachmentsDir == "" {
+		writeErr(w, 400, "bad attachment path")
+		return
+	}
+	p := filepath.Join(s.cfg.AttachmentsDir, sid, name)
+	if !strings.HasPrefix(p, filepath.Clean(s.cfg.AttachmentsDir)+string(os.PathSeparator)) {
+		writeErr(w, 400, "bad attachment path")
+		return
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		writeErr(w, 404, "attachment not found")
+		return
+	}
+	defer f.Close()
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".png":
+		w.Header().Set("Content-Type", "image/png")
+	case ".jpg", ".jpeg":
+		w.Header().Set("Content-Type", "image/jpeg")
+	case ".gif":
+		w.Header().Set("Content-Type", "image/gif")
+	case ".webp":
+		w.Header().Set("Content-Type", "image/webp")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Cache-Control", "private, max-age=604800, immutable")
+	_, _ = io.Copy(w, f)
 }
 
 // parseSlashCommand splits "/name rest" into ("name", "rest", true).

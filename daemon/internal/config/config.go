@@ -34,6 +34,9 @@ type Config struct {
 	// PiBin is the pi executable used for hosted sessions and name generation.
 	// Empty means auto-discover (PATH, then mise shims and common install dirs).
 	PiBin string `json:"pi_bin,omitempty"`
+	// AttachmentsDir holds image blobs extracted from session messages
+	// (default ~/.local/share/pidux/attachments; env PIDUX_ATTACHMENTS_DIR).
+	AttachmentsDir string `json:"attachments_dir,omitempty"`
 }
 
 func home() string {
@@ -64,9 +67,10 @@ func Load() (*Config, error) {
 	dataDir := filepath.Join(home(), ".local", "share", "pidux")
 
 	cfg := Config{
-		BindAddr:    "0.0.0.0:8790",
-		DBPath:      filepath.Join(dataDir, "pidux.db"),
-		SessionsDir: filepath.Join(home(), ".pi", "agent", "sessions"),
+		BindAddr:       "0.0.0.0:8790",
+		DBPath:         filepath.Join(dataDir, "pidux.db"),
+		SessionsDir:    filepath.Join(home(), ".pi", "agent", "sessions"),
+		AttachmentsDir: filepath.Join(dataDir, "attachments"),
 	}
 
 	cfgPath := filepath.Join(dir, "config.json")
@@ -93,6 +97,9 @@ func Load() (*Config, error) {
 	if v := os.Getenv("PIDUX_PI_BIN"); v != "" {
 		cfg.PiBin = v
 	}
+	if v := os.Getenv("PIDUX_ATTACHMENTS_DIR"); v != "" {
+		cfg.AttachmentsDir = v
+	}
 
 	changed := false
 	if cfg.Token == "" {
@@ -111,6 +118,11 @@ func Load() (*Config, error) {
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0o700); err != nil {
 		return nil, err
+	}
+	if cfg.AttachmentsDir != "" {
+		if err := os.MkdirAll(cfg.AttachmentsDir, 0o700); err != nil {
+			return nil, err
+		}
 	}
 	return &cfg, nil
 }
