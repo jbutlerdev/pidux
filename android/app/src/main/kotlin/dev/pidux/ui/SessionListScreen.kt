@@ -2,6 +2,12 @@ package dev.pidux.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -198,44 +204,57 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
         } else {
             LazyColumn(Modifier.fillMaxSize()) {
                 items(shown, key = { it.id }) { s ->
-                    val dismissState = rememberSwipeToDismissBoxState(
-                        confirmValueChange = { v ->
-                            if (v != SwipeToDismissBoxValue.Settled) {
-                                scope.launch {
-                                    runCatching { PiduxRepo.apiFor(s.serverId).archive(s.id, !s.archived) }
-                                    PiduxRepo.refreshAll()
-                                }
+                    // Custom swipe instead of SwipeToDismissBox: Material's
+                    // confirmValueChange fires when the drag CROSSES the
+                    // threshold mid-gesture, so dragging back did not cancel
+                    // — the row archived anyway. Here the archive commits
+                    // only if the finger is RELEASED beyond 40% of the width.
+                    var offX by remember(s.id) { mutableStateOf(0f) }
+                    var rowW by remember(s.id) { mutableStateOf(0f) }
+                    Box(Modifier.fillMaxWidth().onSizeChanged { rowW = it.width.toFloat() }) {
+                        val frac = (kotlin.math.abs(offX) / (rowW * 0.4f).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        if (frac > 0.12f) {
+                            Box(
+                                Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                                contentAlignment = if (offX < 0f) Alignment.CenterEnd else Alignment.CenterStart,
+                            ) {
+                                Icon(
+                                    Icons.Filled.VisibilityOff,
+                                    if (s.archived) "Unarchive" else "Archive",
+                                    tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f + 0.65f * frac),
+                                )
                             }
-                            false // always snap back; the list itself updates
                         }
-                    )
-                    SwipeToDismissBox(
-                        state = dismissState,
-                        enableDismissFromStartToEnd = true,
-                        enableDismissFromEndToStart = true,
-                        backgroundContent = {
-                            // Paint only during an actual swipe (the layer sits
-                            // UNDER the row, and the row is transparent — drawn
-                            // unconditionally it bled through behind the avatar).
-                            val tv = dismissState.targetValue
-                            if (tv != SwipeToDismissBoxValue.Settled) {
-                                Box(
-                                    Modifier.fillMaxSize().padding(horizontal = 16.dp),
-                                    contentAlignment = if (tv == SwipeToDismissBoxValue.EndToStart)
-                                        Alignment.CenterEnd else Alignment.CenterStart,
-                                ) {
-                                    Icon(
-                                        Icons.Filled.VisibilityOff,
-                                        if (s.archived) "Unarchive" else "Archive",
-                                        tint = if (tv == SwipeToDismissBoxValue.EndToStart)
-                                            MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.tertiary,
-                                    )
-                                }
-                            }
-                        },
-                    ) {
-                        Box {
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .offset { IntOffset(offX.toInt(), 0) }
+                                .draggable(
+                                    orientation = Orientation.Horizontal,
+                                    enabled = selected.isEmpty(),
+                                    state = rememberDraggableState { d ->
+                                        if (rowW > 0f) offX = (offX + d).coerceIn(-rowW * 0.9f, rowW * 0.9f)
+                                    },
+                                    onDragStopped = {
+                                        if (rowW > 0f && kotlin.math.abs(offX) >= rowW * 0.4f) {
+                                            scope.launch {
+                                                runCatching { PiduxRepo.apiFor(s.serverId).archive(s.id, !s.archived) }
+                                                PiduxRepo.refreshAll()
+                                            }
+                                        }
+                                        // always ease the row back to rest
+                                        val from = offX
+                                        scope.launch {
+                                            var t = 0f
+                                            while (t < 1f) {
+                                                kotlinx.coroutines.delay(12)
+                                                t += 0.14f
+                                                offX = from * (1f - t).coerceAtLeast(0f)
+                                            }
+                                            offX = 0f
+                                        }
+                                    },
+                                ),
+                        ) {
                             ConversationRow(
                                 s,
                                 previews[s.id] ?: s.cwd,
@@ -253,7 +272,6 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                 },
                                 onLongClick = { if (selected.isEmpty()) selected.add(s.id) },
                             )
-
                         }
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
