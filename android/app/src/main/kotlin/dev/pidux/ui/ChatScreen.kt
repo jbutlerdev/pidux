@@ -1635,6 +1635,35 @@ private fun JsonObject.strField(key: String): String? = this[key]?.jsonPrimitive
 private val JsonElement?.asObj: JsonObject?
     get() = this as? JsonObject
 
+/** Compact tonal pill for button-row nodes. Material's Button widgets
+ * enforce a 48dp touch target + outline, which swamps dense component
+ * rows (e.g. the cron list's run/on/off/rm per row); this keeps the row
+ * height text-sized while staying comfortably tappable. */
+@Composable
+private fun MiniButton(label: String, destructive: Boolean, onClick: () -> Unit) {
+    val bg = if (destructive) MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
+             else MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+    val fg = if (destructive) MaterialTheme.colorScheme.error
+             else MaterialTheme.colorScheme.primary
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Medium,
+            color = fg,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Clip,
+        )
+    }
+}
+
 @Composable
 private fun ComponentCard(c: UIComponent, onAction: (action: String, value: String) -> Unit) {
     val root = c.tree.asObj
@@ -1644,9 +1673,15 @@ private fun ComponentCard(c: UIComponent, onAction: (action: String, value: Stri
         shape = RoundedCornerShape(16.dp),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            val title = root?.strField("title") ?: c.title
-            if (!title.isNullOrBlank()) {
-                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            // The root card node renders its own title inside NodeView; only
+            // add an outer one when the tree wouldn't otherwise show a title
+            // (otherwise "Scheduled jobs" shows up twice).
+            val rootTitle = root?.strField("title")
+            if (!(root?.strField("type") == "card" && !rootTitle.isNullOrBlank())) {
+                val title = rootTitle ?: c.title
+                if (!title.isNullOrBlank()) {
+                    Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
             }
             if (root != null) NodeView(root, onAction) else Text(c.id)
         }
@@ -1654,6 +1689,7 @@ private fun ComponentCard(c: UIComponent, onAction: (action: String, value: Stri
 }
 
 @Composable
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
 private fun NodeView(node: JsonObject, onAction: (String, String) -> Unit, depth: Int = 0) {
     if (depth > 6) return // never follow a published tree too deep
     val type = node.strField("type")
@@ -1677,9 +1713,11 @@ private fun NodeView(node: JsonObject, onAction: (String, String) -> Unit, depth
                 }
                 ChildNodes(node, "children", onAction, depth)
             }
-            "row" -> Row(
-                verticalAlignment = Alignment.CenterVertically,
+            // FlowRow, not Row: a long text child must not squeeze the
+            // button-row into per-character wraps (the "r/u/n" bug).
+            "row" -> FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) { ChildNodes(node, "children", onAction, depth) }
             "list" -> {
                 val ordered = node["ordered"]?.jsonPrimitive?.booleanOrNull == true
@@ -1777,20 +1815,14 @@ private fun NodeView(node: JsonObject, onAction: (String, String) -> Unit, depth
                     }
                 }
             }
-            "button-row" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            "button-row" -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 (node["buttons"] as? JsonArray)?.forEach { b ->
                     val o = b.asObj ?: return@forEach
-                    OutlinedButton(
+                    MiniButton(
+                        label = o.strField("label") ?: o.strField("action") ?: "",
+                        destructive = o.strField("tone") == "error",
                         onClick = { onAction(o.strField("action") ?: "", o.strField("value") ?: "") },
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    ) {
-                        Text(
-                            o.strField("label") ?: o.strField("action") ?: "",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (o.strField("tone") == "error") MaterialTheme.colorScheme.error
-                                    else MaterialTheme.colorScheme.primary,
-                        )
-                    }
+                    )
                 }
             }
             "thread" -> {
