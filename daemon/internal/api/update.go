@@ -400,10 +400,14 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// validate the fresh binary actually runs and reports the expected version
+	// validate the fresh binary actually runs and reports the expected
+	// version — compare the numeric triple with/without the v prefix
+	// (main-channel tags are "main", CI stamps versions unprefixed).
+	wantVer := strings.TrimPrefix(st.Latest, "v")
 	out, err := exec.Command(tmpBin, "version").CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "piduxd "+tag) {
-		writeErr(w, 502, fmt.Sprintf("new binary failed validation: %s (%v)", strings.TrimSpace(string(out)), err))
+	verOut := strings.TrimSpace(string(out))
+	if err != nil || (!strings.Contains(verOut, "piduxd "+wantVer) && !strings.Contains(verOut, "piduxd v"+wantVer)) {
+		writeErr(w, 502, fmt.Sprintf("new binary failed validation: %s (%v)", verOut, err))
 		return
 	}
 
