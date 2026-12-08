@@ -214,16 +214,24 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                         enableDismissFromStartToEnd = true,
                         enableDismissFromEndToStart = true,
                         backgroundContent = {
-                            Box(
-                                Modifier.fillMaxSize().padding(horizontal = 20.dp),
-                                contentAlignment = if (dismissState.targetValue == SwipeToDismissBoxValue.EndToStart)
-                                    Alignment.CenterEnd else Alignment.CenterStart
-                            ) {
-                                Icon(
-                                    Icons.Filled.VisibilityOff,
-                                    if (s.archived) "Unarchive" else "Archive",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                            // Paint only during an actual swipe (the layer sits
+                            // UNDER the row, and the row is transparent — drawn
+                            // unconditionally it bled through behind the avatar).
+                            val tv = dismissState.targetValue
+                            if (tv != SwipeToDismissBoxValue.Settled) {
+                                Box(
+                                    Modifier.fillMaxSize().padding(horizontal = 16.dp),
+                                    contentAlignment = if (tv == SwipeToDismissBoxValue.EndToStart)
+                                        Alignment.CenterEnd else Alignment.CenterStart,
+                                ) {
+                                    Icon(
+                                        Icons.Filled.VisibilityOff,
+                                        if (s.archived) "Unarchive" else "Archive",
+                                        tint = if (tv == SwipeToDismissBoxValue.EndToStart)
+                                            MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.tertiary,
+                                    )
+                                }
                             }
                         },
                     ) {
