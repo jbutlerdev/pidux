@@ -112,6 +112,7 @@ class MainActivity : ComponentActivity() {
                     }
                     PiduxRepo.configure(servers)
                     PiduxRepo.updateChannel = prefs[KEY_CHANNEL] ?: "releases"
+                    PiduxRepo.daemonChannel = prefs[KEY_DAEMON_CHANNEL] ?: "releases"
                     PiduxRepo.setMdDefault(prefs[KEY_MD] ?: true)
                     PiduxRepo.setNotifPolicy(PiduxRepo.NotifPolicy(
                         done = prefs[KEY_NOTIF_DONE] ?: true,
