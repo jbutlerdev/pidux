@@ -41,50 +41,125 @@ object Tts {
 
     private fun cacheFile(ctx: Context, k: String) = File(ctx.cacheDir, "tts_$k.audio")
 
-    /** Fetch (or reuse) the audio for [text]; returns the playable file. */
+    /** Fetch (or reuse) the audio for [text]; returns the playable file.
+     *  Long texts are synthesised in ≤180-char sentence chunks and stitched
+     *  back into one wav: real-world engines routinely choke on oversized
+     *  inputs (the lab Kokoro 500s beyond ~200 chars despite advertising a
+     *  400-char chunker), and agent replies are routinely thousands. */
     suspend fun fetch(ctx: Context, cfg: PiduxRepo.TtsConfig, text: String, k: String): File? {
         if (!cfg.usable || text.isBlank()) return null
         val f = cacheFile(ctx, k)
         if (f.length() > 0) return f
         return withContext(Dispatchers.IO) {
-            try {
-                val body = org.json.JSONObject()
-                    .put("model", "tts-1")
-                    .put("input", text)
-                    // wav: universally playable by MediaPlayer. mp3 here
-                    // means raw ADTS from libsndfile, which Android's
-                    // extractors handle unreliably — especially from an
-                    // extensionless cache file.
-                    .put("response_format", "wav")
-                    // Only send voice if configured — many self-hosted
-                    // servers (incl. lab Kokoro) 400 on unknown voices.
-                    .apply { if (cfg.voice.isNotBlank()) put("voice", cfg.voice) }
-                    .toString()
-                val req = Request.Builder().url(cfg.url)
-                    .header("Content-Type", "application/json")
-                    .apply { if (cfg.token.isNotBlank()) header("Authorization", "Bearer ${cfg.token}") }
-                    .post(body.toRequestBody("application/json".toMediaType()))
-                    .build()
-                http.newCall(req).execute().use { resp ->
-                    val b = resp.body
-                    if (!resp.isSuccessful || b == null) {
-                        Log.w("pidux-tts", "http ${resp.code}")
-                        return@use null
-                    }
-                    val tmp = File(f.absolutePath + ".tmp")
-                    b.byteStream().use { src ->
-                        java.io.FileOutputStream(tmp).use { out -> src.copyTo(out) }
-                    }
-                    if (tmp.length() == 0L) { tmp.delete(); return@use null }
-                    tmp.renameTo(f)
-                    Log.d("pidux-tts", "synthesised ${f.length()} bytes")
-                    f
+            val parts = splitForSpeech(text)
+            val pieces = mutableListOf<Pair<ByteArray, ByteArray>>() // fmt, pcm
+            for (p in parts) {
+                val wav = requestWav(cfg, p) ?: run {
+                    Log.w("pidux-tts", "chunk failed (${parts.size} parts)")
+                    return@withContext null
                 }
+                wavPcm(wav)?.let { pieces += it }
+                    ?: run { return@withContext null }
+            }
+            if (pieces.isEmpty()) return@withContext null
+            val tmp = File(f.absolutePath + ".tmp")
+            try {
+                java.io.FileOutputStream(tmp).use { out -> writeWav(out, pieces[0].first, pieces.map { it.second }) }
+                if (tmp.length() == 0L) { tmp.delete(); return@withContext null }
+                tmp.renameTo(f)
+                Log.d("pidux-tts", "synthesised ${f.length()} bytes (${pieces.size} chunks)")
+                f
             } catch (e: Exception) {
-                Log.w("pidux-tts", "fetch failed: ${e.message}")
-                null
+                tmp.delete(); Log.w("pidux-tts", "stitch failed: ${e.message}"); null
             }
         }
+    }
+
+    private fun requestWav(cfg: PiduxRepo.TtsConfig, text: String): ByteArray? = try {
+        val body = org.json.JSONObject()
+            .put("model", "tts-1")
+            .put("input", text)
+            // wav: universally playable by MediaPlayer. mp3 here
+            // means raw ADTS from libsndfile, which Android's
+            // extractors handle unreliably — especially from an
+            // extensionless cache file.
+            .put("response_format", "wav")
+            // Only send voice if configured — many self-hosted
+            // servers (incl. lab Kokoro) 400 on unknown voices.
+            .apply { if (cfg.voice.isNotBlank()) put("voice", cfg.voice) }
+            .toString()
+        val req = Request.Builder().url(cfg.url)
+            .header("Content-Type", "application/json")
+            .apply { if (cfg.token.isNotBlank()) header("Authorization", "Bearer ${cfg.token}") }
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        http.newCall(req).execute().use { resp ->
+            val b = resp.body
+            if (!resp.isSuccessful || b == null) {
+                Log.w("pidux-tts", "http ${resp.code} for ${text.take(40)}")
+                null
+            } else b.bytes()
+        }
+    } catch (e: Exception) {
+        Log.w("pidux-tts", "fetch failed: ${e.message}")
+        null
+    }
+
+    /** ≤[limit]-char pieces on sentence boundaries (words as fallback). */
+    fun splitForSpeech(text: String, limit: Int = 180): List<String> {
+        if (text.length <= limit) return listOf(text)
+        val out = mutableListOf<String>()
+        var cur = ""
+        for (sentence in text.split(Regex("(?<=[.!?])\\s+"))) {
+            var piece = sentence.trim()
+            while (piece.length > limit) {
+                if (cur.isNotEmpty()) { out += cur; cur = "" }
+                var cut = piece.lastIndexOf(' ', limit)
+                if (cut < limit / 3) cut = limit
+                out += piece.take(cut).trim()
+                piece = piece.drop(cut).trim()
+            }
+            if (piece.isBlank()) continue
+            if (cur.isEmpty()) cur = piece
+            else if (cur.length + piece.length + 1 <= limit) cur = "$cur $piece"
+            else { out += cur; cur = piece }
+            if (out.size >= 60) break // cap absurd inputs (~10k chars)
+        }
+        if (cur.isNotBlank()) out += cur
+        return if (out.isEmpty()) listOf(text.take(limit)) else out
+    }
+
+    /** (fmt chunk bytes, pcm data) from a canonical RIFF wav; null if junk. */
+    private fun wavPcm(b: ByteArray): Pair<ByteArray, ByteArray>? {
+        if (b.size < 44 || String(b, 0, 4) != "RIFF" || String(b, 8, 4) != "WAVE") return null
+        var i = 12
+        var fmt: ByteArray? = null
+        while (i + 8 <= b.size) {
+            val id = String(b, i, 4)
+            val len = (b[i + 4].toInt() and 0xff) or (b[i + 5].toInt() and 0xff shl 8) or
+                (b[i + 6].toInt() and 0xff shl 16) or (b[i + 7].toInt() and 0xff shl 24)
+            when {
+                id == "fmt " && i + 8 + len <= b.size -> fmt = b.copyOfRange(i + 8, i + 8 + len)
+                id == "data" -> {
+                    val end = (i + 8 + len).coerceAtMost(b.size)
+                    val pcm = b.copyOfRange(i + 8, end)
+                    val fmtc = fmt ?: return null
+                    return fmtc to pcm
+                }
+            }
+            i += 8 + len + (len and 1)
+        }
+        return null
+    }
+
+    private fun writeWav(out: java.io.OutputStream, fmt: ByteArray, pcmParts: List<ByteArray>) {
+        val pcmLen = pcmParts.sumOf { it.size }
+        fun chars(s: String) = out.write(s.toByteArray(Charsets.ISO_8859_1))
+        fun i32(v: Int) { out.write(v and 0xff); out.write(v shr 8 and 0xff); out.write(v shr 16 and 0xff); out.write(v shr 24 and 0xff) }
+        chars("RIFF"); i32(36 + pcmLen); chars("WAVE")
+        chars("fmt "); i32(fmt.size); out.write(fmt)
+        chars("data"); i32(pcmLen)
+        pcmParts.forEach { out.write(it) }
     }
 
     fun play(k: String, f: File): Boolean {
