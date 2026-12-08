@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -840,24 +841,46 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     }
                 }
             }
+            var addMenu by remember { mutableStateOf(false) }
             Row(
                 Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
-                IconButton(
-                    onClick = { if (!input.startsWith("/")) input = "/$input" else input = input.removePrefix("/") },
-                ) {
-                    Text("/", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                // one affordance instead of three: photo, file and slash
+                // commands live behind a plus menu
+                Box {
+                    IconButton(onClick = { addMenu = true }) {
+                        Icon(Icons.Filled.Add, "Attach or command")
+                    }
+                    DropdownMenu(addMenu, { addMenu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Photo") },
+                            leadingIcon = { Icon(Icons.Filled.Image, null) },
+                            onClick = {
+                                addMenu = false
+                                imagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("File") },
+                            leadingIcon = { Icon(Icons.Filled.Description, null) },
+                            onClick = {
+                                addMenu = false
+                                documentPicker.launch(arrayOf("*/*"))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Slash command") },
+                            leadingIcon = { Text("/", fontWeight = FontWeight.Bold) },
+                            onClick = {
+                                addMenu = false
+                                input = if (!input.startsWith("/")) "/$input"
+                                else input.removePrefix("/")
+                            },
+                        )
+                    }
                 }
-                IconButton(
-                    onClick = {
-                        imagePicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                ) { Icon(Icons.Filled.Image, "Add image") }
-                IconButton(
-                    onClick = { documentPicker.launch(arrayOf("*/*")) },
-                ) { Icon(Icons.Filled.Description, "Attach file") }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
