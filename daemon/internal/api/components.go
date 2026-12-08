@@ -15,8 +15,9 @@ import (
 // arrives. GET /api/sessions/{id}/components
 func (s *Server) handleComponents(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	// keep the daemon-owned cron component fresh on open
+	// keep the daemon-owned cards fresh on open (cron list + goal checklist)
 	s.publishCronComponent(id)
+	s.publishGoalComponent(id)
 	writeJSON(w, 200, map[string]any{"components": s.comps.List(id)})
 }
 
@@ -41,7 +42,15 @@ func (s *Server) handleComponentAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(req.ID, "pidux:") {
-		// daemon-owned component: only cron is implemented today.
+		// daemon-owned components: the cron and goal cards act in-daemon.
+		if strings.HasPrefix(req.ID, "pidux:goal") {
+			if err := s.goalAction(id, req.Action, req.Value); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
 		if handled, err := s.daemonComponentAction(id, req.ID, req.Action, req.Value); handled {
 			if err != nil {
 				writeErr(w, 400, err.Error())
@@ -181,6 +190,8 @@ func (s *Server) publishCronComponent(sessionID string) {
 }
 
 var errNotFound = errors.New("job not found")
+
+var errBadRequest = errors.New("bad request")
 
 func orEmpty(v, suffix string) string {
 	if v == "" {
