@@ -91,10 +91,10 @@ fun MarkdownText(
     color: Color,
     modifier: Modifier = Modifier,
     textSizeSp: Float = 15f,
+    linkColor: Color = MaterialTheme.colorScheme.primary,
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
-    val linkColor = MaterialTheme.colorScheme.primary
     // Markwon with the official tables extension — no hand-rolled parsing.
     // Links: CorePlugin emits URLSpans, but a selectable TextView routes
     // touches to the selection system, so spans never activate on their
