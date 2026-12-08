@@ -275,6 +275,9 @@ object PiduxRepo {
 
     // --- app updates + markdown preference ---
     var updateChannel = "releases"
+    /** Daemon self-update channel ("releases" | "main"), per-server would be
+     *  nicer but every lab server follows the same policy in practice. */
+    var daemonChannel = "releases"
     private var updateChecked = false
     private val _updateInfo = MutableStateFlow<dev.pidux.update.UpdateInfo?>(null)
     val updateInfo: StateFlow<dev.pidux.update.UpdateInfo?> = _updateInfo.asStateFlow()

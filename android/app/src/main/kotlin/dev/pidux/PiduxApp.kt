@@ -13,6 +13,7 @@ val Context.dataStore by preferencesDataStore(name = "pidux_settings")
 val KEY_SERVER = stringPreferencesKey("server")
 val KEY_TOKEN = stringPreferencesKey("token")
 val KEY_CHANNEL = stringPreferencesKey("update_channel")
+val KEY_DAEMON_CHANNEL = stringPreferencesKey("daemon_update_channel")
 val KEY_MD = booleanPreferencesKey("md_render")
 val KEY_SERVERS = stringPreferencesKey("servers")
 

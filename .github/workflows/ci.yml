@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:   # manual re-run to republish the rolling main build
 
 jobs:
   daemon:
@@ -43,16 +44,52 @@ jobs:
       - name: assembleDebug
         working-directory: android
         run: ./gradlew --no-daemon :app:assembleDebug
+      - uses: actions/setup-go@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          go-version-file: daemon/go.mod
+          cache-dependency-path: daemon/go.sum
+      - name: Build rolling daemon tarball
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -oP 'versionName = "\K[0-9.]+' android/app/build.gradle.kts)
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          GO_MODULE=github.com/jbutlerdev/pidux/daemon
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w \
+            -X $GO_MODULE/internal/config.Version=$VERSION \
+            -X $GO_MODULE/internal/config.Commit=$COMMIT \
+            -X $GO_MODULE/internal/config.BuildDate=$BUILT"
+          mkdir -p dist/piduxd-$VERSION/bin
+          cd daemon
+          for target in linux/amd64 linux/arm64; do
+            os=${target%/*}; arch=${target#*/}
+            (GOOS=$os GOARCH=$arch CGO_ENABLED=0 \
+                go build -trimpath -ldflags "$LDFLAGS" -o ../dist/piduxd-$VERSION/bin/piduxd-$os-$arch ./cmd/piduxd)
+          done
+          cd ..
+          cp -r systemd dist/piduxd-$VERSION/systemd
+          cp -r extension dist/piduxd-$VERSION/extension
+          tar -czf piduxd-main.tar.gz -C dist piduxd-$VERSION
+          ls -la piduxd-main.tar.gz
       - name: Publish rolling main build
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: main
-          name: "pidux-android main (rolling build)"
+          # version in the name is the contract for `daemon follows main`:
+          # piduxd parses it to decide whether an update is available.
+          name: "pidux main v${{ env.VERSION }} (rolling build)"
           prerelease: true
           # idempotent: a push racing a tag publish (or a rerun) must not
           # fail on "release already_exists" — update in place instead.
           allowUpdates: true
-          body: "Automatic debug build of main. Commit: ${{ github.sha }}"
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          # the vX.Y.Z token is parsed by the daemon's main-channel updater
+          body: |
+            Automatic rolling build of main (v${{ env.VERSION }}). Commit: ${{ github.sha }}
+          files: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            piduxd-main.tar.gz
           token: ${{ secrets.GITHUB_TOKEN }}

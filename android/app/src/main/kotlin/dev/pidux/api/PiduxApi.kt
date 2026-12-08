@@ -272,15 +272,21 @@ class PiduxApi(
         false
     }
 
-    /** The daemon's self-update state (running version vs latest release). */
-    suspend fun updateStatus(refresh: Boolean = false): DaemonUpdateStatus = call {
-        val q = if (refresh) "?refresh=1" else ""
+    /** The daemon's self-update state (running version vs latest release,
+     *  or vs the rolling `main` prerelease when channel="main"). */
+    suspend fun updateStatus(refresh: Boolean = false, channel: String = "releases"): DaemonUpdateStatus = call {
+        val parts = mutableListOf<String>()
+        if (refresh) parts += "refresh=1"
+        if (channel == "main") parts += "channel=main"
+        val q = if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
         json.decodeFromString<DaemonUpdateStatus>(execute(req("/api/update/status$q")))
     }
 
-    /** Ask the daemon to install the latest release and restart itself. */
-    suspend fun updateApply(version: String) = call {
-        execute(req("/api/update/apply", "{\"version\":${js(version)}}"))
+    /** Ask the daemon to install the latest release (or the rolling main
+     *  build when channel="main") and restart itself. */
+    suspend fun updateApply(version: String, channel: String = "releases") = call {
+        execute(req("/api/update/apply",
+            "{\"version\":${js(version)},\"channel\":${js(channel)}}"))
         Unit
     }
 }

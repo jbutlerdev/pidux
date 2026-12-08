@@ -43,17 +43,20 @@ type updateStatus struct {
 	URL       string `json:"url,omitempty"`
 	Supported bool   `json:"supported"`
 	Reason    string `json:"reason,omitempty"`
+	Tag       string `json:"tag,omitempty"`
+	Channel   string `json:"channel,omitempty"`
 	fetched   time.Time
 }
 
 var (
 	updMu    sync.Mutex
-	updCache *updateStatus
+	updCache = map[string]*updateStatus{} // by channel
 )
 
 const updCacheTTL = 10 * time.Minute
 
 var versionRE = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)`)
+var anyVersionRE = regexp.MustCompile(`v?(\d+\.\d+\.\d+)`)
 
 // parseVersion extracts the numeric triple from "v1.5.2-3df35a9-dirty".
 func parseVersion(s string) [3]int {
@@ -137,18 +140,27 @@ func ghClient() *http.Client { return &http.Client{Timeout: 5 * time.Minute} }
 
 // fetchLatest asks GitHub for the newest tagged release and merges it into
 // the cached status (which carries the live current version).
-func fetchLatest(force bool) (*updateStatus, error) {
+func fetchLatest(force bool, channel string) (*updateStatus, error) {
+	if channel != "main" {
+		channel = "releases"
+	}
 	updMu.Lock()
 	defer updMu.Unlock()
 	cur := config.Version
-	if updCache != nil && !force && time.Since(updCache.fetched) < updCacheTTL {
-		c := *updCache
-		c.Current = cur
-		c.Available = versionGreater(c.Latest, cur)
-		*updCache = c
-		return &c, nil
+	if c := updCache[channel]; c != nil && !force && time.Since(c.fetched) < updCacheTTL {
+		cc := *c
+		cc.Current = cur
+		cc.Available = versionGreater(cc.Latest, cur)
+		updCache[channel] = &cc
+		return &cc, nil
 	}
+
 	url := "https://api.github.com/repos/" + updateRepo() + "/releases/latest"
+	if channel == "main" {
+		// rolling prerelease: tag "main"; its version lives in the release
+		// name ("pidux main v1.5.40 (rolling build)") — CI publishes it.
+		url = "https://api.github.com/repos/" + updateRepo() + "/releases/tags/main"
+	}
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return nil, err
@@ -164,6 +176,8 @@ func fetchLatest(force bool) (*updateStatus, error) {
 	}
 	var rel struct {
 		TagName string `json:"tag_name"`
+		Name    string `json:"name"`
+		Body    string `json:"body"`
 		HTMLURL string `json:"html_url"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
@@ -172,19 +186,35 @@ func fetchLatest(force bool) (*updateStatus, error) {
 	if rel.TagName == "" {
 		return nil, fmt.Errorf("no latest release found")
 	}
+	version, tag := rel.TagName, rel.TagName
+	if channel == "main" {
+		m := anyVersionRE.FindStringSubmatch(rel.Name)
+		if m == nil {
+			m = anyVersionRE.FindStringSubmatch(rel.Body)
+		}
+		if m == nil {
+			// rolling release published without a version in its name —
+			// never offer an update we cannot version-compare
+			version = "0.0.0"
+		} else {
+			version = m[1]
+		}
+		tag = "main"
+	}
 	st := &updateStatus{
-		Current: cur, Latest: rel.TagName,
-		Available: versionGreater(rel.TagName, cur),
+		Current: cur, Latest: version, Tag: tag, Channel: channel,
+		Available: versionGreater(version, cur),
 		URL:       rel.HTMLURL, fetched: time.Now(),
 	}
 	st.Supported, st.Reason = applyable()
-	updCache = st
+	updCache[channel] = st
 	cp := *st
 	return &cp, nil
 }
 
 func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
-	st, err := fetchLatest(r.URL.Query().Get("refresh") == "1")
+	st, err := fetchLatest(r.URL.Query().Get("refresh") == "1",
+		r.URL.Query().Get("channel"))
 	if err != nil {
 		// still tell the client what we run, plus the check error
 		writeJSON(w, 200, map[string]any{
@@ -202,10 +232,11 @@ func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Version string `json:"version"`
+		Channel string `json:"channel"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 
-	st, err := fetchLatest(true)
+	st, err := fetchLatest(true, req.Channel)
 	if err != nil {
 		writeErr(w, 502, "update check failed: "+err.Error())
 		return
@@ -224,7 +255,10 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// locate the tarball asset for this tag
-	tag := st.Latest
+	tag := st.Tag
+	if tag == "" {
+		tag = st.Latest
+	}
 	resp, err := func() (*http.Response, error) {
 		rq, _ := http.NewRequest("GET", "https://api.github.com/repos/"+updateRepo()+"/releases/tags/"+tag, nil)
 		rq.Header.Set("User-Agent", "piduxd")

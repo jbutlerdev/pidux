@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.datastore.preferences.core.edit
 import dev.pidux.BuildConfig
 import dev.pidux.KEY_CHANNEL
+import dev.pidux.KEY_DAEMON_CHANNEL
 import dev.pidux.KEY_MD
 import dev.pidux.KEY_NOTIF_DONE
 import dev.pidux.KEY_NOTIF_INPUT
@@ -78,10 +79,12 @@ fun SettingsScreen(
     // null value = the status call failed)
     val updStates = remember { mutableStateMapOf<String, DaemonUpdateStatus?>() }
     var updateFor by remember { mutableStateOf<ServerConfig?>(null) }
-    LaunchedEffect(configs) {
+    LaunchedEffect(configs, PiduxRepo.daemonChannel) {
         configs.filter { it.usable }.forEach { cfg ->
             scope.launch {
-                updStates[cfg.id] = runCatching { PiduxRepo.apiFor(cfg.id).updateStatus() }.getOrNull()
+                updStates[cfg.id] = runCatching {
+                    PiduxRepo.apiFor(cfg.id).updateStatus(channel = PiduxRepo.daemonChannel)
+                }.getOrNull()
             }
         }
     }
@@ -261,6 +264,44 @@ fun SettingsScreen(
                 OutlinedButton(onClick = { scope.launch { PiduxRepo.checkForUpdate(force = true) } }) {
                     Text("check now")
                 }
+            }
+            // daemon self-update channel — same rolling-main option as the
+            // APK; the daemon installs the rolling build's daemon tarball.
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("daemon",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                FilterChip(
+                    selected = PiduxRepo.daemonChannel == "releases",
+                    onClick = {
+                        PiduxRepo.daemonChannel = "releases"
+                        scope.launch {
+                            context.dataStore.edit { it[KEY_DAEMON_CHANNEL] = "releases" }
+                            configs.filter { it.usable }.forEach { cfg ->
+                                updStates[cfg.id] = runCatching {
+                                    PiduxRepo.apiFor(cfg.id).updateStatus(refresh = true, channel = "releases")
+                                }.getOrNull()
+                            }
+                        }
+                    },
+                    label = { Text("releases") }
+                )
+                FilterChip(
+                    selected = PiduxRepo.daemonChannel == "main",
+                    onClick = {
+                        PiduxRepo.daemonChannel = "main"
+                        scope.launch {
+                            context.dataStore.edit { it[KEY_DAEMON_CHANNEL] = "main" }
+                            configs.filter { it.usable }.forEach { cfg ->
+                                updStates[cfg.id] = runCatching {
+                                    PiduxRepo.apiFor(cfg.id).updateStatus(refresh = true, channel = "main")
+                                }.getOrNull()
+                            }
+                        }
+                    },
+                    label = { Text("main") }
+                )
             }
             info?.let { u ->
                 if (u.available) {
@@ -591,7 +632,7 @@ fun SettingsScreen(
                         Button(onClick = {
                             phase = "applying"
                             scope.launch {
-                                runCatching { api.updateApply(s.latest) }
+                                runCatching { api.updateApply(s.latest, PiduxRepo.daemonChannel) }
                                     .onFailure { phase = "failed"; msg = it.message }
                                     .onSuccess {
                                         phase = "awaiting"
@@ -602,7 +643,7 @@ fun SettingsScreen(
                                             delay(2000); back = api.health(); tries++
                                         }
                                         if (back) {
-                                            val fresh = runCatching { api.updateStatus(true) }.getOrNull()
+                                            val fresh = runCatching { api.updateStatus(true, PiduxRepo.daemonChannel) }.getOrNull()
                                             updStates[cfg.id] = fresh; st = fresh
                                             phase = "done"
                                         } else {
