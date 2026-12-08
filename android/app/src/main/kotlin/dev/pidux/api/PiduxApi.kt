@@ -122,11 +122,16 @@ class PiduxApi(
     /** One base64 vision attachment travelling with a prompt. */
     data class PromptImage(val mime: String, val dataBase64: String)
 
+    /** One arbitrary file attachment; the daemon writes it into the
+     *  session's working directory and the agent reads it with its tools. */
+    data class PromptFile(val name: String, val dataBase64: String)
+
     suspend fun sendPrompt(
         id: String,
         text: String,
         deliverAs: String? = null,
         images: List<PromptImage> = emptyList(),
+        files: List<PromptFile> = emptyList(),
     ): String = call {
         val body = buildString {
             append("{\"text\":").append(js(text))
@@ -141,12 +146,21 @@ class PiduxApi(
                 }
                 append("]")
             }
+            if (files.isNotEmpty()) {
+                append(",\"files\":[")
+                files.forEachIndexed { i, f ->
+                    if (i > 0) append(",")
+                    append("{\"name\":").append(js(f.name))
+                        .append(",\"data\":\"").append(f.dataBase64).append("\"}")
+                }
+                append("]")
+            }
             append("}")
         }
         // Slash commands block until the command completes (minutes for
-        // /compact, longer if an extension waits on a dialog). Image prompts
-        // upload megabytes — they get the long client too.
-        val slow = text.trimStart().startsWith("/") || images.isNotEmpty()
+        // /compact, longer if an extension waits on a dialog). Attachment
+        // prompts upload megabytes — they get the long client too.
+        val slow = text.trimStart().startsWith("/") || images.isNotEmpty() || files.isNotEmpty()
         execute(req("/api/sessions/$id/prompt", body), if (slow) longHttp else http)
     }
 

@@ -283,13 +283,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Text      string                 `json:"text"`
-		DeliverAs string                 `json:"deliverAs"` // "", "steer", "followUp"
-		Images    []hosted.ImageContent  `json:"images"`
+		Text      string                `json:"text"`
+		DeliverAs string                `json:"deliverAs"` // "", "steer", "followUp"
+		Images    []hosted.ImageContent `json:"images"`
+		Files     []promptFile          `json:"files"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil ||
-		(strings.TrimSpace(req.Text) == "" && len(req.Images) == 0) {
-		writeErr(w, 400, "text required (unless images are attached)")
+		(strings.TrimSpace(req.Text) == "" && len(req.Images) == 0 && len(req.Files) == 0) {
+		writeErr(w, 400, "text required (unless attachments are provided)")
 		return
 	}
 	if err := validateImages(req.Images); err != nil {
@@ -362,6 +363,23 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	disposition := ""
+	// Materialize file attachments in the session's working directory before
+	// dispatch — hosted and attached alike (the daemon shares the host with
+	// both), and the agent reads them with its own tools. The appended
+	// marker line travels with the message so the transcript shows what the
+	// agent was told; clients render it as attachment chips.
+	if len(req.Files) > 0 {
+		if sess == nil {
+			writeErr(w, 404, "session not found")
+			return
+		}
+		marker, err := materializeFiles(sess.Cwd, req.Files)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		req.Text = strings.TrimSpace(req.Text) + "\n\n" + marker
+	}
 	switch {
 	case s.hosted.IsHosted(id):
 		resp, err := s.hosted.Prompt(id, req.Text, req.DeliverAs, req.Images...)
@@ -412,6 +430,80 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hub.Broadcast(hub.NewEvent("user_prompt", id, evData))
 	writeJSON(w, 200, map[string]any{"ok": true, "disposition": disposition})
+}
+
+// promptFile is a base64 file attachment on a prompt (arbitrary files,
+// distinct from inline vision images).
+type promptFile struct {
+	Name string `json:"name"`
+	Data string `json:"data"` // base64
+}
+
+// sanitizeFileName keeps uploads boring: a bare basename from a safe
+// alphabet, no dotfiles, no traversal, no commas (the marker line the
+// clients parse is comma-separated).
+func sanitizeFileName(n string) string {
+	n = strings.TrimSpace(filepath.Base(strings.ReplaceAll(n, "\\", "/")))
+	if n == "" || n == "." || n == ".." || len(n) > 128 {
+		return ""
+	}
+	if strings.HasPrefix(n, ".") || strings.Contains(n, "..") {
+		return ""
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '.' || c == '-' || c == '_' || c == ' ') {
+			return ""
+		}
+	}
+	return n
+}
+
+// materializeFiles writes prompt attachments into cwd (collision-safe —
+// never clobbers repo files) and returns the marker line to append to the
+// prompt. Names in the marker are the names actually written.
+func materializeFiles(cwd string, files []promptFile) (string, error) {
+	if len(files) > 8 {
+		return "", fmt.Errorf("too many files (max 8)")
+	}
+	if strings.TrimSpace(cwd) == "" {
+		return "", fmt.Errorf("session has no working directory to receive files")
+	}
+	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+		return "", fmt.Errorf("working directory unavailable: %s", cwd)
+	}
+	var names []string
+	for _, f := range files {
+		name := sanitizeFileName(f.Name)
+		if name == "" {
+			return "", fmt.Errorf("invalid attachment name %q", f.Name)
+		}
+		raw, err := base64.StdEncoding.DecodeString(f.Data)
+		if err != nil {
+			return "", fmt.Errorf("attachment %s: not valid base64", name)
+		}
+		if len(raw) > 20<<20 {
+			return "", fmt.Errorf("attachment %s too large (max 20 MB)", name)
+		}
+		target := filepath.Join(cwd, name)
+		if _, err := os.Stat(target); err == nil {
+			ext := filepath.Ext(name)
+			base := strings.TrimSuffix(name, ext)
+			for i := 1; ; i++ {
+				target = filepath.Join(cwd, fmt.Sprintf("%s-%d%s", base, i, ext))
+				if _, err := os.Stat(target); err != nil {
+					break
+				}
+			}
+		}
+		if err := os.WriteFile(target, raw, 0o600); err != nil {
+			return "", fmt.Errorf("write %s: %w", name, err)
+		}
+		names = append(names, filepath.Base(target))
+	}
+	return "[pidux attachments]: " + strings.Join(names, ", ") +
+		" \u2014 saved in the working directory; read them with your tools.", nil
 }
 
 // validateImages guards the prompt image surface: a small whitelist of
