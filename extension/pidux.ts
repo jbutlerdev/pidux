@@ -81,6 +81,10 @@ export default function (pi: ExtensionAPI) {
   let lastStatus: string | undefined;
   // ext→daemon request/response (cron management): resolve on matching req_id.
   const pending = new Map<string, (v: any) => void>();
+  // component interactions: extension registers a handler per component id;
+  // the daemon relays button presses back as component_action.
+  const compHandlers = new Map<string, (p: { action: string; value: string }) => void>();
+  let curCtx: ExtensionContext | undefined;
 
   const baseUrl = process.env.PIDUX_URL || "http://127.0.0.1:8790";
   const token = readToken();
@@ -118,7 +122,30 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  // Public surface for OTHER pi extensions (loaded in the same process) to
+  // publish declarative UI into the pidux chat. Every node should carry a
+  // `text` fallback so older clients degrade gracefully. See docs/COMPONENTS.md.
+  (globalThis as any).piduxComponents = {
+    setComponent(id: string, tree: unknown, title?: string): boolean {
+      if (!curCtx || !ws || ws.readyState !== WebSocket.OPEN) return false;
+      send({ type: "component", session_id: curCtx.sessionManager.getSessionId(), id, title, tree });
+      return true;
+    },
+    removeComponent(id: string): boolean {
+      if (!curCtx || !ws || ws.readyState !== WebSocket.OPEN) return false;
+      send({ type: "component_remove", session_id: curCtx.sessionManager.getSessionId(), id });
+      return true;
+    },
+    onAction(id: string, fn: (p: { action: string; value: string }) => void): void {
+      compHandlers.set(id, fn);
+    },
+    offAction(id: string): void {
+      compHandlers.delete(id);
+    },
+  };
+
   function register(ctx: ExtensionContext) {
+    curCtx = ctx;
     const sm = ctx.sessionManager;
     send({
       type: "register",
@@ -154,6 +181,17 @@ export default function (pi: ExtensionAPI) {
       if (msg.type === "cron_result" && msg.req_id && pending.has(msg.req_id)) {
         pending.get(msg.req_id)!(msg);
         pending.delete(msg.req_id);
+        return;
+      }
+      if (msg.type === "component_action" && msg.component_id && compHandlers.has(String(msg.component_id))) {
+        try {
+          compHandlers.get(String(msg.component_id))!({
+            action: String(msg.action ?? ""),
+            value: String(msg.value ?? ""),
+          });
+        } catch {
+          /* handler errors are the extension's problem */
+        }
         return;
       }
       if (msg.type === "prompt") {

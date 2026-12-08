@@ -14,6 +14,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -50,6 +52,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusEvent
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.graphics.Color
@@ -57,6 +60,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.pidux.api.AiModel
@@ -65,6 +69,7 @@ import dev.pidux.api.ContextUsage
 import dev.pidux.api.Session
 import dev.pidux.api.SessionStats
 import dev.pidux.api.SlashCommand
+import dev.pidux.api.UIComponent
 import dev.pidux.repo.PiduxRepo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -77,9 +82,12 @@ import kotlinx.coroutines.launch
 import dev.pidux.api.PiduxApi
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonElement
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -282,12 +290,33 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     }
     LaunchedEffect(nearBottom) { if (nearBottom) pendingWhileScrolled = 0 }
 
+    // Declarative UI published for this session: extensions via
+    // setComponent, plus daemon-rendered ones (the cron list). Hydrated on
+    // open, kept live by component/component_remove hub events.
+    var components by remember(sessionId) { mutableStateOf<List<UIComponent>>(emptyList()) }
+    LaunchedEffect(sessionId) {
+        components = runCatching { api.components(sessionId) }.getOrDefault(emptyList())
+    }
+
     // realtime events for this session
     LaunchedEffect(sessionId) {
         PiduxRepo.events.collect { ev ->
             if (ev.serverId != serverId || ev.sessionId != sessionId) return@collect
             // A malformed/unexpected event payload must never kill the screen/app.
             try { when (ev.type) {
+                "component" -> {
+                    // extension- or daemon-published UI tree (docs/COMPONENTS.md)
+                    val o = ev.data ?: return@collect
+                    val c = runCatching {
+                        api.json.decodeFromJsonElement(UIComponent.serializer(), o)
+                    }.getOrNull() ?: return@collect
+                    components = components.filterNot { it.id == c.id } + c
+                }
+                "component_remove" -> {
+                    val cid = (ev.data as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
+                        ?: return@collect
+                    components = components.filterNot { it.id == cid }
+                }
                 "message" -> {
                     val entry = ev.data ?: return@collect
                     val entryId = entry.obj()?.get("id")?.jsonPrimitive?.contentOrNull
@@ -789,6 +818,25 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                     style = MaterialTheme.typography.labelSmall,
                                     color = slashTint(c.source),
                                 )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ── published component trees (extension UI + daemon cron list) ──
+            if (components.isNotEmpty()) {
+                Column(
+                    Modifier.fillMaxWidth().heightIn(max = 300.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    components.forEach { c ->
+                        ComponentCard(c) { action, value ->
+                            scope.launch {
+                                runCatching { api.componentAction(sessionId, c.id, action, value) }
+                                    .onFailure { error = it.message }
                             }
                         }
                     }
@@ -1571,5 +1619,229 @@ private fun builtinFeedback(text: String, data: JsonObject?): String {
             ).joinToString(" · ").ifBlank { "Session stats" }
         }
         else -> "Ran /$name"
+    }
+}
+
+// ── generic component renderer (docs/COMPONENTS.md) ──────────────────────
+//
+// Renders declarative JSON trees published by extensions (or the daemon
+// itself, e.g. the cron list) into the chat. Unknown node types degrade to
+// their `text` fallback, so new vocabulary can ship without an app release.
+
+private fun JsonObject.strField(key: String): String? = this[key]?.jsonPrimitive?.contentOrNull
+
+/** jsonObjectOrNull equivalent kept local — the pinned kotlinx-serialization
+ * in the compose BOM predates the official extension. */
+private val JsonElement?.asObj: JsonObject?
+    get() = this as? JsonObject
+
+@Composable
+private fun ComponentCard(c: UIComponent, onAction: (action: String, value: String) -> Unit) {
+    val root = c.tree.asObj
+    Card(
+        Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            val title = root?.strField("title") ?: c.title
+            if (!title.isNullOrBlank()) {
+                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            }
+            if (root != null) NodeView(root, onAction) else Text(c.id)
+        }
+    }
+}
+
+@Composable
+private fun NodeView(node: JsonObject, onAction: (String, String) -> Unit, depth: Int = 0) {
+    if (depth > 6) return // never follow a published tree too deep
+    val type = node.strField("type")
+    val fallback = node.strField("text")
+    when (type) {
+            "text" -> {
+                val style = node.strField("style")
+                Text(
+                    fallback ?: "",
+                    style = if (style == "title") MaterialTheme.typography.titleMedium
+                            else MaterialTheme.typography.bodyMedium,
+                    color = if (style == "muted") MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.onSurface,
+                    fontFamily = if (style == "mono") FontFamily.Monospace else null,
+                    fontWeight = if (style == "title") FontWeight.SemiBold else null,
+                )
+            }
+            "card" -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                node.strField("title")?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
+                ChildNodes(node, "children", onAction, depth)
+            }
+            "row" -> Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) { ChildNodes(node, "children", onAction, depth) }
+            "list" -> {
+                val ordered = node["ordered"]?.jsonPrimitive?.booleanOrNull == true
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    (node["items"] as? JsonArray)?.forEachIndexed { i, item ->
+                        val o = item.asObj ?: return@forEachIndexed
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (ordered) Text("${i + 1}.", style = MaterialTheme.typography.bodyMedium)
+                            NodeView(o, onAction, depth + 1)
+                        }
+                    }
+                }
+            }
+            "checkbox-list" -> {
+                val items = (node["items"] as? JsonArray)?.mapNotNull { it.asObj } ?: emptyList()
+                val done = items.count { it["done"]?.jsonPrimitive?.booleanOrNull == true }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    items.forEach { item ->
+                        val checked = item["done"]?.jsonPrimitive?.booleanOrNull == true
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Checkbox(
+                                checked = checked, onCheckedChange = null,
+                                modifier = Modifier.scale(0.72f),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    item.strField("label") ?: "",
+                                    textDecoration = if (checked) TextDecoration.LineThrough else null,
+                                )
+                                item.strField("note")?.let {
+                                    Text(it, style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                    if (items.isNotEmpty()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("$done/${items.size}", style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            LinearProgressIndicator(
+                                progress = { done.toFloat() / items.size },
+                                modifier = Modifier.weight(1f).height(6.dp).clip(RoundedCornerShape(3.dp)),
+                            )
+                        }
+                    }
+                }
+            }
+            "progress" -> {
+                val v = node["value"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                val m = node["max"]?.jsonPrimitive?.doubleOrNull ?: 1.0
+                Column {
+                    node.strField("label")?.let { Text(it, style = MaterialTheme.typography.labelMedium) }
+                    LinearProgressIndicator(
+                        progress = { if (m <= 0) 0f else (v / m).toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                    )
+                }
+            }
+            "status-chip" -> {
+                val tone = node.strField("tone") ?: "muted"
+                val bg: Color
+                val fg: Color
+                when (tone) {
+                    "ok" -> { bg = Color(0x332E7D32); fg = Color(0xFF81C784) }
+                    "warn" -> { bg = Color(0x33EF6C00); fg = Color(0xFFFFB74D) }
+                    "error" -> { bg = Color(0x33C62828); fg = Color(0xFFEF5350) }
+                    "info" -> { bg = MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                                fg = MaterialTheme.colorScheme.primary }
+                    else -> { bg = MaterialTheme.colorScheme.surfaceVariant
+                              fg = MaterialTheme.colorScheme.onSurfaceVariant }
+                }
+                Surface(color = bg, contentColor = fg, shape = RoundedCornerShape(999.dp)) {
+                    Text(fallback ?: "", Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            "kv-grid" -> Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                (node["rows"] as? JsonArray)?.forEach { r ->
+                    val a = r as? JsonArray
+                    val k = a?.getOrNull(0)?.jsonPrimitive?.contentOrNull ?: ""
+                    val v = a?.getOrNull(1)?.jsonPrimitive?.contentOrNull ?: ""
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(k, style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.widthIn(max = 150.dp))
+                        Text(v, style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+            "button-row" -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                (node["buttons"] as? JsonArray)?.forEach { b ->
+                    val o = b.asObj ?: return@forEach
+                    OutlinedButton(
+                        onClick = { onAction(o.strField("action") ?: "", o.strField("value") ?: "") },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            o.strField("label") ?: o.strField("action") ?: "",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (o.strField("tone") == "error") MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+            "thread" -> {
+                var open by remember(node.strField("title")) {
+                    mutableStateOf(node["collapsed"]?.jsonPrimitive?.booleanOrNull != true)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { open = !open },
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(if (open) "▾" else "▸", style = MaterialTheme.typography.labelMedium)
+                        Text(node.strField("title") ?: "thread",
+                            style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                    }
+                    if (open) ChildNodes(node, "children", onAction, depth)
+                }
+            }
+            "tabs" -> {
+                val tabs = (node["tabs"] as? JsonArray)?.mapNotNull { it.asObj } ?: emptyList()
+                var sel by remember(node.strField("title")) { mutableStateOf(0) }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        tabs.forEachIndexed { i, t ->
+                            Text(
+                                t.strField("label") ?: "Tab ${i + 1}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (sel == i) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { sel = i }
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                    tabs.getOrNull(sel)?.let { ChildNodes(it, "children", onAction, depth) }
+                }
+            }
+            "divider" -> HorizontalDivider()
+            // forward-compat: unknown types (and trees missing a type) fall
+            // back to whatever text they carry — a node without a renderer
+            // must still say something.
+            else -> if (!fallback.isNullOrBlank()) Text(fallback)
+        }
+}
+
+@Composable
+private fun ChildNodes(node: JsonObject, key: String, onAction: (String, String) -> Unit, depth: Int) {
+    (node[key] as? JsonArray)?.forEach { ch ->
+        ch.asObj?.let { NodeView(it, onAction, depth + 1) }
     }
 }
