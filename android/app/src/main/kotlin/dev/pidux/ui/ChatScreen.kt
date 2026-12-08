@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -151,7 +152,32 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var listening by remember { mutableStateOf(false) }
     var heard by remember { mutableStateOf<String?>(null) }
     var pendingSpeak by remember { mutableStateOf(false) }
+    // user intent while the mic button is "held" — the free-form service
+    // caps each recognition session, so we keep restarting it until the
+    // user taps to stop (this is what Gboard does behind its long-form
+    // stream; our restart loop dodges the cutoff the user hit twice).
+    var dictating by remember { mutableStateOf(false) }
+    var emptyStreak by remember { mutableStateOf(0) }
+    val mainHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     val recognizer = remember { mutableStateOf<android.speech.SpeechRecognizer?>(null) }
+    val dictationIntent: () -> Intent = {
+        Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            // Samsung's recognizer silently returns an EMPTY result array
+            // unless EXTRA_LANGUAGE is set (Google ignores it).
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE,
+                java.util.Locale.getDefault().toLanguageTag())
+            putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            if (android.os.Build.VERSION.SDK_INT >= 23)
+                putExtra("android.speech.extra.PREFER_OFFLINE", true)
+        }
+    }
+    fun resumeDictation() {
+        mainHandler.postDelayed(
+            { if (dictating) recognizer.value?.startListening(dictationIntent()) }, 250)
+    }
     val micPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -177,14 +203,30 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         override fun onEvent(e: Int, b: android.os.Bundle?) {}
                         override fun onError(e: Int) {
                             android.util.Log.d("pidux-mic", "error $e")
-                            listening = false; heard = null
-                            if (e == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
-                                e == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                            ) snackbar = "Didn't catch that"
+                            val transient = e == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
+                                e == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                                e == android.speech.SpeechRecognizer.ERROR_CLIENT ||
+                                e == android.speech.SpeechRecognizer.ERROR_SERVER ||
+                                e == android.speech.SpeechRecognizer.ERROR_NETWORK ||
+                                e == android.speech.SpeechRecognizer.ERROR_RECOGNIZER_BUSY
+                            if (transient) {
+                                // Gboard-style continuation: the free-form
+                                // service caps sessions and throws transient
+                                // errors; keep restarting while the user
+                                // still intends to dictate.
+                                if (dictating && ++emptyStreak < 20) resumeDictation()
+                                else {
+                                    dictating = false; listening = false; heard = null
+                                    snackbar = "Didn't catch that"
+                                }
+                            } else {
+                                dictating = false; listening = false; heard = null
+                            }
                         }
                         override fun onPartialResults(b: android.os.Bundle?) {
                             heard = b?.getStringArrayList(android.speech.RecognizerIntent.EXTRA_RESULTS)
                                 ?.firstOrNull()
+                            if (!heard.isNullOrBlank()) emptyStreak = 0
                         }
                         override fun onResults(b: android.os.Bundle?) {
                             var t = b?.getStringArrayList(android.speech.RecognizerIntent.EXTRA_RESULTS)
@@ -198,28 +240,20 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             }
                             android.util.Log.d("pidux-mic",
                                 "final len=${t.length} keys=${b?.keySet()?.joinToString()}")
-                            if (t.isNotEmpty())
+                            if (t.isNotEmpty()) {
                                 input = if (input.isBlank()) t else "${input.trimEnd()} $t"
-                            else snackbar = "Didn't catch that"
-                            listening = false; heard = null
+                                emptyStreak = 0
+                            }
+                            if (dictating) resumeDictation()
+                            else { listening = false; heard = null }
                         }
                     })
                     recognizer.value = r
                 }
-            val ri = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                    android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                // Samsung's recognizer silently returns an EMPTY result array
-                // unless EXTRA_LANGUAGE is set (Google ignores it).
-                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE,
-                    java.util.Locale.getDefault().toLanguageTag())
-                putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                if (android.os.Build.VERSION.SDK_INT >= 23)
-                    putExtra("android.speech.extra.PREFER_OFFLINE", true)
-            }
             heard = null
-            rec.startListening(ri)
+            dictating = true
+            emptyStreak = 0
+            rec.startListening(dictationIntent())
         }
     }
     // permission dialog accepted → begin dictation immediately
@@ -228,6 +262,25 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     }
     androidx.compose.runtime.DisposableEffect(Unit) {
         onDispose { recognizer.value?.destroy(); recognizer.value = null }
+    }
+
+    // Optional pre-warm (Settings → Voice): synthesize recent assistant
+    // replies ahead of the tap so the speaker is instant. Cached fetches
+    // are no-ops, and the server is the user's own — only when they opt in.
+    val ttsCfgPre by PiduxRepo.tts.collectAsState()
+    LaunchedEffect(messages.size, ttsCfgPre) {
+        if (!ttsCfgPre.usable || !ttsCfgPre.prefetch) return@LaunchedEffect
+        messages.takeLast(10).forEach { m ->
+            if (m.role == "assistant" && m.text.isNotBlank()) {
+                val spoken = Tts.plain(m.text)
+                if (spoken.isNotBlank()) {
+                    val cfg = ttsCfgPre
+                    launch(Dispatchers.IO) {
+                        Tts.fetch(context, cfg, spoken, Tts.key(cfg.url, spoken))
+                    }
+                }
+            }
+        }
     }
     var runningCommand by remember { mutableStateOf<String?>(null) }
     // Images picked in the composer, waiting to ride along with the next
@@ -1065,7 +1118,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 )
                 Spacer(Modifier.width(4.dp))
                 IconButton(onClick = {
-                    if (listening) {
+                    if (dictating || listening) {
+                        dictating = false
                         recognizer.value?.cancel()
                         listening = false; heard = null
                     } else startDictation()
@@ -1403,6 +1457,8 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
     var viewer by remember { mutableStateOf<ImageBitmap?>(null) }
     val decoded = remember { mutableMapOf<String, ImageBitmap>() }
     val user = role == "user"
+    val ttsCfg by PiduxRepo.tts.collectAsState()
+    val spoken = if (!user && !streaming) Tts.plain(textNoMarker) else ""
     // Display options overrides; text foreground adapts to the chosen
     // bubble color so custom colors stay readable.
     val custom = hexOrNull(if (user) pal.userBubble else pal.asstBubble)
@@ -1500,15 +1556,57 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                 if (streaming) {
                     Text("▍", color = MaterialTheme.colorScheme.primary)
                 }
-                if (time.isNotBlank()) {
-                    Text(
-                        time,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                        modifier = Modifier.align(Alignment.End).padding(top = 2.dp),
-                    )
+                // Footer: timestamp left, speaker right (TTS is a voice
+                // affordance for the agent side only).
+                if (time.isNotBlank() || (!user && !streaming && spoken.isNotBlank() && ttsCfg.usable)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            time,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                        )
+                        if (!user && !streaming && spoken.isNotBlank() && ttsCfg.usable) {
+                            SpeakerButton(spoken, ttsCfg, bubContent)
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/** Speaker control in the assistant bubble footer: tap to synthesize
+ *  (or replay from cache), tap again to stop. States come from Tts's
+ *  global busy/playing keys so pre-fetch results light it up instantly. */
+@Composable
+private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val k = Tts.key(cfg.url, spoken)
+    val isPlaying = Tts.playing.value == k
+    val isBusy = Tts.busy.value == k
+    Box(
+        Modifier.size(34.dp).clip(CircleShape)
+            .clickable {
+                if (isPlaying) { Tts.stop(); return@clickable }
+                scope.launch {
+                    Tts.busy.value = k
+                    val f = Tts.fetch(ctx, cfg, spoken, k)
+                    Tts.busy.value = null
+                    if (f != null) Tts.play(k, f)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            isBusy -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp,
+                color = tint)
+            isPlaying -> Icon(Icons.Filled.Stop, "Stop", Modifier.size(18.dp), tint = tint)
+            else -> Icon(Icons.Filled.VolumeUp, "Listen", Modifier.size(18.dp), tint = tint)
         }
     }
 }

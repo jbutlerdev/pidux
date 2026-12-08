@@ -34,6 +34,14 @@ val KEY_COL_ASST_BUBBLE = stringPreferencesKey("col_asst_bubble")
 val KEY_COL_ASST_LINK = stringPreferencesKey("col_asst_link")
 val KEY_COL_CHAT_BG = stringPreferencesKey("col_chat_bg")
 
+// Text-to-speech (Settings → Voice). Off by default; the server/token
+// fields only appear once enabled.
+val KEY_TTS_ENABLED = booleanPreferencesKey("tts_enabled")
+val KEY_TTS_URL = stringPreferencesKey("tts_url")
+val KEY_TTS_TOKEN = stringPreferencesKey("tts_token")
+val KEY_TTS_PREFETCH = booleanPreferencesKey("tts_prefetch")
+val KEY_TTS_VOICE = stringPreferencesKey("tts_voice")
+
 class PiduxApp : Application() {
     override fun onCreate() {
         super.onCreate()

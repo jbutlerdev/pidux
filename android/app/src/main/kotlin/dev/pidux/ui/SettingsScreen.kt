@@ -34,6 +34,11 @@ import dev.pidux.KEY_COL_USER_LINK
 import dev.pidux.KEY_COL_ASST_BUBBLE
 import dev.pidux.KEY_COL_ASST_LINK
 import dev.pidux.KEY_COL_CHAT_BG
+import dev.pidux.KEY_TTS_ENABLED
+import dev.pidux.KEY_TTS_URL
+import dev.pidux.KEY_TTS_TOKEN
+import dev.pidux.KEY_TTS_VOICE
+import dev.pidux.KEY_TTS_PREFETCH
 import dev.pidux.dataStore
 import dev.pidux.api.DaemonUpdateStatus
 import dev.pidux.api.PiduxApi
@@ -287,6 +292,94 @@ fun SettingsScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant) },
                 modifier = Modifier.clickable { onDisplay?.invoke() },
             )
+
+            // ---------------- voice / text-to-speech ----------------
+            val tts by PiduxRepo.tts.collectAsState()
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+            Text("Voice", style = MaterialTheme.typography.titleMedium)
+            ListItem(
+                headlineContent = { Text("Text to speech") },
+                supportingContent = { Text("read assistant replies with your own TTS server") },
+                trailingContent = {
+                    Switch(checked = tts.enabled, onCheckedChange = { v ->
+                        scope.launch { context.dataStore.edit { it[KEY_TTS_ENABLED] = v } }
+                        PiduxRepo.setTts(tts.copy(enabled = v))
+                    })
+                },
+            )
+            if (tts.enabled) {
+                Text(
+                    "OpenAI-style endpoint: pidux POSTs {\"input\": text} and plays the audio " +
+                        "it gets back. Anything self-hosted that answers that shape works.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                OutlinedTextField(
+                    value = tts.url,
+                    onValueChange = { v ->
+                        PiduxRepo.setTts(tts.copy(url = v))
+                        scope.launch { context.dataStore.edit { it[KEY_TTS_URL] = v } }
+                    },
+                    label = { Text("Speech endpoint") },
+                    placeholder = { Text("https://tts.example.com/v1/audio/speech") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = tts.token,
+                    onValueChange = { v ->
+                        PiduxRepo.setTts(tts.copy(token = v))
+                        scope.launch { context.dataStore.edit { it[KEY_TTS_TOKEN] = v } }
+                    },
+                    label = { Text("Token (optional)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = tts.voice,
+                    onValueChange = { v ->
+                        PiduxRepo.setTts(tts.copy(voice = v))
+                        scope.launch { context.dataStore.edit { it[KEY_TTS_VOICE] = v } }
+                    },
+                    label = { Text("Voice (optional)") },
+                    placeholder = { Text("server default — e.g. af_heart") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                ListItem(
+                    headlineContent = { Text("Pre-fetch replies") },
+                    supportingContent = {
+                        Text("synthesize every reply as it arrives, so the speaker is instant — " +
+                            "off if your server bills per request")
+                    },
+                    trailingContent = {
+                        Switch(checked = tts.prefetch, onCheckedChange = { v ->
+                            scope.launch { context.dataStore.edit { it[KEY_TTS_PREFETCH] = v } }
+                            PiduxRepo.setTts(tts.copy(prefetch = v))
+                        })
+                    },
+                )
+                TextButton(onClick = {
+                    scope.launch {
+                        dev.pidux.ui.Tts.busy.value = "test"
+                        val t = "Hello from pidux. Dictation and voice replies, right in the chat."
+                        val k = dev.pidux.ui.Tts.key(tts.url, t)
+                        val f = dev.pidux.ui.Tts.fetch(context, PiduxRepo.tts.value, t, k)
+                        dev.pidux.ui.Tts.busy.value = null
+                        if (f != null) dev.pidux.ui.Tts.play(k, f)
+                        else android.widget.Toast.makeText(context,
+                            "TTS request failed — check the endpoint",
+                            android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("Test voice") }
+            }
 
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
             Text(
