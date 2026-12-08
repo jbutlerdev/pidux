@@ -187,11 +187,20 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                 ?.firstOrNull()
                         }
                         override fun onResults(b: android.os.Bundle?) {
-                            val t = b?.getStringArrayList(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                            var t = b?.getStringArrayList(android.speech.RecognizerIntent.EXTRA_RESULTS)
                                 ?.firstOrNull()?.trim().orEmpty()
-                            android.util.Log.d("pidux-mic", "final len=${t.length}")
+                            if (t.isEmpty()) {
+                                // Samsung's recognizer has been seen to park
+                                // results under oddly-cased keys (EXTRA_results…).
+                                t = b?.keySet()?.firstOrNull { it.contains("result", true) }
+                                    ?.let { b.getStringArrayList(it)?.firstOrNull()?.trim().orEmpty() }
+                                    .orEmpty()
+                            }
+                            android.util.Log.d("pidux-mic",
+                                "final len=${t.length} keys=${b?.keySet()?.joinToString()}")
                             if (t.isNotEmpty())
                                 input = if (input.isBlank()) t else "${input.trimEnd()} $t"
+                            else snackbar = "Didn't catch that"
                             listening = false; heard = null
                         }
                     })
@@ -200,6 +209,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             val ri = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                     android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                // Samsung's recognizer silently returns an EMPTY result array
+                // unless EXTRA_LANGUAGE is set (Google ignores it).
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE,
+                    java.util.Locale.getDefault().toLanguageTag())
                 putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 if (android.os.Build.VERSION.SDK_INT >= 23)
