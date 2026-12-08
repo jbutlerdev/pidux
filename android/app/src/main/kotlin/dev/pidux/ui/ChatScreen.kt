@@ -103,6 +103,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     // is the user asking "what can I do?" — the answer must stay on
     // screen, not flash by as a 5s toast.
     val hints = remember(sessionId) { mutableStateListOf<String>() }
+    // Settings → Display options overrides (null = theme default)
+    val pal by PiduxRepo.chatPalette.collectAsState()
     fun addHint(m: String) {
         if (m.isBlank() || hints.lastOrNull() == m) return
         hints.add(m)
@@ -696,7 +698,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 state = listState,
                 reverseLayout = true,
                 modifier = Modifier.fillMaxSize()
-                    .background(MaterialTheme.colorScheme.surface),
+                    .background(hexOrNull(pal.background) ?: MaterialTheme.colorScheme.surface),
                 contentPadding = PaddingValues(12.dp),
             ) {
                 // declared first = rendered lowest (bottom) in reverseLayout
@@ -717,6 +719,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
                                        time = fmtClock(m.ts),
                                        api = api,
+                                       pal = pal,
                                        markdown = renderMd)
                     }
                 }
@@ -1268,6 +1271,7 @@ private fun splitAttachments(text: String): Pair<List<String>, String> {
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    time: String = "",
                    markdown: Boolean = false,
+                   pal: PiduxRepo.ChatPalette = PiduxRepo.ChatPalette(),
                    api: PiduxApi? = null,
                    entry: kotlinx.serialization.json.JsonElement? = null) {
     val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
@@ -1283,15 +1287,22 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
     var viewer by remember { mutableStateOf<ImageBitmap?>(null) }
     val decoded = remember { mutableMapOf<String, ImageBitmap>() }
     val user = role == "user"
+    // Display options overrides; text foreground adapts to the chosen
+    // bubble color so custom colors stay readable.
+    val custom = hexOrNull(if (user) pal.userBubble else pal.asstBubble)
+    val bubColor = custom
+        ?: (if (user) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.surfaceVariant)
+    val bubContent = custom?.let { contentOn(it) }
+        ?: (if (user) MaterialTheme.colorScheme.onPrimary
+            else MaterialTheme.colorScheme.onSurfaceVariant)
     Row(
         Modifier.fillMaxWidth().padding(vertical = 3.dp),
         horizontalArrangement = if (user) Arrangement.End else Arrangement.Start
     ) {
         Surface(
-            color = if (user) MaterialTheme.colorScheme.primary
-            else MaterialTheme.colorScheme.surfaceVariant,
-            contentColor = if (user) MaterialTheme.colorScheme.onPrimary
-            else MaterialTheme.colorScheme.onSurfaceVariant,
+            color = bubColor,
+            contentColor = bubContent,
             shape = RoundedCornerShape(
                 topStart = 18.dp, topEnd = 18.dp,
                 bottomStart = if (user) 18.dp else 4.dp,
@@ -1313,19 +1324,19 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                     if (markdown && !streaming) {
                         MarkdownText(
                             shown,
-                            color = if (user) MaterialTheme.colorScheme.onPrimary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                            // links on the blue user bubble need a lighter
-                            // tint than the theme primary to stay readable
-                            linkColor = if (user) Color(0xFFA8C7FA)
-                                        else MaterialTheme.colorScheme.primary,
+                            color = bubContent,
+                            // Display options override first; the default user
+                            // bubble link uses a lighter tint than the theme
+                            // primary to stay readable on blue
+                            linkColor = (if (user) hexOrNull(pal.userLink) else hexOrNull(pal.asstLink))
+                                        ?: if (user) Color(0xFFA8C7FA)
+                                           else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(vertical = 2.dp),
                         )
                     } else {
                         SelectableText(
                             shown,
-                            color = if (user) MaterialTheme.colorScheme.onPrimary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = bubContent,
                         )
                     }
                 }

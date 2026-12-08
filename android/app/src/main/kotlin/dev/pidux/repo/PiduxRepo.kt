@@ -226,6 +226,19 @@ object PiduxRepo {
     val notifPolicy: StateFlow<NotifPolicy> = _notifPolicy.asStateFlow()
     fun setNotifPolicy(p: NotifPolicy) { _notifPolicy.value = p }
 
+    /** Chat palette overrides (Settings → Display options). Hex strings
+     *  (#AARRGGBB/#RRGGBB); null = follow the Material theme. */
+    data class ChatPalette(
+        val userBubble: String? = null,
+        val userLink: String? = null,
+        val asstBubble: String? = null,
+        val asstLink: String? = null,
+        val background: String? = null,
+    )
+    private val _chatPalette = MutableStateFlow(ChatPalette())
+    val chatPalette: StateFlow<ChatPalette> = _chatPalette.asStateFlow()
+    fun setChatPalette(p: ChatPalette) { _chatPalette.value = p }
+
     /** Sessions blocked on a ctx.ui dialog (select/confirm/input/editor),
      *  i.e. waiting for someone to answer. */
     private val _needsInput = MutableStateFlow<Set<String>>(emptySet())

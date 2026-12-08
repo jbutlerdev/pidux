@@ -29,6 +29,7 @@ import dev.pidux.ui.ChatScreen
 import dev.pidux.ui.NewSessionScreen
 import dev.pidux.ui.SessionListScreen
 import dev.pidux.ui.SettingsScreen
+import dev.pidux.ui.DisplayScreen
 import dev.pidux.svc.PiduxService
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -113,6 +114,13 @@ class MainActivity : ComponentActivity() {
                         urgInput = prefs[KEY_URG_INPUT] ?: 2,
                         urgError = prefs[KEY_URG_ERROR] ?: 2,
                     ))
+                    PiduxRepo.setChatPalette(PiduxRepo.ChatPalette(
+                        userBubble = prefs[KEY_COL_USER_BUBBLE],
+                        userLink = prefs[KEY_COL_USER_LINK],
+                        asstBubble = prefs[KEY_COL_ASST_BUBBLE],
+                        asstLink = prefs[KEY_COL_ASST_LINK],
+                        background = prefs[KEY_COL_CHAT_BG],
+                    ))
                     configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")
                     if (configured == true) startService(Intent(this@MainActivity, PiduxService::class.java))
@@ -189,7 +197,11 @@ class MainActivity : ComponentActivity() {
                                         persistServers(this@MainActivity, servers)
                                         PiduxRepo.configure(servers)
                                     }
-                                }, onBack = { nav.popBackStack() })
+                                }, onBack = { nav.popBackStack() },
+                                   onDisplay = { nav.navigate("display") })
+                            }
+                            composable("display") {
+                                DisplayScreen(onBack = { nav.popBackStack() })
                             }
                         }
                     }
