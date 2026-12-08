@@ -68,7 +68,12 @@ private fun linkifyBare(sp: Spannable, color: Int) {
         val s = m.start()
         val e = m.end()
         if (covered[s]) continue
-        if (sp.getSpans(s, e, android.text.style.TypefaceSpan::class.java).isNotEmpty()) continue
+        // leave code alone (Markwon marks code with CodeSpan/CodeBlockSpan,
+        // not TypefaceSpan — confirmed on-device via logcat)
+        if (sp.getSpans(s, e, Any::class.java).any {
+                it is android.text.style.TypefaceSpan ||
+                    it.javaClass.simpleName.contains("Code", ignoreCase = true)
+            }) continue
         var url = m.group() ?: continue
         if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
         sp.setSpan(URLSpan(url), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -130,7 +135,11 @@ fun MarkdownText(
                         // snap to the last char — don't let them click
                         if (x > l.getLineRight(line)) return null
                         val off = l.getOffsetForHorizontal(line, x.toFloat())
-                        val spans = (text as? Spannable)
+                        // getText(), not `text`: inside TextView.apply{} the
+                        // composable's `text: String` parameter SHADOWS the
+                        // TextView property — the cast then always failed and
+                        // no link was ever hittable (found on-device).
+                        val spans = (getText() as? Spannable)
                             ?.getSpans(off, off, URLSpan::class.java) ?: return null
                         return spans.firstOrNull()?.url
                     }
@@ -138,6 +147,7 @@ fun MarkdownText(
                         val u = pending ?: return false
                         pending = null
                         runCatching { uriHandler.openUri(u) }
+                            .onFailure { android.util.Log.w("pidux-link", "open failed", it) }
                         return true
                     }
                 }
@@ -161,7 +171,10 @@ fun MarkdownText(
                 val rendered = markwon.toMarkdown(text) as? Spannable
                 if (rendered != null) {
                     linkifyBare(rendered, linkColor.toArgb())
-                    tv.text = rendered
+                    // SPANNABLE, not the default (which can hand back a plain
+                    // String copy — then the tap detector finds no URLSpans
+                    // ever; confirmed on-device: text=String)
+                    tv.setText(rendered, android.widget.TextView.BufferType.SPANNABLE)
                 } else {
                     markwon.setMarkdown(tv, text)
                 }
