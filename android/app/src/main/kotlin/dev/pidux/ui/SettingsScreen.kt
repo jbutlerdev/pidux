@@ -29,6 +29,11 @@ import dev.pidux.KEY_NOTIF_ERROR
 import dev.pidux.KEY_URG_DONE
 import dev.pidux.KEY_URG_INPUT
 import dev.pidux.KEY_URG_ERROR
+import dev.pidux.KEY_COL_USER_BUBBLE
+import dev.pidux.KEY_COL_USER_LINK
+import dev.pidux.KEY_COL_ASST_BUBBLE
+import dev.pidux.KEY_COL_ASST_LINK
+import dev.pidux.KEY_COL_CHAT_BG
 import dev.pidux.dataStore
 import dev.pidux.api.DaemonUpdateStatus
 import dev.pidux.api.PiduxApi
@@ -43,6 +48,7 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     onSave: (servers: List<ServerConfig>) -> Unit,
     onBack: (() -> Unit)? = null,
+    onDisplay: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -273,6 +279,15 @@ fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
 
             // ---------------- notifications ----------------
+            Text("Display", style = MaterialTheme.typography.titleMedium)
+            ListItem(
+                headlineContent = { Text("Display options") },
+                supportingContent = { Text("message bubbles, links and background colors") },
+                trailingContent = { Text("›", style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                modifier = Modifier.clickable { onDisplay?.invoke() },
+            )
+
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
             Text(
                 "Delivered while pidux holds its connection (app backgrounded is fine). " +
@@ -566,4 +581,170 @@ private fun NotifEventRow(
             )
         }
     }
+}
+
+// ── Display options: chat palette overrides ──────────────────────────────
+//
+// Colors are stored as hex strings in DataStore (absent = follow the
+// Material theme) and mirrored into PiduxRepo.chatPalette so every open
+// surface recomposes immediately after an edit.
+
+private data class ColorItem(
+    val label: String,
+    val sub: String,
+    val get: (PiduxRepo.ChatPalette) -> String?,
+)
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+fun DisplayScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pal by PiduxRepo.chatPalette.collectAsState()
+    var editing by remember { mutableStateOf<ColorItem?>(null) }
+    val items = listOf(
+        ColorItem("User message bubble", "your side of the conversation") { it.userBubble },
+        ColorItem("User link", "links inside your messages") { it.userLink },
+        ColorItem("Assistant bubble", "agent side of the conversation") { it.asstBubble },
+        ColorItem("Assistant link", "links and hrefs in replies") { it.asstLink },
+        ColorItem("Chat background", "behind the message list") { it.background },
+    )
+    Scaffold(
+        topBar = {
+            TopAppBar(title = { Text("Display options") }, navigationIcon = {
+                IconButton(onClick = onBack) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back")
+                }
+            })
+        },
+    ) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).padding(24.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "Overrides apply to the chat screen. Leave a color unset to follow the theme.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            items.forEach { item ->
+                val c = hexOrNull(item.get(pal))
+                ListItem(
+                    leadingContent = {
+                        Surface(
+                            Modifier.size(26.dp),
+                            shape = androidx.compose.foundation.shape.CircleShape,
+                            color = c ?: MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (c == null) null
+                                     else androidx.compose.foundation.BorderStroke(
+                                         1.dp, MaterialTheme.colorScheme.outline),
+                        ) {}
+                    },
+                    headlineContent = { Text(item.label) },
+                    supportingContent = {
+                        Text(item.sub + " · " + (item.get(pal)?.uppercase() ?: "theme default"))
+                    },
+                    modifier = Modifier.clickable { editing = item },
+                )
+            }
+        }
+    }
+    editing?.let { item ->
+        ColorPickerDialog(
+            label = item.label,
+            initial = item.get(pal),
+            onDismiss = { editing = null },
+            onApply = { hex ->
+                editing = null
+                scope.launch {
+                    context.dataStore.edit { p ->
+                        when (item.label) {
+                            "User message bubble" -> if (hex == null) p.remove(KEY_COL_USER_BUBBLE) else p[KEY_COL_USER_BUBBLE] = hex
+                            "User link" -> if (hex == null) p.remove(KEY_COL_USER_LINK) else p[KEY_COL_USER_LINK] = hex
+                            "Assistant bubble" -> if (hex == null) p.remove(KEY_COL_ASST_BUBBLE) else p[KEY_COL_ASST_BUBBLE] = hex
+                            "Assistant link" -> if (hex == null) p.remove(KEY_COL_ASST_LINK) else p[KEY_COL_ASST_LINK] = hex
+                            else -> if (hex == null) p.remove(KEY_COL_CHAT_BG) else p[KEY_COL_CHAT_BG] = hex
+                        }
+                    }
+                    PiduxRepo.setChatPalette(when (item.label) {
+                        "User message bubble" -> pal.copy(userBubble = hex)
+                        "User link" -> pal.copy(userLink = hex)
+                        "Assistant bubble" -> pal.copy(asstBubble = hex)
+                        "Assistant link" -> pal.copy(asstLink = hex)
+                        else -> pal.copy(background = hex)
+                    })
+                }
+            },
+        )
+    }
+}
+
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@Composable
+private fun ColorPickerDialog(
+    label: String,
+    initial: String?,
+    onDismiss: () -> Unit,
+    onApply: (String?) -> Unit,
+) {
+    var hex by remember { mutableStateOf(initial ?: "") }
+    val parsed = hexOrNull(hex)
+    val presets = listOf(
+        "#FF6750A4", "#FF4285F4", "#FF1A73E8", "#FF0B8043", "#FFEA4335", "#FFFBBC04",
+        "#FF202124", "#FF282C36", "#FF1E1E2E", "#FF263238", "#FF37474F", "#FF455A64",
+        "#FFFAFAFA", "#FFFFFFFF", "#FF000000", "#FF121212",
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(label) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    presets.forEach { p ->
+                        val c = hexOrNull(p) ?: Color.Transparent
+                        Surface(
+                            Modifier.size(30.dp).clickable { hex = p },
+                            shape = androidx.compose.foundation.shape.CircleShape,
+                            color = c,
+                            border = androidx.compose.foundation.BorderStroke(
+                                if (hex.equals(p, ignoreCase = true)) 3.dp else 1.dp,
+                                MaterialTheme.colorScheme.outline),
+                        ) {}
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        Modifier.size(34.dp),
+                        shape = androidx.compose.foundation.shape.CircleShape,
+                        color = parsed ?: MaterialTheme.colorScheme.surfaceVariant,
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp, MaterialTheme.colorScheme.outline),
+                    ) {}
+                    OutlinedTextField(
+                        value = hex, onValueChange = { hex = it.trim() }, singleLine = true,
+                        label = { Text("hex — #RRGGBB or #AARRGGBB") },
+                        isError = hex.isNotEmpty() && parsed == null,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onApply(hex.ifEmpty { null }) },
+                enabled = hex.isEmpty() || parsed != null,
+            ) { Text("Apply") }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(onClick = { onApply(null) }) { Text("Reset") }
+            }
+        },
+    )
 }

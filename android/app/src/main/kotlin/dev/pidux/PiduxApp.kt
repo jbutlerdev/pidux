@@ -26,6 +26,14 @@ val KEY_URG_DONE = intPreferencesKey("urg_done")       // 0 silent 1 normal 2 ur
 val KEY_URG_INPUT = intPreferencesKey("urg_input")
 val KEY_URG_ERROR = intPreferencesKey("urg_error")
 
+// chat palette overrides (Display options): hex strings (#RRGGBB),
+// absent/null = follow the Material theme
+val KEY_COL_USER_BUBBLE = stringPreferencesKey("col_user_bubble")
+val KEY_COL_USER_LINK = stringPreferencesKey("col_user_link")
+val KEY_COL_ASST_BUBBLE = stringPreferencesKey("col_asst_bubble")
+val KEY_COL_ASST_LINK = stringPreferencesKey("col_asst_link")
+val KEY_COL_CHAT_BG = stringPreferencesKey("col_chat_bg")
+
 class PiduxApp : Application() {
     override fun onCreate() {
         super.onCreate()
