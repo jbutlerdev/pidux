@@ -19,7 +19,6 @@ import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
 import io.noties.markwon.core.CorePlugin
 import io.noties.markwon.core.MarkwonTheme
-import io.noties.markwon.ext.tables.TablePlugin
 
 /** Plain text that can be selected (native handles + copy menu), like a TextView. */
 @Composable
@@ -95,16 +94,14 @@ fun MarkdownText(
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
-    // Markwon with the official tables extension — no hand-rolled parsing.
-    // Links: CorePlugin emits URLSpans, but a selectable TextView routes
-    // touches to the selection system, so spans never activate on their
-    // own; a single-tap detector opens the URL under the finger while
-    // drags still select text normally (LinkMovementMethod would trade
-    // one for the other). Link color comes from the Material primary.
+    // Markwon for everything EXCEPT tables: the official TablePlugin draws
+    // whole rows as ReplacementSpans whose cached cell layouts are measured
+    // at one width and drawn at another inside width-capped bubbles, which
+    // overlaps wrapped rows. Tables render as real Compose layouts instead
+    // (ui/Tables.kt).
     val markwon = remember(context, linkColor) {
         Markwon.builder(context)
             .usePlugin(CorePlugin.create())
-            .usePlugin(TablePlugin.create(context))
             .usePlugin(object : AbstractMarkwonPlugin() {
                 override fun configureTheme(builder: MarkwonTheme.Builder) {
                     builder.linkColor(linkColor.toArgb())

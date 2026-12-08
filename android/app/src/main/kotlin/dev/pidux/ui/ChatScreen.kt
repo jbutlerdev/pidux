@@ -1322,17 +1322,18 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                 }
                 if (shown.isNotBlank()) {
                     if (markdown && !streaming) {
-                        MarkdownText(
-                            shown,
-                            color = bubContent,
-                            // Display options override first; the default user
-                            // bubble link uses a lighter tint than the theme
-                            // primary to stay readable on blue
-                            linkColor = (if (user) hexOrNull(pal.userLink) else hexOrNull(pal.asstLink))
-                                        ?: if (user) Color(0xFFA8C7FA)
-                                           else MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(vertical = 2.dp),
-                        )
+                        Column(Modifier.padding(vertical = 2.dp)) {
+                            MessageContent(
+                                shown,
+                                color = bubContent,
+                                // Display options override first; the default user
+                                // bubble link uses a lighter tint than the theme
+                                // primary to stay readable on blue
+                                linkColor = (if (user) hexOrNull(pal.userLink) else hexOrNull(pal.asstLink))
+                                            ?: if (user) Color(0xFFA8C7FA)
+                                               else MaterialTheme.colorScheme.primary,
+                            )
+                        }
                     } else {
                         SelectableText(
                             shown,
