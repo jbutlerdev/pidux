@@ -717,7 +717,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
                                        time = fmtClock(m.ts),
                                        api = api,
-                                       markdown = renderMd && m.role == "assistant")
+                                       markdown = renderMd)
                     }
                 }
                 if (loadingOlder) item { CenterHint("Loading older…") }
@@ -1315,6 +1315,10 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                             shown,
                             color = if (user) MaterialTheme.colorScheme.onPrimary
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
+                            // links on the blue user bubble need a lighter
+                            // tint than the theme primary to stay readable
+                            linkColor = if (user) Color(0xFFA8C7FA)
+                                        else MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(vertical = 2.dp),
                         )
                     } else {
