@@ -46,6 +46,31 @@ CREATE TABLE IF NOT EXISTS files (
   path   TEXT PRIMARY KEY,
   offset INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS cron_jobs (
+  id          TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  prompt      TEXT NOT NULL,
+  spec        TEXT NOT NULL,              -- schedule syntax (see cron pkg)
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  one_shot    INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  next_run_at TEXT,                       -- RFC3339 UTC, null when disabled
+  last_run_at TEXT,
+  last_status TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cron_jobs_session ON cron_jobs(session_id);
+CREATE INDEX IF NOT EXISTS idx_cron_jobs_due ON cron_jobs(enabled, next_run_at);
+
+CREATE TABLE IF NOT EXISTS cron_runs (
+  id       INTEGER PRIMARY KEY AUTOINCREMENT,
+  job_id   TEXT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
+  fired_at TEXT NOT NULL,
+  status   TEXT NOT NULL,                 -- started|ok|error|skipped
+  detail   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id);
 `
 
 type Session struct {

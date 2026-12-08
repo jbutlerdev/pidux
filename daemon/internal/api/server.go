@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/jbutlerdev/pidux/daemon/internal/config"
+	"github.com/jbutlerdev/pidux/daemon/internal/cron"
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
 	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
@@ -36,6 +38,7 @@ type Server struct {
 	hosted *hosted.Manager
 	web    fs.FS
 	nameg  *namegen.Generator
+	cron   *cron.Store
 
 	extUpgrader websocket.Upgrader
 
@@ -81,8 +84,8 @@ func isBuiltinCommand(name string) bool {
 	return false
 }
 
-func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, web fs.FS) *Server {
-	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, web: web,
+func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, cs *cron.Store, web fs.FS) *Server {
+	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, cron: cs, web: web,
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
 }
@@ -111,6 +114,13 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/model", s.auth(s.handleSetModel))
 	mux.Handle("POST /api/sessions/{id}/ui", s.auth(s.handleUIResponse))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
+	mux.Handle("GET /api/sessions/{id}/cron", s.auth(s.handleCronList))
+	mux.Handle("POST /api/sessions/{id}/cron", s.auth(s.handleCronCreate))
+	mux.Handle("GET /api/cron/jobs", s.auth(s.handleCronListAll))
+	mux.Handle("POST /api/cron/jobs/{id}/run", s.auth(s.handleCronRun))
+	mux.Handle("POST /api/cron/jobs/{id}/enable", s.auth(s.handleCronEnable))
+	mux.Handle("DELETE /api/cron/jobs/{id}", s.auth(s.handleCronDelete))
+	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
 	mux.Handle("POST /api/sessions/{id}/archive", s.auth(s.handleArchive))
 	mux.Handle("POST /api/sessions/archive", s.auth(s.handleBulkArchive))
@@ -380,25 +390,40 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Text = strings.TrimSpace(req.Text) + "\n\n" + marker
 	}
+	disposition, code, err := s.deliverPrompt(id, sess, req.Text, req.DeliverAs, "remote", req.Images)
+	if err != nil {
+		writeErr(w, code, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "disposition": disposition})
+}
+
+// deliverPrompt routes a plain (non-builtin) prompt to a session by mode —
+// hosted (live child), attached (extension WS), or dead-hosted (resume then
+// prompt) — and broadcasts the user_prompt event. It is the single fire
+// path shared by the HTTP prompt route and the cron scheduler, so a
+// scheduled check-in is indistinguishable from a user message. source tags
+// the event ("remote", "cron", …). Returns disposition and an http status
+// code so the HTTP layer surfaces the right error.
+func (s *Server) deliverPrompt(id string, sess *db.Session, text, deliverAs, source string,
+	images []hosted.ImageContent) (disposition string, httpStatus int, err error) {
 	switch {
 	case s.hosted.IsHosted(id):
-		resp, err := s.hosted.Prompt(id, req.Text, req.DeliverAs, req.Images...)
+		resp, err := s.hosted.Prompt(id, text, deliverAs, images...)
 		if err != nil {
-			writeErr(w, 502, err.Error())
-			return
+			return "", 502, err
 		}
 		disposition = hosted.Disposition(resp)
 	case s.hub.HasExt(id):
-		cmd := map[string]any{"type": "prompt", "text": req.Text}
-		if req.DeliverAs != "" {
-			cmd["deliverAs"] = req.DeliverAs
+		cmd := map[string]any{"type": "prompt", "text": text}
+		if deliverAs != "" {
+			cmd["deliverAs"] = deliverAs
 		}
-		if len(req.Images) > 0 {
-			cmd["images"] = req.Images
+		if len(images) > 0 {
+			cmd["images"] = images
 		}
 		if err := s.hub.SendToExt(id, cmd); err != nil {
-			writeErr(w, 502, err.Error())
-			return
+			return "", 502, err
 		}
 		s.db.SetSessionStatus(id, "running")
 		s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
@@ -407,29 +432,46 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 		// pkill) comes back on the next prompt: pi reloads the persisted
 		// session jsonl when re-spawned with the same --session-id, so the
 		// conversation continues where it left off.
-		if sess.Mode != "hosted" {
-			writeErr(w, 409, "session is not live (no hosted process or attached pi extension)")
-			return
+		if sess == nil || sess.Mode != "hosted" {
+			return "", 409, errors.New("session is not live (no hosted process or attached pi extension)")
 		}
 		if err := s.hosted.Resume(id); err != nil {
-			writeErr(w, 409, "resume failed: "+err.Error())
-			return
+			return "", 409, errors.New("resume failed: " + err.Error())
 		}
 		if err := s.hosted.WaitReady(id, 20*time.Second); err != nil {
-			writeErr(w, 502, err.Error())
-			return
+			return "", 502, err
 		}
-		if _, err := s.hosted.Prompt(id, req.Text, req.DeliverAs, req.Images...); err != nil {
-			writeErr(w, 502, err.Error())
-			return
+		if _, err := s.hosted.Prompt(id, text, deliverAs, images...); err != nil {
+			return "", 502, err
 		}
 	}
-	evData := map[string]string{"text": req.Text, "source": "remote"}
+	evData := map[string]string{"text": text, "source": source}
 	if disposition != "" {
 		evData["disposition"] = disposition
 	}
 	s.hub.Broadcast(hub.NewEvent("user_prompt", id, evData))
-	writeJSON(w, 200, map[string]any{"ok": true, "disposition": disposition})
+	return disposition, 0, nil
+}
+
+// FirePrompt implements cron.Firer — the scheduler injects a due job's
+// prompt through the exact path a remote prompt takes. followUp delivery so
+// a fire landing on a busy (not idle) session queues rather than errors.
+func (s *Server) FirePrompt(ctx context.Context, sessionID, prompt string) (string, error) {
+	sess, _ := s.db.GetSession(sessionID)
+	disp, _, err := s.deliverPrompt(sessionID, sess, prompt, "followUp", "cron", nil)
+	if ctx.Err() != nil {
+		return disp, ctx.Err()
+	}
+	return disp, err
+}
+
+// CronStatus is the scheduler's skip-if-running probe.
+func (s *Server) CronStatus(sessionID string) string {
+	sess, _ := s.db.GetSession(sessionID)
+	if sess == nil {
+		return "closed"
+	}
+	return sess.Status
 }
 
 // promptFile is a base64 file attachment on a prompt (arbitrary files,
@@ -1115,6 +1157,9 @@ type extMsg struct {
 	Commands    json.RawMessage `json:"commands"`
 	Context     json.RawMessage `json:"context"`
 	Payload     json.RawMessage `json:"payload"`
+	Action      string          `json:"action"`
+	Spec        string          `json:"spec"`
+	Enabled     bool            `json:"enabled"`
 }
 
 func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
@@ -1219,6 +1264,13 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 			// free-form and may carry {"error": "…"} for user-facing failures
 			if m.ReqID != "" {
 				s.hub.DeliverExt(m.SessionID, m.ReqID, m.Payload)
+			}
+
+		case "cron":
+			// a hosted child's /cron command manages schedules over the WS it
+			// already has (no HTTP token needed in the child).
+			if m.SessionID != "" {
+				s.handleExtCron(conn, m)
 			}
 
 		case "notify":
