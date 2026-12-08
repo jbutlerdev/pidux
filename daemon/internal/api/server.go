@@ -24,6 +24,7 @@ import (
 	"github.com/jbutlerdev/pidux/daemon/internal/config"
 	"github.com/jbutlerdev/pidux/daemon/internal/cron"
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/goals"
 	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
@@ -54,6 +55,9 @@ type Server struct {
 	// latest published UI component trees per session (feature: generic
 	// extension components). Daemon-rendered cron list also lives here.
 	comps *components.Store
+
+	// per-session goal checklists (rendered as the pidux:goal component)
+	goals *goals.Store
 }
 
 type promptStamp struct {
@@ -92,6 +96,7 @@ func isBuiltinCommand(name string) bool {
 func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, cs *cron.Store, web fs.FS) *Server {
 	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, cron: cs, web: web,
 		comps:       components.NewStore(),
+		goals:       goals.NewStore(d),
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
 }
@@ -129,6 +134,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))
 	mux.Handle("GET /api/sessions/{id}/components", s.auth(s.handleComponents))
 	mux.Handle("POST /api/sessions/{id}/component_action", s.auth(s.handleComponentAction))
+	mux.Handle("GET /api/sessions/{id}/goals", s.auth(s.handleGoals))
+	mux.Handle("POST /api/sessions/{id}/goals", s.auth(s.handleGoalAdd))
+	mux.Handle("POST /api/sessions/{id}/goals/toggle", s.auth(s.handleGoalToggle))
+	mux.Handle("POST /api/sessions/{id}/goals/remove", s.auth(s.handleGoalRemove))
+	mux.Handle("POST /api/sessions/{id}/goals/clear", s.auth(s.handleGoalClear))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
 	mux.Handle("POST /api/sessions/{id}/archive", s.auth(s.handleArchive))
 	mux.Handle("POST /api/sessions/archive", s.auth(s.handleBulkArchive))
@@ -269,6 +279,12 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	s.tails.Unwatch(id)
 	s.comps.DropSession(id)
 	if purge {
+		// scheduled jobs and goals are per-session operational state — they
+		// go with the session (runs included; delete explicitly rather than
+		// relying on the FK pragma).
+		s.db.Exec(`DELETE FROM cron_runs WHERE job_id IN (SELECT id FROM cron_jobs WHERE session_id=?)`, id)
+		s.db.Exec(`DELETE FROM cron_jobs WHERE session_id=?`, id)
+		s.db.Exec(`DELETE FROM goals WHERE session_id=?`, id)
 		// Best-effort: image blobs go with the session they belong to.
 		if sid := ingest.SanitizeComponent(id); sid != "" && s.cfg.AttachmentsDir != "" {
 			_ = os.RemoveAll(filepath.Join(s.cfg.AttachmentsDir, sid))
@@ -1173,6 +1189,7 @@ type extMsg struct {
 	Title       string          `json:"title"`
 	Tree        json.RawMessage `json:"tree"`
 	Value       string          `json:"value"`
+	Note        string          `json:"note"`
 }
 
 func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
@@ -1284,6 +1301,12 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 			// already has (no HTTP token needed in the child).
 			if m.SessionID != "" {
 				s.handleExtCron(conn, m)
+			}
+
+		case "goal":
+			// attached session's /goal command (hosted children use REST).
+			if m.SessionID != "" {
+				s.handleExtGoal(conn, m)
 			}
 
 		case "component":

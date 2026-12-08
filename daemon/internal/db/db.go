@@ -71,6 +71,16 @@ CREATE TABLE IF NOT EXISTS cron_runs (
   detail   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id);
+
+CREATE TABLE IF NOT EXISTS goals (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  text       TEXT NOT NULL,
+  done       INTEGER NOT NULL DEFAULT 0,
+  note       TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goals_session ON goals(session_id, id);
 `
 
 type Session struct {
@@ -86,7 +96,7 @@ type Session struct {
 	CreatedAt    string  `json:"created_at"`
 	LastActiveAt string  `json:"last_active_at"`
 	MessageCount int64   `json:"message_count"`
-	Archived   bool    `json:"archived"`
+	Archived     bool    `json:"archived"`
 }
 
 type Message struct {

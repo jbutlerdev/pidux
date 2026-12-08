@@ -46,7 +46,11 @@ button-row/thread/tabs/divider) with `text`-fallback degradation for unknown
 types. Buttons round-trip through `POST /api/sessions/{id}/component_action`
 → daemon-owned (`pidux:`) handled in-daemon (cron run/pause/remove),
 extension-owned relayed back over the ext WS. The daemon-rendered cron list
-is consumer #1; the `/goal` checklist is consumer #2 (item 1).
+is consumer #1. Consumer #2 shipped with it: **`/goal`** — a durable
+per-session checklist (`goals` table) with add/done/rm/clear from the pi
+TUI (attached via the ext WS, hosted children via REST) and a checkbox card
+with progress + tap-to-toggle/remove in the app — the goal extension from
+the original design notes below, realized as schema's second consumer.
 
 Original design notes:
 

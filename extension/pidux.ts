@@ -73,6 +73,93 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // goalCall routes /goal traffic: attached sessions ride the extension WS
+  // (wsRequest); hosted children — which never open the WS — call the
+  // daemon REST API with the same-user token. Both talk to the same store.
+  async function goalCall(ctx: ExtensionContext, extra: Record<string, unknown>): Promise<any> {
+    if (process.env.PIDUX_HOSTED === "1") return goalRest(ctx, extra);
+    return wsRequest(ctx, "goal", extra);
+  }
+
+  async function goalRest(ctx: ExtensionContext, extra: Record<string, unknown>): Promise<any> {
+    const base = (process.env.PIDUX_URL || "http://127.0.0.1:8790").replace(/\/+$/, "");
+    const sid = ctx.sessionManager.getSessionId();
+    const tok = readToken();
+    const action = String(extra.action ?? "");
+    let method = "GET";
+    let path = "/goals";
+    let body: Record<string, unknown> | undefined;
+    switch (action) {
+      case "add": method = "POST"; body = { text: String(extra.text ?? "") }; break;
+      case "toggle": method = "POST"; path = "/goals/toggle"; body = { id: Number(extra.value) }; break;
+      case "rm": method = "POST"; path = "/goals/remove"; body = { id: Number(extra.value) }; break;
+      case "clear": method = "POST"; path = "/goals/clear"; body = {}; break;
+    }
+    const f = (globalThis as any).fetch;
+    if (!f) return { error: "fetch unavailable in this pi runtime" };
+    try {
+      const r = await f(base + "/api/sessions/" + encodeURIComponent(sid) + path, {
+        method,
+        headers: { "content-type": "application/json", authorization: "Bearer " + (tok ?? "") },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const j: any = await r.json().catch(() => ({}));
+      if (!r.ok) return { error: j?.error || `http ${r.status}` };
+      // normalize the add response to the WS shape ({goal}) so the command
+      // handler reads one shape regardless of transport
+      return action === "add" ? { goal: j } : j;
+    } catch (e: any) {
+      return { error: e?.message ?? String(e) };
+    }
+  }
+
+  // /goal — the session's live checklist, rendered as a component card in
+  // the pidux app (consumer #2 of docs/COMPONENTS.md). State lives in the
+  // daemon (sqlite), so it survives restarts and both the app (checkbox
+  // buttons) and this command drive the same list. Works in attached AND
+  // hosted sessions: attached rides the extension WS, hosted children call
+  // the daemon REST directly (same-user token discovery).
+  //   /goal add <text> | list | done <n> | rm <n> | clear
+  pi.registerCommand("goal", {
+    description: "Track this session's goals (live checklist in the pidux app)",
+    handler: async (args, ctx) => {
+      const say = (m: string, kind: "info" | "error" = "info") => ctx.ui.notify(m, kind);
+      const rest = String(args ?? "").trim();
+      const [action, ...tail] = rest.length ? rest.split(/\s+/) : ["list"];
+      const argStr = tail.join(" ").trim();
+      try {
+        if (action === "add") {
+          if (!argStr) return say("usage: /goal add <text>", "error");
+          const r = await goalCall(ctx, { action: "add", text: argStr });
+          say(r.error ? `goal: ${r.error}` : `goal: added "${r.goal.text}"`, r.error ? "error" : "info");
+        } else if (action === "list") {
+          const r = await goalCall(ctx, { action: "list" });
+          if (r.error) return say(`goal: ${r.error}`, "error");
+          const gs: any[] = r.goals || [];
+          if (!gs.length) return say("goal: nothing tracked yet — /goal add <text>");
+          say(`goals:\n${gs.map((g, i) => `${i + 1}. ${g.done ? "\u2611" : "\u2610"} ${g.text}${g.note ? ` (${g.note})` : ""}`).join("\n")}`);
+        } else if (action === "done" || action === "toggle" || action === "rm") {
+          const n = parseInt(argStr, 10);
+          if (!n) return say(`usage: /goal ${action} <n>  (see /goal list)`, "error");
+          const ls = await goalCall(ctx, { action: "list" });
+          const g = (ls.goals || [])[n - 1];
+          if (!g) return say(`goal: no entry #${n}`, "error");
+          const r = await goalCall(ctx, { action: action === "done" ? "toggle" : action, value: String(g.id) });
+          say(r.error ? `goal: ${r.error}`
+            : `goal: ${action === "rm" ? "removed" : g.done ? "reopened" : "done"} "${g.text}"`,
+            r.error ? "error" : "info");
+        } else if (action === "clear") {
+          const r = await goalCall(ctx, { action: "clear" });
+          say(r.error ? `goal: ${r.error}` : `goal: cleared (${r.removed} entries)`, r.error ? "error" : "info");
+        } else {
+          say("usage: /goal add <text>  ·  list  ·  done <n>  ·  rm <n>  ·  clear", "error");
+        }
+      } catch (err: any) {
+        say(`goal: ${err?.message ?? err}`, "error");
+      }
+    },
+  });
+
   if (process.env.PIDUX_HOSTED === "1") return; // daemon-owned child process
 
   let ws: WebSocket | undefined;
@@ -100,26 +187,29 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  // cronRequest drives schedule management over the ext WS so a hosted/attached
-  // session's /cron command talks to the daemon without the child holding an
-  // HTTP token. Resolves on the matching cron_result (or rejects on timeout).
-  function cronRequest(ctx: ExtensionContext, extra: Record<string, unknown>): Promise<any> {
+  // ext→daemon request/response over the extension WS: send {type, req_id,
+  // ...} and resolve when the matching `${type}_result` arrives.
+  function wsRequest(ctx: ExtensionContext, type: string, extra: Record<string, unknown>): Promise<any> {
     return new Promise<any>((resolve, reject) => {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         reject(new Error("pidux daemon not connected"));
         return;
       }
-      const req_id = "cron_" + Math.random().toString(36).slice(2);
+      const req_id = type + "_" + Math.random().toString(36).slice(2);
       const timer = setTimeout(() => {
         pending.delete(req_id);
-        reject(new Error("cron request timed out"));
+        reject(new Error(type + " request timed out"));
       }, 8000);
       pending.set(req_id, (v: any) => {
         clearTimeout(timer);
         resolve(v);
       });
-      send({ type: "cron", req_id, session_id: ctx.sessionManager.getSessionId(), ...extra });
+      send({ type, req_id, session_id: ctx.sessionManager.getSessionId(), ...extra });
     });
+  }
+
+  function cronRequest(ctx: ExtensionContext, extra: Record<string, unknown>): Promise<any> {
+    return wsRequest(ctx, "cron", extra);
   }
 
   // Public surface for OTHER pi extensions (loaded in the same process) to
@@ -178,7 +268,7 @@ export default function (pi: ExtensionAPI) {
       } catch {
         return;
       }
-      if (msg.type === "cron_result" && msg.req_id && pending.has(msg.req_id)) {
+      if ((msg.type === "cron_result" || msg.type === "goal_result") && msg.req_id && pending.has(msg.req_id)) {
         pending.get(msg.req_id)!(msg);
         pending.delete(msg.req_id);
         return;
