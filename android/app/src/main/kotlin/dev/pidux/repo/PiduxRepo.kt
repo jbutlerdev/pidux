@@ -239,6 +239,25 @@ object PiduxRepo {
     val chatPalette: StateFlow<ChatPalette> = _chatPalette.asStateFlow()
     fun setChatPalette(p: ChatPalette) { _chatPalette.value = p }
 
+    /** Text-to-speech (Settings → Voice). Hidden until enabled; url is the
+     *  full speech endpoint (OpenAI-style: POST {"input": text} → audio). */
+    data class TtsConfig(
+        val enabled: Boolean = false,
+        val url: String = "",
+        val token: String = "",
+        /** Optional voice id — omitted from the request when blank, since
+         *  many self-hosted servers (incl. lab Kokoro) 400 on unknown voices. */
+        val voice: String = "",
+        /** Warm the cache by synthesising every assistant reply eagerly.
+         *  Costs tokens when the server bills per request — opt-in. */
+        val prefetch: Boolean = false,
+    ) {
+        val usable get() = enabled && url.isNotBlank()
+    }
+    private val _tts = MutableStateFlow(TtsConfig())
+    val tts: StateFlow<TtsConfig> = _tts.asStateFlow()
+    fun setTts(c: TtsConfig) { _tts.value = c }
+
     /** Sessions blocked on a ctx.ui dialog (select/confirm/input/editor),
      *  i.e. waiting for someone to answer. */
     private val _needsInput = MutableStateFlow<Set<String>>(emptySet())
