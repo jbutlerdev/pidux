@@ -5,12 +5,19 @@ only when the operator green-lights a specific item.
 
 ## 1. Image + attachment support
 
-**Images: shipped v1.5.19.** App composer has a photo picker (downscaled
-JPEGs ≤ 8 per prompt); the daemon passes them to pi's RPC `images` field
-(hosted) or the extension WS (attached); ingest extracts base64 blobs to
+**Shipped (v1.5.19 images, v1.5.20 files).** App composer has a photo
+picker (downscaled JPEGs ≤ 8 per prompt) and a document picker (arbitrary
+files ≤ 8 × 20 MB). Images ride pi's RPC `images` field (hosted) or the
+extension WS (attached); ingest extracts base64 blobs to
 `~/.local/share/pidux/attachments/<session>/<sha256>.<ext>` so transcripts
-stay lean; bubbles render thumbnails with a full-screen viewer. What
-follows is the remaining arbitrary-file scope.
+stay lean; bubbles render thumbnails with a full-screen viewer. Arbitrary
+files are written into the session's working directory by the daemon
+(collision-safe, name-whitelisted, no dotfiles/traversal) for both hosted
+and attached sessions, and the prompt carries a
+`[pidux attachments]: a, b — read them with your tools` marker the agent
+follows; clients strip the marker and render file chips (previews and
+notifications hide it too). Remaining ideas: non-image deep-linking (tap
+chip → in-app viewer) and upload progress.
 
 Send images (and ideally arbitrary files) with a prompt from the app.
 

@@ -153,6 +153,37 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             if (added.isNotEmpty()) pendingImages = (pendingImages + added).take(8)
         }
     }
+    // Arbitrary files waiting to ride with the next prompt; the daemon
+    // writes them into the session cwd and the agent reads them itself.
+    var pendingFiles by remember { mutableStateOf<List<DraftFile>>(emptyList()) }
+    val documentPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val added = withContext(Dispatchers.IO) {
+                uris.mapNotNull { uri ->
+                    runCatching {
+                        val name = appContext.contentResolver.query(uri, null, null, null, null)
+                            ?.use { c ->
+                                val i = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                                if (i >= 0 && c.moveToFirst()) c.getString(i) else null
+                            } ?: uri.lastPathSegment ?: "attachment.bin"
+                        // mirror the daemon's safe filename alphabet
+                        val safe = name.map {
+                            if (it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' || it == ' ') it else '_'
+                        }.joinToString("").trim().take(128)
+                        if (safe.isBlank() || safe.startsWith(".")) return@runCatching null
+                        val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: return@runCatching null
+                        if (bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) return@runCatching null
+                        DraftFile(safe, android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP), bytes.size)
+                    }.getOrNull()
+                }
+            }
+            if (added.isNotEmpty()) pendingFiles = (pendingFiles + added).take(8)
+        }
+    }
     // context-window gauge (pi's own estimate): pie in the top bar
     var ctxUsage by remember { mutableStateOf<ContextUsage?>(null) }
     var ctxStats by remember { mutableStateOf<SessionStats?>(null) }
@@ -342,17 +373,19 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
         text: String,
         fromComposer: Boolean = false,
         images: List<PiduxApi.PromptImage> = emptyList(),
+        files: List<PiduxApi.PromptFile> = emptyList(),
         restoreDraft: List<DraftImage> = emptyList(),
+        restoreFiles: List<DraftFile> = emptyList(),
     ) {
         val t = text.trim()
-        if ((t.isEmpty() && images.isEmpty()) || sending) return
+        if ((t.isEmpty() && images.isEmpty() && files.isEmpty()) || sending) return
         sending = true
         pendingWhileScrolled = 0
         scope.launch { listState.animateScrollToItem(0) }
         scope.launch {
             if (t.startsWith("/")) runningCommand = t.substringBefore(' ')
             try {
-                val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null, images)
+                val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null, images, files)
                 error = null // sent — any earlier transient error is stale
                 // Surface what the daemon did with the message / slash
                 // command: built-in results (compaction numbers, model
@@ -382,6 +415,9 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     if (input.isBlank()) input = t
                     if (restoreDraft.isNotEmpty() && pendingImages.isEmpty()) {
                         pendingImages = restoreDraft
+                    }
+                    if (restoreFiles.isNotEmpty() && pendingFiles.isEmpty()) {
+                        pendingFiles = restoreFiles
                     }
                 }
             }
@@ -758,11 +794,34 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 }
             }
 
-            if (pendingImages.isNotEmpty()) {
+            if (pendingImages.isNotEmpty() || pendingFiles.isNotEmpty()) {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    pendingFiles.forEachIndexed { i, f ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Filled.Description, null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(f.name, style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 120.dp))
+                                Spacer(Modifier.width(2.dp))
+                                Icon(
+                                    Icons.Filled.Close, "remove file",
+                                    modifier = Modifier.size(14.dp).clickable {
+                                        pendingFiles = pendingFiles.filterIndexed { j, _ -> j != i }
+                                    })
+                            }
+                        }
+                    }
                     pendingImages.forEachIndexed { i, d ->
                         Box {
                             Image(
@@ -796,6 +855,9 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     },
                 ) { Icon(Icons.Filled.Image, "Add image") }
+                IconButton(
+                    onClick = { documentPicker.launch(arrayOf("*/*")) },
+                ) { Icon(Icons.Filled.Description, "Attach file") }
                 OutlinedTextField(
                     value = input,
                     onValueChange = { input = it },
@@ -814,13 +876,17 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     onClick = {
                         val text = input.trim()
                         val imgs = pendingImages
-                        if ((text.isEmpty() && imgs.isEmpty()) || sending) return@FilledIconButton
+                        val fls = pendingFiles
+                        if ((text.isEmpty() && imgs.isEmpty() && fls.isEmpty()) || sending) return@FilledIconButton
                         input = ""
                         pendingImages = emptyList()
+                        pendingFiles = emptyList()
                         submit(
                             text, fromComposer = true,
                             images = imgs.map { PiduxApi.PromptImage(it.mime, it.b64) },
+                            files = fls.map { PiduxApi.PromptFile(it.name, it.b64) },
                             restoreDraft = imgs,
+                            restoreFiles = fls,
                         )
                     },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
@@ -1087,6 +1153,30 @@ private class DraftImage(
     val preview: ImageBitmap,
 )
 
+/** A picked file waiting in the composer. */
+private class DraftFile(
+    val name: String,
+    val b64: String,
+    val size: Int,
+)
+
+/** The daemon's attachment marker line, appended to prompts carrying
+ *  files; clients strip it and render chips instead. */
+private val AttachMarkerRe =
+    Regex("^\\[pidux attachments\\]: (.*) \u2014 saved in the working directory.*$")
+
+/** Split a message's text into attachment names + text without the
+ *  marker line. */
+private fun splitAttachments(text: String): Pair<List<String>, String> {
+    val lines = text.lines()
+    val idx = lines.indexOfLast { AttachMarkerRe.matches(it.trim()) }
+    if (idx < 0) return emptyList<String>() to text
+    val names = AttachMarkerRe.find(lines[idx].trim())!!.groupValues[1]
+        .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    val cleaned = lines.filterIndexed { i, _ -> i != idx }.joinToString("\n").trim()
+    return names to cleaned
+}
+
 /** Assistant/user bubble. Tool calls (if any) render as chips inside the assistant bubble. */
 @Composable
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
@@ -1096,13 +1186,14 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    entry: kotlinx.serialization.json.JsonElement? = null) {
     val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
     val images = if (!streaming && api != null) imagesOf(entry) else emptyList()
-    var shown = text.trim()
+    val (files, textNoMarker) = splitAttachments(text)
+    var shown = textNoMarker.trim()
     if (images.isNotEmpty()) {
         // the extractText placeholder would render as literal ⟨image⟩ next
         // to the actual pixels — the images replace it, not decorate it
         shown = shown.lines().filterNot { it.trim() == "⟨image⟩" }.joinToString("\n").trim()
     }
-    if (shown.isBlank() && !streaming && calls.isEmpty() && images.isEmpty()) return
+    if (shown.isBlank() && !streaming && calls.isEmpty() && images.isEmpty() && files.isEmpty()) return
     var viewer by remember { mutableStateOf<ImageBitmap?>(null) }
     val decoded = remember { mutableMapOf<String, ImageBitmap>() }
     val user = role == "user"
@@ -1146,6 +1237,31 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                             color = if (user) MaterialTheme.colorScheme.onPrimary
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+                if (files.isNotEmpty()) {
+                    Row(
+                        Modifier.padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        files.forEach { name ->
+                            Surface(
+                                color = if (user) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shape = RoundedCornerShape(8.dp),
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(Icons.Filled.Description, null, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(name, style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 180.dp))
+                                }
+                            }
+                        }
                     }
                 }
                 if (images.isNotEmpty() && api != null) {

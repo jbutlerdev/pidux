@@ -647,7 +647,11 @@ object PiduxRepo {
                 if (content is JsonArray) {
                     content.mapNotNull {
                         it.jsonObject["text"]?.jsonPrimitive?.contentOrNull
-                    }.joinToString("\n").trim()
+                    }.joinToString("\n")
+                        // attachment marker is chrome, not content — the
+                        // preview (and pings) should not carry it
+                        .lines().filterNot { it.trim().startsWith("[pidux attachments]:") }
+                        .joinToString("\n").trim()
                 } else content.jsonPrimitive.contentOrNull?.trim() ?: ""
             } catch (_: Exception) {
                 ""
