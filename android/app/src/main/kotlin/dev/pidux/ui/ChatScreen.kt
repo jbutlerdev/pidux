@@ -98,6 +98,16 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
 
     var session by remember { mutableStateOf<Session?>(null) }
     val messages = remember { mutableStateListOf<ChatMessage>() }
+    // Persistent command feedback (extension notify, built-in command
+    // results) as transcript bubbles. A bare root command like "/cron"
+    // is the user asking "what can I do?" — the answer must stay on
+    // screen, not flash by as a 5s toast.
+    val hints = remember(sessionId) { mutableStateListOf<String>() }
+    fun addHint(m: String) {
+        if (m.isBlank() || hints.lastOrNull() == m) return
+        hints.add(m)
+        while (hints.size > 6) hints.removeAt(0)
+    }
     val seen = remember { mutableSetOf<String>() }
     var streaming by remember { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf("") }
@@ -352,7 +362,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     // notify/setStatus are fire-and-forget.
                     val o = ev.data as? JsonObject ?: return@collect
                     when (o["method"]?.jsonPrimitive?.contentOrNull) {
-                        "notify" -> snackbar = o["message"]?.jsonPrimitive?.contentOrNull ?: "pidux"
+                        "notify" -> addHint(o["message"]?.jsonPrimitive?.contentOrNull ?: "pidux")
                         "select", "confirm", "input", "editor" -> {
                             uiText = o["prefill"]?.jsonPrimitive?.contentOrNull ?: ""
                             uiReq = o
@@ -417,6 +427,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             try {
                 val resp = api.sendPrompt(sessionId, t, if (live) "steer" else null, images, files)
                 error = null // sent — any earlier transient error is stale
+                // A fresh command supersedes whatever help is on screen.
+                if (t.startsWith("/")) hints.clear()
                 // Surface what the daemon did with the message / slash
                 // command: built-in results (compaction numbers, model
                 // switch, stats), extension commands that consumed the
@@ -425,7 +437,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     val o = api.json.parseToJsonElement(resp).jsonObject
                     when {
                         o["command"]?.jsonPrimitive?.contentOrNull == "builtin" ->
-                            snackbar = builtinFeedback(t, o["data"] as? JsonObject)
+                            addHint(builtinFeedback(t, o["data"] as? JsonObject))
                         o["disposition"]?.jsonPrimitive?.contentOrNull == "handled" ->
                             snackbar = "Ran " + t.substringBefore(' ')
                         o["disposition"]?.jsonPrimitive?.contentOrNull == "queued" ->
@@ -694,6 +706,9 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 streaming?.let { s ->
                     item(key = "stream") { Bubble(role = "assistant", text = s, streaming = true) }
                 }
+                // Command feedback newest-last (closest to the composer);
+                // asReversed so index 0 (oldest hint) sits highest.
+                items(hints.asReversed()) { h -> HintBubble(h) }
                 items(messages.asReversed(), key = { it.entryId }) { m ->
                     when (m.role) {
                         "toolResult" -> ToolBubble(m)
@@ -1619,6 +1634,25 @@ private fun builtinFeedback(text: String, data: JsonObject?): String {
             ).joinToString(" · ").ifBlank { "Session stats" }
         }
         else -> "Ran /$name"
+    }
+}
+
+/** Persistent command-feedback bubble: extension ctx.ui.notify content and
+ * built-in command results live here (toasts flash; help shouldn't). */
+@Composable
+private fun HintBubble(text: String) {
+    Card(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+               verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("pidux", style = MaterialTheme.typography.labelSmall,
+                 color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+            Text(text, style = MaterialTheme.typography.bodyMedium,
+                 color = MaterialTheme.colorScheme.onSurface)
+        }
     }
 }
 

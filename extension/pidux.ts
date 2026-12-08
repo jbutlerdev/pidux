@@ -121,12 +121,19 @@ export default function (pi: ExtensionAPI) {
   // the daemon REST directly (same-user token discovery).
   //   /goal add <text> | list | done <n> | rm <n> | clear
   pi.registerCommand("goal", {
-    description: "Track this session's goals (live checklist in the pidux app)",
+    description: "Session checklist — add <text> · list · done <n> · rm <n> · clear",
     handler: async (args, ctx) => {
       const say = (m: string, kind: "info" | "error" = "info") => ctx.ui.notify(m, kind);
       const rest = String(args ?? "").trim();
       const [action, ...tail] = rest.length ? rest.split(/\s+/) : ["list"];
       const argStr = tail.join(" ").trim();
+      const goalHelp =
+        "goal — durable checklist for this session (shown as a card in the pidux app)\n" +
+        "  /goal add <text>      track something you're working toward\n" +
+        "  /goal list            numbered list (done items sink)\n" +
+        "  /goal done <n>        mark #n done/undone (optional note: /goal done <n> <note>)\n" +
+        "  /goal rm <n>          drop entry #n\n" +
+        "  /goal clear           wipe the list";
       try {
         if (action === "add") {
           if (!argStr) return say("usage: /goal add <text>", "error");
@@ -136,15 +143,20 @@ export default function (pi: ExtensionAPI) {
           const r = await goalCall(ctx, { action: "list" });
           if (r.error) return say(`goal: ${r.error}`, "error");
           const gs: any[] = r.goals || [];
-          if (!gs.length) return say("goal: nothing tracked yet — /goal add <text>");
-          say(`goals:\n${gs.map((g, i) => `${i + 1}. ${g.done ? "\u2611" : "\u2610"} ${g.text}${g.note ? ` (${g.note})` : ""}`).join("\n")}`);
+          if (!gs.length) return say("goal: nothing tracked yet.\n" + goalHelp, "error");
+          say(`goals:\n${gs.map((g, i) => `${i + 1}. ${g.done ? "\u2611" : "\u2610"} ${g.text}${g.note ? ` (${g.note})` : ""}`).join("\n")}\n\n(subcommands: add · done <n> · rm <n> · clear)`);
         } else if (action === "done" || action === "toggle" || action === "rm") {
           const n = parseInt(argStr, 10);
           if (!n) return say(`usage: /goal ${action} <n>  (see /goal list)`, "error");
           const ls = await goalCall(ctx, { action: "list" });
           const g = (ls.goals || [])[n - 1];
           if (!g) return say(`goal: no entry #${n}`, "error");
-          const r = await goalCall(ctx, { action: action === "done" ? "toggle" : action, value: String(g.id) });
+          const note = argStr.replace(/^\d+\s*/, "").trim();
+          const r = await goalCall(ctx, {
+            action: action === "done" ? "toggle" : action,
+            value: String(g.id),
+            ...(action === "done" && note ? { note } : {}),
+          });
           say(r.error ? `goal: ${r.error}`
             : `goal: ${action === "rm" ? "removed" : g.done ? "reopened" : "done"} "${g.text}"`,
             r.error ? "error" : "info");
@@ -214,13 +226,23 @@ export default function (pi: ExtensionAPI) {
   // spec: 5-field cron ("0 7 * * *"), "@every 20m", "@at <RFC3339>",
   // or @hourly/@daily/@weekly.
   pi.registerCommand("cron", {
-    description: "Schedule recurring/one-shot prompts in this session",
+    description: "Scheduled prompts — add <name>|<prompt>|<spec> · list · run/on/off/rm <name>",
     handler: async (args, ctx) => {
       const say = (m: string, kind: "info" | "error" = "info") => ctx.ui.notify(m, kind);
       const rest = String(args ?? "").trim();
-      const [action, ...tail] = rest.length ? rest.split(/\s+/) : ["list"];
+      const [action, ...tail] = rest.length ? rest.split(/\s+/) : ["help"];
       const argStr = tail.join(" ").trim();
+      const cronHelp =
+        "cron — prompts the daemon fires later in this session (survives restarts; shown as a card in the pidux app)\n" +
+        "  /cron add <name> | <prompt> | <spec>   schedule a job\n" +
+        "  /cron list                             jobs + next/last run\n" +
+        "  /cron run <name>                       fire now\n" +
+        "  /cron on|off <name>                    resume / pause\n" +
+        "  /cron rm <name>                        delete\n" +
+        "spec: 5-field cron (\"0 7 * * *\") · @every 20m · @at 2026-01-01T09:00:00Z · @hourly · @daily · @weekly\n" +
+        'example: /cron add standup | Summarize open PRs and failing CI | @daily';
       try {
+        if (action === "help") return say(cronHelp);
         if (action === "add") {
           const parts = argStr.split("|").map((p) => p.trim());
           if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
@@ -238,13 +260,13 @@ export default function (pi: ExtensionAPI) {
           }
           const jobs: any[] = r.jobs || [];
           if (!jobs.length) {
-            say("cron: no jobs in this session");
+            say("cron: no jobs in this session.\n" + cronHelp, "error");
             return;
           }
           const lines = jobs.map((j) =>
             `${j.enabled ? "✓" : "✗"} ${j.name} — ${j.one_shot ? "(once)" : j.spec}` +
             `${j.next_run_at ? `, next ${j.next_run_at}` : ""}${j.last_status ? `, last ${j.last_status}` : ""}`);
-          say(`cron (${jobs.length}):\n${lines.join("\n")}`);
+          say(`cron (${jobs.length}):\n${lines.join("\n")}\n\n(subcommands: add · run · on/off · rm · help)`);
         } else if (action === "rm" || action === "delete") {
           if (!argStr) return say("usage: /cron rm <name>", "error");
           const r = await cronCall(ctx, { action: "rm", name: argStr });
