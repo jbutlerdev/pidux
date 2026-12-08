@@ -4,11 +4,43 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 )
+
+// humanNext turns a stored RFC3339 next-run into something a chat card can
+// show ("in 2h", "due") — raw ISO timestamps read like a crash log.
+func humanNext(iso string) string {
+	if iso == "" {
+		return ""
+	}
+	t, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		return iso
+	}
+	d := time.Until(t)
+	switch {
+	case d <= 0:
+		return "due"
+	case d < time.Minute:
+		return "in <1m"
+	case d < time.Hour:
+		return "in " + strconv.Itoa(int(d.Minutes())) + "m"
+	case d < 48*time.Hour:
+		h := int(d.Hours())
+		if m := int(d.Minutes()) - h*60; m >= 30 {
+			return fmt.Sprintf("in %dh%02dm", h, m)
+		}
+		return fmt.Sprintf("in %dh", h)
+	default:
+		return "in " + strconv.Itoa(int(d.Hours()/24)) + "d"
+	}
+}
 
 // handleComponents returns a session's currently-published components so a
 // client that just opened the chat renders the live state before any delta
@@ -148,8 +180,8 @@ func (s *Server) publishCronComponent(sessionID string) {
 			enabled, tone, toggle = "on", "ok", "off"
 		}
 		next := ""
-		if j.NextRunAt != nil {
-			next = *j.NextRunAt
+		if j.Enabled && j.NextRunAt != nil {
+			next = humanNext(*j.NextRunAt)
 		}
 		last := ""
 		if j.LastStatus != nil {
@@ -160,19 +192,22 @@ func (s *Server) publishCronComponent(sessionID string) {
 			spec = "once"
 		}
 		fb.WriteString(j.Name + " — " + spec + " (" + enabled + ")\n")
+		children := []any{
+			map[string]any{"type": "status-chip", "text": enabled, "tone": tone},
+			map[string]any{"type": "text", "text": j.Name},
+			map[string]any{"type": "text", "text": spec, "style": "muted"},
+		}
+		if next != "" {
+			children = append(children, map[string]any{"type": "text", "text": "next " + next, "style": "muted"})
+		}
+		children = append(children, map[string]any{"type": "button-row", "buttons": []any{
+			map[string]any{"label": "run", "action": "run", "value": j.ID},
+			map[string]any{"label": toggle, "action": "enable", "value": j.ID},
+			map[string]any{"label": "rm", "action": "rm", "value": j.ID, "tone": "error"},
+		}})
 		items = append(items, map[string]any{
-			"type": "row",
-			"children": []any{
-				map[string]any{"type": "status-chip", "text": enabled, "tone": tone},
-				map[string]any{"type": "text", "text": j.Name},
-				map[string]any{"type": "text", "text": spec, "style": "muted"},
-				map[string]any{"type": "text", "text": "next " + next, "style": "muted"},
-				map[string]any{"type": "button-row", "buttons": []any{
-					map[string]any{"label": "run", "action": "run", "value": j.ID},
-					map[string]any{"label": toggle, "action": "enable", "value": j.ID},
-					map[string]any{"label": "rm", "action": "rm", "value": j.ID, "tone": "error"},
-				}},
-			},
+			"type":     "row",
+			"children": children,
 			// per-row text fallback for older clients
 			"text": j.Name + " — " + spec + " (" + enabled + ")" +
 				orEmpty(next, " next "+next) + orEmpty(last, " last "+last),
