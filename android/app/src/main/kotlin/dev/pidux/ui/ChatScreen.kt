@@ -54,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.onFocusEvent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -62,6 +63,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.pidux.api.AiModel
 import dev.pidux.api.ChatMessage
@@ -105,6 +107,12 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     val hints = remember(sessionId) { mutableStateListOf<String>() }
     // Settings → Display options overrides (null = theme default)
     val pal by PiduxRepo.chatPalette.collectAsState()
+    // tablet / large screens: center the chat in a readable content column
+    // and let bubbles use the room instead of a phone-sized sliver
+    val screenW = LocalConfiguration.current.screenWidthDp
+    val wide = screenW >= 600
+    val colWidth = if (wide) 760.dp else 10000.dp
+    val bubbleMax = if (wide) (screenW * 0.62f).dp.coerceAtMost(560.dp) else 340.dp
     fun addHint(m: String) {
         if (m.isBlank() || hints.lastOrNull() == m) return
         hints.add(m)
@@ -693,7 +701,11 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
         }
     ) { pad ->
         Column(Modifier.fillMaxSize().padding(pad).imePadding()) {
-            Box(Modifier.weight(1f).fillMaxWidth()) {
+            // widthIn BEFORE fillMaxWidth: the first size modifier in the
+            // chain is the constraint the others obey — reversed, fill wins
+            // and the column silently stays full-bleed on tablets
+            Box(Modifier.weight(1f).align(Alignment.CenterHorizontally)
+                .widthIn(max = colWidth).fillMaxWidth()) {
             LazyColumn(
                 state = listState,
                 reverseLayout = true,
@@ -706,7 +718,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                     WorkingBubble(runningCommand?.let { "Running $it…" })
                 }
                 streaming?.let { s ->
-                    item(key = "stream") { Bubble(role = "assistant", text = s, streaming = true) }
+                    item(key = "stream") { Bubble(role = "assistant", text = s, streaming = true, maxWidth = bubbleMax) }
                 }
                 // Command feedback newest-last (closest to the composer);
                 // asReversed so index 0 (oldest hint) sits highest.
@@ -720,6 +732,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                                        time = fmtClock(m.ts),
                                        api = api,
                                        pal = pal,
+                                       maxWidth = bubbleMax,
                                        markdown = renderMd)
                     }
                 }
@@ -845,7 +858,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             // ── published component trees (extension UI + daemon cron list) ──
             if (components.isNotEmpty()) {
                 Column(
-                    Modifier.fillMaxWidth().heightIn(max = 300.dp)
+                    Modifier.align(Alignment.CenterHorizontally).widthIn(max = colWidth).fillMaxWidth()
+                        .heightIn(max = 300.dp)
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 8.dp, vertical = 2.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -909,7 +923,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
             }
             var addMenu by remember { mutableStateOf(false) }
             Row(
-                Modifier.fillMaxWidth().padding(8.dp),
+                Modifier.align(Alignment.CenterHorizontally).widthIn(max = colWidth).fillMaxWidth()
+                    .padding(8.dp),
                 verticalAlignment = Alignment.Bottom
             ) {
                 // one affordance instead of three: photo, file and slash
@@ -1271,6 +1286,7 @@ private fun splitAttachments(text: String): Pair<List<String>, String> {
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    time: String = "",
                    markdown: Boolean = false,
+                   maxWidth: Dp = 340.dp,
                    pal: PiduxRepo.ChatPalette = PiduxRepo.ChatPalette(),
                    api: PiduxApi? = null,
                    entry: kotlinx.serialization.json.JsonElement? = null) {
@@ -1308,7 +1324,7 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                 bottomStart = if (user) 18.dp else 4.dp,
                 bottomEnd = if (user) 4.dp else 18.dp,
             ),
-            modifier = Modifier.widthIn(max = 340.dp),
+            modifier = Modifier.widthIn(max = maxWidth),
         ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                 if (!user) {
