@@ -1,0 +1,197 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
+)
+
+// handleComponents returns a session's currently-published components so a
+// client that just opened the chat renders the live state before any delta
+// arrives. GET /api/sessions/{id}/components
+func (s *Server) handleComponents(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	// keep the daemon-owned cron component fresh on open
+	s.publishCronComponent(id)
+	writeJSON(w, 200, map[string]any{"components": s.comps.List(id)})
+}
+
+// handleComponentAction routes an interaction from a button-row back to its
+// owner. Daemon-owned components (the cron list) are handled here; anything
+// else is relayed over the extension WS to the publishing extension, which
+// registered an onAction handler for that component id.
+// POST /api/sessions/{id}/component_action {id, action, value}
+func (s *Server) handleComponentAction(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		ID     string `json:"id"`
+		Action string `json:"action"`
+		Value  string `json:"value"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json")
+		return
+	}
+	if req.ID == "" || req.Action == "" {
+		writeErr(w, 400, "id and action are required")
+		return
+	}
+	if strings.HasPrefix(req.ID, "pidux:") {
+		// daemon-owned component: only cron is implemented today.
+		if handled, err := s.daemonComponentAction(id, req.ID, req.Action, req.Value); handled {
+			if err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
+		writeErr(w, 400, "unknown daemon component: "+req.ID)
+		return
+	}
+	// extension-owned: relay to the child; it re-publishes an updated tree.
+	cmd := map[string]any{
+		"type":         "component_action",
+		"component_id": req.ID,
+		"action":       req.Action,
+		"value":        req.Value,
+	}
+	if err := s.hub.SendToExt(id, cmd); err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// daemonComponentAction handles button presses on components the daemon
+// renders itself (prefixed "pidux:"). Returns handled=false for ids it does
+// not own so the caller can fall through.
+func (s *Server) daemonComponentAction(sessionID, compID, action, value string) (bool, error) {
+	if compID != "pidux:cron" {
+		return false, nil
+	}
+	switch action {
+	case "run":
+		job, err := s.cron.Get(value)
+		if err != nil || job == nil {
+			return true, errNotFound
+		}
+		disp, err := s.FirePrompt(context.Background(), job.SessionID, job.Prompt)
+		_ = s.cron.LogRun(job.ID, "manual", dispOr(disp, err))
+		s.publishCronComponent(sessionID)
+		return true, err
+	case "enable":
+		job, err := s.cron.Get(value)
+		if err != nil || job == nil {
+			return true, errNotFound
+		}
+		want := job.Enabled
+		if err := s.cron.SetEnabled(job.ID, !want); err != nil {
+			return true, err
+		}
+		s.publishCronComponent(sessionID)
+		return true, nil
+	case "rm":
+		job, err := s.cron.Get(value)
+		if err != nil || job == nil {
+			return true, errNotFound
+		}
+		if err := s.cron.Delete(job.ID); err != nil {
+			return true, err
+		}
+		s.publishCronComponent(sessionID)
+		return true, nil
+	}
+	return true, nil
+}
+
+// cronChanged is the single fan-out for any cron mutation: it pokes clients
+// with a cron_changed event AND re-renders the daemon-owned cron component
+// so the chat list stays in sync with the schedule.
+func (s *Server) cronChanged(sessionID, jobID string) {
+	s.hub.Broadcast(hub.NewEvent("cron_changed", sessionID, map[string]string{"job_id": jobID}))
+	s.publishCronComponent(sessionID)
+}
+
+// publishCronComponent renders a session's scheduled jobs as a component
+// tree and (re)publishes it, so scheduled check-ins are visible in the chat
+// with run / pause / remove controls — the first consumer of the component
+// schema and the cron UI that closed out backlog item 3.
+func (s *Server) publishCronComponent(sessionID string) {
+	jobs, err := s.cron.List(sessionID)
+	if err != nil || len(jobs) == 0 {
+		if s.comps.Remove(sessionID, "pidux:cron") {
+			s.hub.Broadcast(hub.NewEvent("component_remove", sessionID, map[string]string{"id": "pidux:cron"}))
+		}
+		return
+	}
+	items := make([]any, 0, len(jobs))
+	var fb strings.Builder
+	for _, j := range jobs {
+		enabled := "off"
+		tone := "muted"
+		toggle := "on"
+		if j.Enabled {
+			enabled, tone, toggle = "on", "ok", "off"
+		}
+		next := ""
+		if j.NextRunAt != nil {
+			next = *j.NextRunAt
+		}
+		last := ""
+		if j.LastStatus != nil {
+			last = *j.LastStatus
+		}
+		spec := j.Spec
+		if j.OneShot {
+			spec = "once"
+		}
+		fb.WriteString(j.Name + " — " + spec + " (" + enabled + ")\n")
+		items = append(items, map[string]any{
+			"type": "row",
+			"children": []any{
+				map[string]any{"type": "status-chip", "text": enabled, "tone": tone},
+				map[string]any{"type": "text", "text": j.Name},
+				map[string]any{"type": "text", "text": spec, "style": "muted"},
+				map[string]any{"type": "text", "text": "next " + next, "style": "muted"},
+				map[string]any{"type": "button-row", "buttons": []any{
+					map[string]any{"label": "run", "action": "run", "value": j.ID},
+					map[string]any{"label": toggle, "action": "enable", "value": j.ID},
+					map[string]any{"label": "rm", "action": "rm", "value": j.ID, "tone": "error"},
+				}},
+			},
+			// per-row text fallback for older clients
+			"text": j.Name + " — " + spec + " (" + enabled + ")" +
+				orEmpty(next, " next "+next) + orEmpty(last, " last "+last),
+		})
+	}
+	tree, _ := json.Marshal(map[string]any{
+		"type":     "card",
+		"title":    "Scheduled jobs",
+		"children": items,
+		"text":     strings.TrimSpace(fb.String()),
+	})
+	if c, err := s.comps.Set(sessionID, "pidux:cron", "Scheduled jobs", tree); err == nil {
+		s.hub.Broadcast(hub.NewEvent("component", sessionID, c))
+	}
+}
+
+var errNotFound = errors.New("job not found")
+
+func orEmpty(v, suffix string) string {
+	if v == "" {
+		return ""
+	}
+	return suffix
+}
+
+func dispOr(disp string, err error) string {
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	return disp
+}

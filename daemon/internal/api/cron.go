@@ -6,7 +6,6 @@ import (
 	"net/http"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/cron"
-	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 )
 
 // extWriter is the slice of the ext websocket connection handleExtCron needs.
@@ -67,7 +66,7 @@ func (s *Server) handleCronCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// a new job changes the panel → poke clients so the list refreshes
-	s.hub.Broadcast(hub.NewEvent("cron_changed", id, map[string]string{"job_id": job.ID}))
+	s.cronChanged(id, job.ID)
 	writeJSON(w, 200, job)
 }
 
@@ -87,7 +86,7 @@ func (s *Server) handleCronRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.cron.LogRun(jid, "manual", disp)
-	s.hub.Broadcast(hub.NewEvent("cron_changed", job.SessionID, map[string]string{"job_id": jid}))
+	s.cronChanged(job.SessionID, jid)
 	writeJSON(w, 200, map[string]any{"ok": true, "disposition": disp})
 }
 
@@ -110,7 +109,7 @@ func (s *Server) handleCronEnable(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	s.hub.Broadcast(hub.NewEvent("cron_changed", job.SessionID, map[string]string{"job_id": jid}))
+	s.cronChanged(job.SessionID, jid)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -123,7 +122,7 @@ func (s *Server) handleCronDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if job != nil {
-		s.hub.Broadcast(hub.NewEvent("cron_changed", job.SessionID, map[string]string{"job_id": jid}))
+		s.cronChanged(job.SessionID, jid)
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -157,7 +156,7 @@ func (s *Server) handleExtCron(conn extWriter, m extMsg) {
 			reply(merge(base, map[string]any{"error": err.Error()}))
 			return
 		}
-		s.hub.Broadcast(hub.NewEvent("cron_changed", m.SessionID, map[string]string{"job_id": job.ID}))
+		s.cronChanged(m.SessionID, job.ID)
 		reply(merge(base, map[string]any{"job": job}))
 	case "list":
 		jobs, err := s.cron.List(m.SessionID)
@@ -179,7 +178,7 @@ func (s *Server) handleExtCron(conn extWriter, m extMsg) {
 			reply(merge(base, map[string]any{"error": err.Error()}))
 			return
 		}
-		s.hub.Broadcast(hub.NewEvent("cron_changed", m.SessionID, map[string]string{"job_id": job.ID}))
+		s.cronChanged(m.SessionID, job.ID)
 		reply(merge(base, map[string]any{"ok": true}))
 	case "enable":
 		job, _ := s.cron.GetByName(m.SessionID, m.Name)
@@ -191,7 +190,7 @@ func (s *Server) handleExtCron(conn extWriter, m extMsg) {
 			reply(merge(base, map[string]any{"error": err.Error()}))
 			return
 		}
-		s.hub.Broadcast(hub.NewEvent("cron_changed", m.SessionID, map[string]string{"job_id": job.ID}))
+		s.cronChanged(m.SessionID, job.ID)
 		reply(merge(base, map[string]any{"ok": true}))
 	case "run":
 		job, _ := s.cron.GetByName(m.SessionID, m.Name)
@@ -206,7 +205,7 @@ func (s *Server) handleExtCron(conn extWriter, m extMsg) {
 			return
 		}
 		_ = s.cron.LogRun(job.ID, "manual", disp)
-		s.hub.Broadcast(hub.NewEvent("cron_changed", m.SessionID, map[string]string{"job_id": job.ID}))
+		s.cronChanged(m.SessionID, job.ID)
 		reply(merge(base, map[string]any{"ok": true, "disposition": disp}))
 	default:
 		reply(merge(base, map[string]any{"error": "unknown cron action: " + m.Action}))

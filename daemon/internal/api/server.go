@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jbutlerdev/pidux/daemon/internal/components"
 	"github.com/jbutlerdev/pidux/daemon/internal/config"
 	"github.com/jbutlerdev/pidux/daemon/internal/cron"
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
@@ -49,6 +50,10 @@ type Server struct {
 	// discovered-commands cache (get_commands is a live RPC round-trip)
 	cmdMu    sync.Mutex
 	cmdCache map[string]cmdCacheEntry
+
+	// latest published UI component trees per session (feature: generic
+	// extension components). Daemon-rendered cron list also lives here.
+	comps *components.Store
 }
 
 type promptStamp struct {
@@ -86,6 +91,7 @@ func isBuiltinCommand(name string) bool {
 
 func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, cs *cron.Store, web fs.FS) *Server {
 	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, cron: cs, web: web,
+		comps:       components.NewStore(),
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
 }
@@ -121,6 +127,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/cron/jobs/{id}/enable", s.auth(s.handleCronEnable))
 	mux.Handle("DELETE /api/cron/jobs/{id}", s.auth(s.handleCronDelete))
 	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))
+	mux.Handle("GET /api/sessions/{id}/components", s.auth(s.handleComponents))
+	mux.Handle("POST /api/sessions/{id}/component_action", s.auth(s.handleComponentAction))
 	mux.Handle("POST /api/sessions/{id}/name", s.auth(s.handleName))
 	mux.Handle("POST /api/sessions/{id}/archive", s.auth(s.handleArchive))
 	mux.Handle("POST /api/sessions/archive", s.auth(s.handleBulkArchive))
@@ -259,6 +267,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		_ = s.hosted.Stop(id)
 	}
 	s.tails.Unwatch(id)
+	s.comps.DropSession(id)
 	if purge {
 		// Best-effort: image blobs go with the session they belong to.
 		if sid := ingest.SanitizeComponent(id); sid != "" && s.cfg.AttachmentsDir != "" {
@@ -324,7 +333,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 	// explicit extension actions. Discovered pi commands (extension/
 	// template/skill) with a colliding name always win, so this only fires
 	// for names pi itself does not know.
-	if (req.DeliverAs == "") {
+	if req.DeliverAs == "" {
 		if name, args, ok := parseSlashCommand(req.Text); ok && isBuiltinCommand(name) && !s.hasDiscoveredNamed(id, name) {
 			switch {
 			case s.hosted.IsHosted(id):
@@ -1160,6 +1169,10 @@ type extMsg struct {
 	Action      string          `json:"action"`
 	Spec        string          `json:"spec"`
 	Enabled     bool            `json:"enabled"`
+	ID          string          `json:"id"`
+	Title       string          `json:"title"`
+	Tree        json.RawMessage `json:"tree"`
+	Value       string          `json:"value"`
 }
 
 func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
@@ -1271,6 +1284,19 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 			// already has (no HTTP token needed in the child).
 			if m.SessionID != "" {
 				s.handleExtCron(conn, m)
+			}
+
+		case "component":
+			// extension (or daemon subsystem) publishes/replaces a UI tree.
+			if m.SessionID != "" && m.ID != "" && len(m.Tree) > 0 {
+				if c, err := s.comps.Set(m.SessionID, m.ID, m.Title, m.Tree); err == nil {
+					s.hub.Broadcast(hub.NewEvent("component", m.SessionID, c))
+				}
+			}
+
+		case "component_remove":
+			if m.SessionID != "" && m.ID != "" && s.comps.Remove(m.SessionID, m.ID) {
+				s.hub.Broadcast(hub.NewEvent("component_remove", m.SessionID, map[string]string{"id": m.ID}))
 			}
 
 		case "notify":

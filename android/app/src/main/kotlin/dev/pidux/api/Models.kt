@@ -36,6 +36,21 @@ data class ChatMessage(
     val rowid: Long = 0,
 )
 
+/** Declarative UI tree published by an extension (or the daemon itself,
+ * e.g. the cron list) for a session. `tree` is a schema-driven JSON node;
+ * see docs/COMPONENTS.md. Unknown node types must degrade to their
+ * `text` fallback. */
+@Serializable
+data class UIComponent(
+    val id: String,
+    val title: String? = null,
+    val tree: JsonElement? = null,
+    @SerialName("updated_at") val updatedAt: String = "",
+)
+
+@Serializable
+data class ComponentsResponse(val components: List<UIComponent> = emptyList())
+
 @Serializable
 data class DirsResponse(val path: String = "", val dirs: List<DirEntry> = emptyList())
 

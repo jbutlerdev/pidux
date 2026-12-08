@@ -215,6 +215,20 @@ class PiduxApi(
 
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
+    /** Latest declarative UI trees published for the session (extension
+     * components + daemon-rendered ones like the cron list). */
+    suspend fun components(id: String): List<UIComponent> = call {
+        json.decodeFromString<ComponentsResponse>(execute(req("/api/sessions/$id/components"))).components
+    }
+
+    /** Press a button on a component; the daemon routes the action to the
+     * component's owner (daemon subsystem or the publishing extension). */
+    suspend fun componentAction(id: String, componentId: String, action: String, value: String) = call {
+        execute(req("/api/sessions/$id/component_action",
+            "{\"id\":${js(componentId)},\"action\":${js(action)},\"value\":${js(value)}}"))
+        Unit
+    }
+
     suspend fun archive(id: String, archived: Boolean): Session = call {
         json.decodeFromString<Session>(execute(req("/api/sessions/$id/archive", "{\"archived\":$archived}")))
     }

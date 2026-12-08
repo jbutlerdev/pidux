@@ -35,6 +35,21 @@ Send images (and ideally arbitrary files) with a prompt from the app.
 
 ## 2. Extension-authored UI components ("first-class extension citizens")
 
+**Phase 1 shipped (schema + daemon cache/relay + REST + app renderer +
+extension API).** See `docs/COMPONENTS.md` for the contract. Extensions
+publish declarative trees via `globalThis.piduxComponents.setComponent(id,
+tree, title)`; the daemon caches the latest tree per (session, id), replays
+on chat open (`GET /api/sessions/{id}/components`) and live-updates via
+`component`/`component_remove` hub events; the app renders the whole
+vocabulary (card/row/list/checkbox-list/progress/status-chip/kv-grid/
+button-row/thread/tabs/divider) with `text`-fallback degradation for unknown
+types. Buttons round-trip through `POST /api/sessions/{id}/component_action`
+→ daemon-owned (`pidux:`) handled in-daemon (cron run/pause/remove),
+extension-owned relayed back over the ext WS. The daemon-rendered cron list
+is consumer #1; the `/goal` checklist is consumer #2 (item 1).
+
+Original design notes:
+
 Extensions should be able to declare rich, generic UI that renders inside
 the chat — examples given: a **subagent extension** (subagents appear as
 collapsible chat threads / group-chat inside the main chat) and a **goal
