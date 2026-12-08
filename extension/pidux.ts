@@ -138,10 +138,20 @@ export default function (pi: ExtensionAPI) {
           // templates for remotely injected text — without it a slash
           // command would land as a literal "/name" user message.
           opts.expandPromptTemplates = true;
+          // Optional vision attachments: pi's sendUserMessage accepts a
+          // content array of {type:text|image} blocks. Only well-shaped
+          // image blocks survive (the daemon already validated them).
+          const imgs = Array.isArray(msg.images)
+            ? msg.images.filter((i: any) =>
+                i && i.type === "image" && typeof i.data === "string" && typeof i.mimeType === "string")
+            : [];
+          const content: any = imgs.length > 0
+            ? [{ type: "text", text: String(msg.text ?? "") }, ...imgs]
+            : String(msg.text ?? "");
           if (ctx.isIdle()) {
-            pi.sendUserMessage(String(msg.text ?? ""), opts);
+            pi.sendUserMessage(content, opts);
           } else {
-            pi.sendUserMessage(String(msg.text ?? ""), { ...opts, deliverAs: opts.deliverAs ?? "steer" });
+            pi.sendUserMessage(content, { ...opts, deliverAs: opts.deliverAs ?? "steer" });
           }
           ctx.ui.notify("pidux: remote prompt received", "info");
         } catch (err: any) {

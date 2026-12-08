@@ -5,6 +5,13 @@ only when the operator green-lights a specific item.
 
 ## 1. Image + attachment support
 
+**Images: shipped v1.5.19.** App composer has a photo picker (downscaled
+JPEGs ≤ 8 per prompt); the daemon passes them to pi's RPC `images` field
+(hosted) or the extension WS (attached); ingest extracts base64 blobs to
+`~/.local/share/pidux/attachments/<session>/<sha256>.<ext>` so transcripts
+stay lean; bubbles render thumbnails with a full-screen viewer. What
+follows is the remaining arbitrary-file scope.
+
 Send images (and ideally arbitrary files) with a prompt from the app.
 
 - Daemon: accept multipart/`base64` uploads → store under a per-session

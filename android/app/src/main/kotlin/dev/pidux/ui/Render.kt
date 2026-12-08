@@ -56,6 +56,26 @@ fun toolCallsOf(entry: JsonElement?): List<ToolCall> {
     return out
 }
 
+/** A user-attached image inside a message: either a daemon-provided url
+ *  (blob extracted at ingest) or inline base64 (older daemons). */
+data class MsgImage(val url: String?, val data: String?, val mime: String)
+
+/** Image blocks of a message, in order. */
+fun imagesOf(entry: JsonElement?): List<MsgImage> {
+    val content = entry.obj()?.get("message")?.obj()?.get("content") ?: return emptyList()
+    if (content !is JsonArray) return emptyList()
+    val out = mutableListOf<MsgImage>()
+    for (el in content) {
+        val o = el.obj() ?: continue
+        if (o["type"]?.jsonPrimitive?.contentOrNull != "image") continue
+        val url = o["url"]?.jsonPrimitive?.contentOrNull
+        val data = o["data"]?.jsonPrimitive?.contentOrNull
+        if (url == null && data == null) continue
+        out.add(MsgImage(url, data, o["mimeType"]?.jsonPrimitive?.contentOrNull ?: "image/png"))
+    }
+    return out
+}
+
 /** Compact one-line-ish rendering of tool call arguments. */
 fun prettifyArgs(argsJson: String): String {
     return try {
