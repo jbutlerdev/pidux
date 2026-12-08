@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.viewinterop.AndroidView
 import android.text.Spannable
 import android.text.style.URLSpan
+import android.util.Patterns
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.widget.TextView
@@ -50,6 +51,29 @@ fun SelectableText(
         },
         modifier = modifier,
     )
+}
+
+/** Wrap bare URLs (no [text](url) syntax) in URLSpans so the tap detector
+ * opens them, tinted like markdown links. Ranges already linked, or inside
+ * code (Markwon's monospace TypefaceSpan), are left alone. */
+private fun linkifyBare(sp: Spannable, color: Int) {
+    val covered = BooleanArray(sp.length)
+    sp.getSpans(0, sp.length, URLSpan::class.java).forEach { u ->
+        val st = sp.getSpanStart(u)
+        val en = sp.getSpanEnd(u)
+        if (st >= 0 && en > st) for (i in st until minOf(en, sp.length)) covered[i] = true
+    }
+    val m = Patterns.WEB_URL.matcher(sp)
+    while (m.find()) {
+        val s = m.start()
+        val e = m.end()
+        if (covered[s]) continue
+        if (sp.getSpans(s, e, android.text.style.TypefaceSpan::class.java).isNotEmpty()) continue
+        var url = m.group() ?: continue
+        if (!url.startsWith("http://") && !url.startsWith("https://")) url = "https://$url"
+        sp.setSpan(URLSpan(url), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sp.setSpan(android.text.style.ForegroundColorSpan(color), s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
 }
 
 /**
@@ -131,7 +155,16 @@ fun MarkdownText(
             if (applied != text) {
                 applied = text
                 tv.setTextColor(color.toArgb())
-                markwon.setMarkdown(tv, text)
+                // render, then auto-link bare URLs (Markwon only links
+                // explicit [text](url); the tap detector already handles
+                // any URLSpan, so linked spans are instantly clickable)
+                val rendered = markwon.toMarkdown(text) as? Spannable
+                if (rendered != null) {
+                    linkifyBare(rendered, linkColor.toArgb())
+                    tv.text = rendered
+                } else {
+                    markwon.setMarkdown(tv, text)
+                }
             }
         },
         modifier = modifier,
