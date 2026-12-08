@@ -136,29 +136,86 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     var renderMd by remember(sessionId) { mutableStateOf(PiduxRepo.mdRender.value) }
     val context = androidx.compose.ui.platform.LocalContext.current
 
-    // Native speech-to-text: launches the system recognition sheet (the same
-    // one Gboard's mic uses). pidux needs no RECORD_AUDIO permission — the
-    // recognizer owns the mic — and it uses on-device recognition when the
-    // language pack is installed (PREFER_OFFLINE).
-    val speechLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { res ->
-        if (res.resultCode == android.app.Activity.RESULT_OK) {
-            res.data?.getStringArrayExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
-                ?.firstOrNull()?.let { spoken ->
-                    val t = spoken.trim()
-                    if (t.isNotEmpty())
-                        input = if (input.isBlank()) t else "${input.trimEnd()} $t"
-                }
-        }
-    }
-
     // ── slash commands (extensions, prompt templates, skills, built-ins) ──
     var commands by remember { mutableStateOf<List<SlashCommand>>(emptyList()) }
     /** blocked ctx.ui dialog from the hosted session (extension_ui_request) */
     var uiReq by remember { mutableStateOf<JsonObject?>(null) }
     var uiText by remember { mutableStateOf("") }
     var snackbar by remember { mutableStateOf<String?>(null) }
+
+    // Native speech-to-text via the system SpeechRecognizer (Google engine),
+    // driving the callbacks directly instead of the result-passing sheet:
+    // partials stream into the field's placeholder while speaking, the final
+    // transcript appends to the draft. Tap again to stop early. Needs
+    // RECORD_AUDIO (runtime prompt, once).
+    var listening by remember { mutableStateOf(false) }
+    var heard by remember { mutableStateOf<String?>(null) }
+    var pendingSpeak by remember { mutableStateOf(false) }
+    val recognizer = remember { mutableStateOf<android.speech.SpeechRecognizer?>(null) }
+    val micPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) pendingSpeak = true
+        else snackbar = "Microphone permission is needed to dictate"
+    }
+    val startDictation: () -> Unit = {
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(context)) {
+            snackbar = "No speech recognizer on this device"
+        } else if (context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+            != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            micPermLauncher.launch(android.Manifest.permission.RECORD_AUDIO)
+        } else if (!listening) {
+            val rec = recognizer.value
+                ?: android.speech.SpeechRecognizer.createSpeechRecognizer(context).also { r ->
+                    r.setRecognitionListener(object : android.speech.RecognitionListener {
+                        override fun onReadyForSpeech(b: android.os.Bundle?) { listening = true }
+                        override fun onBeginningOfSpeech() {}
+                        override fun onRmsChanged(v: Float) {}
+                        override fun onBufferReceived(b: ByteArray?) {}
+                        override fun onEndOfSpeech() {}
+                        override fun onEvent(e: Int, b: android.os.Bundle?) {}
+                        override fun onError(e: Int) {
+                            android.util.Log.d("pidux-mic", "error $e")
+                            listening = false; heard = null
+                            if (e == android.speech.SpeechRecognizer.ERROR_NO_MATCH ||
+                                e == android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            ) snackbar = "Didn't catch that"
+                        }
+                        override fun onPartialResults(b: android.os.Bundle?) {
+                            heard = b?.getStringArrayList(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                                ?.firstOrNull()
+                        }
+                        override fun onResults(b: android.os.Bundle?) {
+                            val t = b?.getStringArrayList(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                                ?.firstOrNull()?.trim().orEmpty()
+                            android.util.Log.d("pidux-mic", "final len=${t.length}")
+                            if (t.isNotEmpty())
+                                input = if (input.isBlank()) t else "${input.trimEnd()} $t"
+                            listening = false; heard = null
+                        }
+                    })
+                    recognizer.value = r
+                }
+            val ri = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                if (android.os.Build.VERSION.SDK_INT >= 23)
+                    putExtra("android.speech.extra.PREFER_OFFLINE", true)
+            }
+            heard = null
+            rec.startListening(ri)
+        }
+    }
+    // permission dialog accepted → begin dictation immediately
+    LaunchedEffect(pendingSpeak) {
+        if (pendingSpeak) { pendingSpeak = false; startDictation() }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { recognizer.value?.destroy(); recognizer.value = null }
+    }
     var runningCommand by remember { mutableStateOf<String?>(null) }
     // Images picked in the composer, waiting to ride along with the next
     // prompt (vision attachments). Downscaled + re-encoded on pick.
@@ -988,24 +1045,22 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         if (state.hasFocus && nearBottom) scope.launch { listState.animateScrollToItem(0) }
                     },
                     placeholder = {
-                        Text(if (live) "Steer the agent…" else "Message…", maxLines = 1)
+                        Text(heard ?: if (live) "Steer the agent…" else "Message…", maxLines = 1)
                     },
                     maxLines = 6,
                     shape = RoundedCornerShape(24.dp),
                 )
                 Spacer(Modifier.width(4.dp))
                 IconButton(onClick = {
-                    val i = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                        putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                            android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                        putExtra(android.speech.RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-                        putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-                        if (android.os.Build.VERSION.SDK_INT >= 23)
-                            putExtra("android.speech.extra.PREFER_OFFLINE", true)
-                    }
-                    runCatching { speechLauncher.launch(i) }
-                        .onFailure { snackbar = "No speech recognizer on this device" }
-                }) { Icon(Icons.Filled.Mic, "Dictate") }
+                    if (listening) {
+                        recognizer.value?.cancel()
+                        listening = false; heard = null
+                    } else startDictation()
+                }) {
+                    Icon(Icons.Filled.Mic, "Dictate",
+                        tint = if (listening) MaterialTheme.colorScheme.primary
+                               else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
                 Spacer(Modifier.width(4.dp))
                 FilledIconButton(
                     enabled = !sending,
