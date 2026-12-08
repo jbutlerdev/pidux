@@ -51,9 +51,11 @@ object Tts {
                 val body = org.json.JSONObject()
                     .put("model", "tts-1")
                     .put("input", text)
-                    // mp3: universally playable by MediaPlayer, and the
-                    // lab's Kokoro advertises it via libsndfile.
-                    .put("response_format", "mp3")
+                    // wav: universally playable by MediaPlayer. mp3 here
+                    // means raw ADTS from libsndfile, which Android's
+                    // extractors handle unreliably — especially from an
+                    // extensionless cache file.
+                    .put("response_format", "wav")
                     // Only send voice if configured — many self-hosted
                     // servers (incl. lab Kokoro) 400 on unknown voices.
                     .apply { if (cfg.voice.isNotBlank()) put("voice", cfg.voice) }
@@ -85,14 +87,21 @@ object Tts {
         }
     }
 
-    fun play(k: String, f: File) {
+    fun play(k: String, f: File): Boolean {
         stop()
-        try {
+        return try {
             player = MediaPlayer().apply {
+                setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
                 setDataSource(f.absolutePath)
                 setOnCompletionListener { if (playing.value == k) playing.value = null }
                 setOnErrorListener { _, what, extra ->
                     Log.w("pidux-tts", "player error $what/$extra")
+                    f.delete() // poison cache — next tap re-fetches
                     playing.value = null
                     true
                 }
@@ -100,9 +109,12 @@ object Tts {
                 start()
             }
             playing.value = k
+            true
         } catch (e: Exception) {
             Log.w("pidux-tts", "play failed: ${e.message}")
+            f.delete()
             player?.release(); player = null; playing.value = null
+            false
         }
     }
 

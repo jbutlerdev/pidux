@@ -1597,7 +1597,14 @@ private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color)
                     Tts.busy.value = k
                     val f = Tts.fetch(ctx, cfg, spoken, k)
                     Tts.busy.value = null
-                    if (f != null) Tts.play(k, f)
+                    when {
+                        f == null -> android.widget.Toast.makeText(ctx,
+                            "TTS request failed — check Settings → Voice (endpoint, server up?)",
+                            android.widget.Toast.LENGTH_LONG).show()
+                        !Tts.play(k, f) -> android.widget.Toast.makeText(ctx,
+                            "TTS audio couldn't be played",
+                            android.widget.Toast.LENGTH_LONG).show()
+                    }
                 }
             },
         contentAlignment = Alignment.Center,
