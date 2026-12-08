@@ -37,7 +37,8 @@ import dev.pidux.repo.PiduxRepo
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit) {
+fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit,
+                      activeId: String? = null) {
     val sessions by PiduxRepo.sessions.collectAsState()
     val archived by PiduxRepo.archivedSessions.collectAsState()
     var showArchived by remember { mutableStateOf(false) }
@@ -236,7 +237,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                     serverColor(s.serverId) else null,
                                 unread = false,
                                 waiting = s.id in needsInput,
-                                isSelected = selected.contains(s.id),
+                                isSelected = selected.contains(s.id) || s.id == activeId,
                                 onClick = {
                                     if (selected.isNotEmpty()) {
                                         if (!selected.remove(s.id)) selected.add(s.id)

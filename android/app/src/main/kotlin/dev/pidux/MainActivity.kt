@@ -11,11 +11,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.dp
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -150,6 +157,12 @@ class MainActivity : ComponentActivity() {
                     })
                     else -> {
                         val nav = rememberNavController()
+                        // iPad/Google Messages-style two-pane on wide
+                        // screens: persistent session rail + chat detail.
+                        // Phone keeps the stacked NavHost below.
+                        val wide = LocalConfiguration.current.screenWidthDp >= 760
+                        var detail by remember { mutableStateOf<Pair<String, String>?>(null) }
+                        var overlay by remember { mutableStateOf<String?>(null) }
                         LaunchedEffect(startAt) {
                             startAt?.let {
                                 // Notification route: dedicated open_server extra + bare session id.
@@ -163,10 +176,70 @@ class MainActivity : ComponentActivity() {
                                     else ->
                                         (PiduxRepo.serverConfigs.value.firstOrNull()?.id ?: "") to it
                                 }
-                                nav.navigate("chat/${Uri.encode(sid ?: "")}/${Uri.encode(id)}")
+                                if (wide) detail = (sid ?: "") to id
+                                else nav.navigate("chat/${Uri.encode(sid ?: "")}/${Uri.encode(id)}")
                                 startAt = null
                             }
                         }
+                        if (wide) {
+                            Box(Modifier.fillMaxSize()) {
+                                Row(Modifier.fillMaxSize()) {
+                                    Surface(
+                                        Modifier.width(360.dp).fillMaxHeight(),
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                    ) {
+                                        SessionListScreen(
+                                            onOpen = { sid, id -> detail = sid to id },
+                                            onNew = { overlay = "new" },
+                                            onSettings = { overlay = "settings" },
+                                            activeId = detail?.second,
+                                        )
+                                    }
+                                    Box(Modifier.fillMaxHeight().weight(1f)) {
+                                        val d = detail
+                                        if (d == null) {
+                                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                    Text("pidux",
+                                                         style = MaterialTheme.typography.headlineSmall,
+                                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    Spacer(Modifier.height(6.dp))
+                                                    Text("Choose a session to start steering",
+                                                         style = MaterialTheme.typography.bodyMedium,
+                                                         color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                }
+                                            }
+                                        } else {
+                                            // key() so switching sessions resets ChatScreen state
+                                            key(d.second) {
+                                                ChatScreen(serverId = d.first, sessionId = d.second,
+                                                           onBack = { detail = null })
+                                            }
+                                        }
+                                    }
+                                }
+                                when (overlay) {
+                                    "settings" -> SettingsScreen(
+                                        onSave = { servers ->
+                                            scope.launch {
+                                                persistServers(this@MainActivity, servers)
+                                                PiduxRepo.configure(servers)
+                                            }
+                                        },
+                                        onBack = { overlay = null },
+                                        onDisplay = { overlay = "display" },
+                                    )
+                                    "display" -> DisplayScreen(onBack = { overlay = "settings" })
+                                    "new" -> NewSessionScreen(
+                                        onBack = { overlay = null },
+                                        onCreated = { sid, id -> detail = sid to id; overlay = null },
+                                    )
+                                }
+                                androidx.activity.compose.BackHandler(
+                                    enabled = overlay != null || detail != null,
+                                ) { if (overlay != null) overlay = null else detail = null }
+                            }
+                        } else {
                         NavHost(nav, startDestination = "list") {
                             composable("list") {
                                 SessionListScreen(
@@ -203,6 +276,7 @@ class MainActivity : ComponentActivity() {
                             composable("display") {
                                 DisplayScreen(onBack = { nav.popBackStack() })
                             }
+                        }
                         }
                     }
                 }
