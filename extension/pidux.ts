@@ -79,6 +79,8 @@ export default function (pi: ExtensionAPI) {
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let wantConnection = false;
   let lastStatus: string | undefined;
+  // ext→daemon request/response (cron management): resolve on matching req_id.
+  const pending = new Map<string, (v: any) => void>();
 
   const baseUrl = process.env.PIDUX_URL || "http://127.0.0.1:8790";
   const token = readToken();
@@ -92,6 +94,28 @@ export default function (pi: ExtensionAPI) {
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
     }
+  }
+
+  // cronRequest drives schedule management over the ext WS so a hosted/attached
+  // session's /cron command talks to the daemon without the child holding an
+  // HTTP token. Resolves on the matching cron_result (or rejects on timeout).
+  function cronRequest(ctx: ExtensionContext, extra: Record<string, unknown>): Promise<any> {
+    return new Promise<any>((resolve, reject) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        reject(new Error("pidux daemon not connected"));
+        return;
+      }
+      const req_id = "cron_" + Math.random().toString(36).slice(2);
+      const timer = setTimeout(() => {
+        pending.delete(req_id);
+        reject(new Error("cron request timed out"));
+      }, 8000);
+      pending.set(req_id, (v: any) => {
+        clearTimeout(timer);
+        resolve(v);
+      });
+      send({ type: "cron", req_id, session_id: ctx.sessionManager.getSessionId(), ...extra });
+    });
   }
 
   function register(ctx: ExtensionContext) {
@@ -125,6 +149,11 @@ export default function (pi: ExtensionAPI) {
       try {
         msg = JSON.parse(String(ev.data));
       } catch {
+        return;
+      }
+      if (msg.type === "cron_result" && msg.req_id && pending.has(msg.req_id)) {
+        pending.get(msg.req_id)!(msg);
+        pending.delete(msg.req_id);
         return;
       }
       if (msg.type === "prompt") {
@@ -383,6 +412,65 @@ export default function (pi: ExtensionAPI) {
       /* ignore */
     }
     ws = undefined;
+  });
+
+  // /cron — schedule prompts to fire later in THIS session (daemon timer,
+  // so it survives pi restarts and fires when idle). Grammar:
+  //   /cron add <name> | <prompt> | <spec>
+  //   /cron list | rm <name> | run <name> | on <name> | off <name>
+  // spec: 5-field cron ("0 7 * * *"), "@every 20m", "@at <RFC3339>",
+  // or @hourly/@daily/@weekly.
+  pi.registerCommand("cron", {
+    description: "Schedule recurring/one-shot prompts in this session",
+    handler: async (args, ctx) => {
+      const say = (m: string, kind: "info" | "error" = "info") => ctx.ui.notify(m, kind);
+      const rest = String(args ?? "").trim();
+      const [action, ...tail] = rest.length ? rest.split(/\s+/) : ["list"];
+      const argStr = tail.join(" ").trim();
+      try {
+        if (action === "add") {
+          const parts = argStr.split("|").map((p) => p.trim());
+          if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
+            say('usage: /cron add <name> | <prompt> | <spec>   (spec: "0 7 * * *", @every 20m, @at 2026-01-01T09:00:00Z, @daily)', "error");
+            return;
+          }
+          const r = await cronRequest(ctx, { action: "add", name: parts[0], text: parts[1], spec: parts.slice(2).join(" ") });
+          if (r.error) say(`cron: ${r.error}`, "error");
+          else say(`cron: scheduled "${r.job.name}" — ${r.job.one_shot ? "one-shot" : r.job.spec}${r.job.next_run_at ? `, next ${r.job.next_run_at}` : ""}`);
+        } else if (action === "list") {
+          const r = await cronRequest(ctx, { action: "list" });
+          if (r.error) {
+            say(`cron: ${r.error}`, "error");
+            return;
+          }
+          const jobs: any[] = r.jobs || [];
+          if (!jobs.length) {
+            say("cron: no jobs in this session");
+            return;
+          }
+          const lines = jobs.map((j) =>
+            `${j.enabled ? "✓" : "✗"} ${j.name} — ${j.one_shot ? "(once)" : j.spec}` +
+            `${j.next_run_at ? `, next ${j.next_run_at}` : ""}${j.last_status ? `, last ${j.last_status}` : ""}`);
+          say(`cron (${jobs.length}):\n${lines.join("\n")}`);
+        } else if (action === "rm" || action === "delete") {
+          if (!argStr) return say("usage: /cron rm <name>", "error");
+          const r = await cronRequest(ctx, { action: "rm", name: argStr });
+          say(r.error ? `cron: ${r.error}` : `cron: removed "${argStr}"`, r.error ? "error" : "info");
+        } else if (action === "on" || action === "off") {
+          if (!argStr) return say(`usage: /cron ${action} <name>`, "error");
+          const r = await cronRequest(ctx, { action: "enable", name: argStr, enabled: action === "on" });
+          say(r.error ? `cron: ${r.error}` : `cron: ${action === "on" ? "enabled" : "disabled"} "${argStr}"`, r.error ? "error" : "info");
+        } else if (action === "run") {
+          if (!argStr) return say("usage: /cron run <name>", "error");
+          const r = await cronRequest(ctx, { action: "run", name: argStr });
+          say(r.error ? `cron: ${r.error}` : `cron: ran "${argStr}" (${r.disposition})`, r.error ? "error" : "info");
+        } else {
+          say("usage: /cron add <name> | <prompt> | <spec>  ·  list  ·  rm <name>  ·  run <name>  ·  on/off <name>", "error");
+        }
+      } catch (err: any) {
+        say(`cron: ${err?.message ?? err}`, "error");
+      }
+    },
   });
 
   // /pidux command: shows connection state and can force re-register.

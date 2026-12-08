@@ -62,6 +62,33 @@ Design direction:
 
 ## 3. Cron extension — scheduled agent check-ins
 
+**Shipped (engine + `/cron` command).** The scheduler lives in the daemon
+(`daemon/internal/cron`): a single ticker wakes every 15s, scans `cron_jobs`
+(durable in sqlite, so schedules survive pi/daemon restarts) and fires due
+jobs through the *same* prompt path a remote message takes
+(`Server.deliverPrompt`), tagged `source:"cron"` — so a check-in is
+indistinguishable from a user message in the transcript and events. Users
+manage schedules with `/cron` in any session (hosted or attached); the
+extension relays CRUD over the WS it already has (`{type:"cron"}` →
+`cron_result`), so the child needs no HTTP token.
+
+- Schedule syntax: 5-field cron (`0 7 * * *`), `@every 20m`, `@at <RFC3339>`
+  (one-shot), and `@hourly`/`@daily`/`@weekly`. Times are the daemon's local
+  zone; fire times are stored UTC. (Resolved open questions.)
+- One-shot vs recurring: `@at` is one-shot (auto-disables after firing);
+  cron/`@every`/macros recur. `enabled` lets a job be paused/resumed.
+- Max concurrency when a fire lands mid-run: **skip** (recorded as a
+  `skipped` run; next slot retries) — a check-in that finds the agent
+  already working is redundant and queueing would spam the transcript.
+- Runs are recorded in `cron_runs` (status ok/error/skipped/manual + detail),
+  surfaced at `GET /api/cron/jobs/{id}/runs`; REST also covers create/list/
+  run-now/enable/delete under `/api/sessions/{id}/cron` and `/api/cron/jobs`.
+- Remaining (deferred to feature 2): the **list component** in the chat UI
+  showing upcoming runs / last result / next fire, with tap-to-run/edit.
+  Today management is the `/cron` command and the REST API.
+
+_(original design notes below retained for history)_
+
 A first-party pi extension: agent or user schedules future prompts
 ("check CI every morning", "re-check the deploy in 20 min").
 
@@ -74,8 +101,8 @@ A first-party pi extension: agent or user schedules future prompts
 - Fire path: inject prompt via RPC/`prompt` (hosted) or
   `sendUserMessage` (attached); record runs as session entries so the
   transcript shows who/what woke the agent.
-- Open questions: timezone rules, one-shot vs recurring syntax, max
-  concurrency when a fire lands mid-run (queue vs skip).
+- (Resolved) timezone rules, one-shot vs recurring syntax, and concurrency
+  are settled above.
 
 ## 4. Customizable notifications
 

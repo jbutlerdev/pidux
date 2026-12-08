@@ -16,6 +16,7 @@ import (
 
 	"github.com/jbutlerdev/pidux/daemon/internal/api"
 	"github.com/jbutlerdev/pidux/daemon/internal/config"
+	"github.com/jbutlerdev/pidux/daemon/internal/cron"
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
 	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
@@ -100,13 +101,20 @@ func main() {
 	}
 	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, piBin)
 	ng := namegen.New(piBin, os.Getenv("PIDUX_NAMEGEN_MODEL"))
+	cronStore := cron.NewStore(d)
 
 	web, err := fs.Sub(webFS, "webui")
 	if err != nil {
 		log.Fatal(err)
 	}
-	srv := api.New(cfg, d, h, tails, hm, ng, web)
+	srv := api.New(cfg, d, h, tails, hm, ng, cronStore, web)
 	ingest.OnNewMessage = srv.MaybeAutoName
+
+	// cron scheduler: wakes on an interval and fires due jobs through the
+	// api server's prompt path, so scheduled check-ins are ordinary messages.
+	// Schedules live in the db, so they survive pi/daemon restarts.
+	cronSched := cron.NewScheduler(cronStore, srv, srv.CronStatus, 15*time.Second)
+	cronSched.Start()
 
 	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: srv.Handler()}
 	go func() {
@@ -128,6 +136,7 @@ func main() {
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 	log.Println("shutting down")
+	cronSched.Stop()
 	hm.Shutdown()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
