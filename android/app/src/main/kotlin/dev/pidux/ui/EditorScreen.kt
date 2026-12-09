@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewAssetLoader
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.items
@@ -73,10 +74,14 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                     // Monaco's AMD require() boots asynchronously; retry
                     // until the model actually lands (~2s budget).
                     var loaded = false
+                    // Stable per (path, content): the page short-circuits
+                    // repeat pushes, so retry storms can't re-focus the
+                    // editor and yank the keyboard back after you dismiss it.
+                    val nonce = "$p:$${f.content.hashCode()}"
                     for (i in 0 until 50) {
                         w = web
                         if (w != null && pageReady) {
-                            loaded = push(w, f.content, p)
+                            loaded = push(w, f.content, p, nonce)
                             if (loaded) break
                         }
                         kotlinx.coroutines.delay(40)
@@ -178,9 +183,14 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                             // Monaco loads its AMD chunks and spawns its
                             // worker from file:// — these three flags are
                             // what make a vendored web editor possible.
-                            settings.allowFileAccess = true
-                            settings.allowFileAccessFromFileURLs = true
-                            settings.allowUniversalAccessFromFileURLs = true
+                            // Serve assets from a pseudo-HTTPS origin, not
+                            // file://. The WebView forbids workers on file://,
+                            // which silently demoted Monaco's tokenizer to the
+                            // main thread (slow highlighting); on the https
+                            // origin the worker is legal and grammars load fast.
+                            val assets = WebViewAssetLoader.Builder()
+                                .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(ctx))
+                                .build()
                             setBackgroundColor(0xFF101418.toInt())
                             // Order matters: the client and bridge must exist
                             // BEFORE loadUrl — file:// pages can finish during
@@ -194,6 +204,11 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                                 fun requestSave() { doSave() }
                             }, "PiduxHost")
                             webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(
+                                    view: WebView, request: android.webkit.WebResourceRequest,
+                                ): android.webkit.WebResourceResponse? =
+                                    assets.shouldInterceptRequest(request.url)
+
                                 override fun onPageFinished(view: WebView, url: String?) {
                                     pageReady = true
                                 }
@@ -209,8 +224,17 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                                     return true
                                 }
                             }
+                            // Compose's AndroidView is not focusable in
+                            // touch mode by default: taps would drive the DOM
+                            // cursor but never hand the window input
+                            // connection to the WebView — so the soft
+                            // keyboard refused to raise on tap at all.
+                            isFocusableInTouchMode = true
                             web = this
-                            loadUrl("file:///android_asset/editor/editor.html")
+                            // must run after the view is attached — a
+                            // factory-time requestFocus() silently fails
+                            post { requestFocus() }
+                            loadUrl("https://appassets.androidplatform.net/assets/editor/editor.html")
                         }
                     },
                 )
@@ -387,12 +411,13 @@ private fun FilePicker(api: PiduxApi?, sid: String, onPicked: (String) -> Unit) 
 /** Hand the buffer to Monaco. Returns true once the model actually lands
  *  (load() reports false while require() is still booting). JSONObject.quote
  *  handles every nasty char. */
-private fun push(view: WebView, text: String, path: String): Boolean {
+private fun push(view: WebView, text: String, path: String, nonce: String): Boolean {
     // IIFE + try/catch: a bare top-level call under evaluateJavascript is
     // parsed in global scope, where one SyntaxError once cost an hour; the
     // wrapper keeps failures reportable instead of silently blank.
     val js = "(function(){try{return String(PiduxEditor.ready()&&PiduxEditor.load(" +
-        org.json.JSONObject.quote(text) + ", " + org.json.JSONObject.quote(path) +
+        org.json.JSONObject.quote(text) + ", " + org.json.JSONObject.quote(path) + ", " +
+        org.json.JSONObject.quote(nonce) +
         "))}catch(e){return 'ERR '+(e&&e.stack?e.stack:e)}})()"
     var ok = false
     val latch = java.util.concurrent.CountDownLatch(1)
