@@ -589,6 +589,13 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
         val t = text.trim()
         if ((t.isEmpty() && images.isEmpty() && files.isEmpty()) || sending) return
         sending = true
+        // Sending ends the dictation session: a hot recognizer would keep
+        // transcribing the room straight into the freshly-cleared composer.
+        if (dictating || listening) {
+            dictating = false
+            recognizer.value?.cancel()
+            listening = false; heard = null
+        }
         pendingWhileScrolled = 0
         scope.launch { listState.animateScrollToItem(0) }
         scope.launch {

@@ -1,0 +1,126 @@
+<!doctype html>
+<!-- pidux file editor — Monaco (vendored AMD build under vs/, offline).
+     Bridge: Android calls PiduxEditor.load(text, path) once ready and
+     PiduxEditor.getText() to save; the page calls PiduxHost.onDirty(bool)
+     as the buffer changes. -->
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<link rel="stylesheet" href="vs/editor/editor.main.css">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #101418; overflow: hidden; }
+  #editor { position: fixed; top: 0; left: 0; right: 0; bottom: 0; }
+</style>
+</head>
+<body>
+<div id="editor"></div>
+<script>
+console.log('EDITOR PAGE BOOT');
+window.MonacoEnvironment = {
+  // file:// worker with allowFileAccessFromFileURLs; if the WebView still
+  // refuses, Monaco logs and falls back to main-thread services — editing
+  // keeps working, only IntelliSense degrades.
+  getWorkerUrl: function () { return 'vs/base/worker/workerMain.js'; }
+};
+</script>
+<script src="vs/loader.js"></script>
+<script>
+var editor = null;
+var dirty = false;
+var ready = false;
+
+require.config({ paths: { vs: 'vs' } });
+require(['vs/editor/editor.main'], function () {
+  monaco.editor.defineTheme('pidux-dark', {
+    base: 'vs-dark',
+    inherit: true,
+    rules: [],
+    colors: {
+      'editor.background': '#101418',
+      'editorGutter.background': '#101418',
+      'editor.lineHighlightBackground': '#171d23',
+      'editorLineNumber.foreground': '#5d6873',
+      'editorCursor.foreground': '#e6e6e6',
+      'editor.selectionBackground': '#274257',
+      'editorIndentGuide.background1': '#1d242b',
+    },
+  });
+
+  editor = monaco.editor.create(document.getElementById('editor'), {
+    theme: 'pidux-dark',
+    value: '',
+    language: 'plaintext',
+    fontSize: 13,
+    fontFamily: 'monospace',
+    minimap: { enabled: false },
+    lineNumbers: 'on',
+    wordWrap: 'off',
+    scrollBeyondLastLine: false,
+    automaticLayout: true,
+    renderLineHighlight: 'all',
+    tabSize: 2,
+    padding: { top: 6 },
+    scrollbar: { verticalScrollbarSize: 8, horizontalScrollbarSize: 8 },
+  });
+
+  editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, function () {
+    if (window.PiduxHost) PiduxHost.requestSave();
+  });
+
+  ready = true;
+  console.log('EDITOR MONACO READY');
+});
+
+function langFor(path) {
+  var m = /(?:^|\.)([a-z0-9]+)$/i.exec(path || "");
+  switch (m ? m[1].toLowerCase() : "") {
+    case "js": case "mjs": case "cjs": case "jsx": return "javascript";
+    case "ts": case "tsx": return "typescript";
+    case "json": return "json";
+    case "py": return "python";
+    case "sh": case "bash": case "zsh": return "shell";
+    case "md": case "markdown": return "markdown";
+    case "css": case "scss": return "css";
+    case "html": case "htm": case "svg": return "html";
+    case "xml": return "xml";
+    case "yml": case "yaml": return "yaml";
+    case "sql": return "sql";
+    case "go": return "go";
+    case "rs": return "rust";
+    case "java": return "java";
+    case "kt": case "kts": return "kotlin";
+    case "c": case "h": return "c";
+    case "cpp": case "hpp": case "cc": return "cpp";
+    case "gradle": case "kts": return "javascript"; // gradle dsl: syntax-ish highlight
+    case "nix": return "shell";
+    case "kt": return "kotlin";
+    default: return "plaintext";
+  }
+}
+
+window.PiduxEditor = {
+  ready: function () { return ready; },
+  load: function (text, path) {
+    if (!ready) return false;
+    // unique URI per load: push() retries until Monaco boots, and a fixed
+    // URI would collide with the model a half-finished attempt registered.
+    var uri = monaco.Uri.parse("file:///" + encodeURI(path || "untitled") +
+      "?piduxv=" + Date.now());
+    var model = monaco.editor.createModel(text || "", langFor(path), uri);
+    var old = editor.getModel();
+    editor.setModel(model);
+    if (old) old.dispose();
+    dirty = false;
+    model.onDidChangeContent(function () {
+      if (!dirty) { dirty = true; if (window.PiduxHost) PiduxHost.onDirty(true); }
+    });
+    editor.focus();
+    return true;
+  },
+  getText: function () { return editor ? editor.getValue() : ""; },
+  save: function () { if (window.PiduxHost) PiduxHost.requestSave(); }
+};
+</script>
+</body>
+</html>

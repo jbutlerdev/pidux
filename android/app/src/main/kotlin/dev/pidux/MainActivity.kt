@@ -230,7 +230,11 @@ class MainActivity : ComponentActivity() {
                                                 ChatScreen(serverId = d.first, sessionId = d.second,
                                                            onBack = { detail = null },
                                                            onOpenFile = { path ->
+                                                               // both halves matter on the two-pane
+                                                               // layout: target selects the file, the
+                                                               // overlay branch actually shows the page
                                                                editorTarget = Triple(d.first, d.second, path)
+                                                               overlay = "editor"
                                                            })
                                             }
                                         }
