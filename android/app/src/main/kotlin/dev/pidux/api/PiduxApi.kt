@@ -90,7 +90,6 @@ class PiduxApi(
             .header("Authorization", "Bearer $token")
         withAccess(rb)
         when {
-            body != null && method != null -> rb.method(method, body.toRequestBody(JSON))
             body != null -> rb.post(body.toRequestBody(JSON))
             method != null -> rb.method(method, null)
             else -> rb.get()
@@ -269,11 +268,8 @@ class PiduxApi(
     }
 
     /** Partial update of the daemon's TTS config; null fields are left alone,
-     *  and a null/blank token keeps the stored upstream token.
-     *  Returns null on success or a human-readable failure reason (the old
-     *  Boolean made a 405 look like an outage and sent the operator hunting
-     *  for a dead server). */
-    suspend fun ttsConfigSet(c: TtsServerCfg): String? = call {
+     *  and a null/blank token keeps the stored upstream token. */
+    suspend fun ttsConfigSet(c: TtsServerCfg): Boolean = call {
         try {
             // Send exactly the fields the caller set; absent = unchanged.
             val parts = mutableListOf<String>()
@@ -286,10 +282,10 @@ class PiduxApi(
             c.rewritePrompt?.let { parts += "\"rewritePrompt\":" + js(it) }
             c.prefetch?.let { parts += "\"prefetch\":" + it }
             c.cacheCount?.let { parts += "\"cacheCount\":" + it }
-            execute(req("/api/tts/config", parts.joinToString(",", "{", "}"), "PUT"), once)
-            null
+            execute(req("/api/tts/config", parts.joinToString(",", "{", "}")), once)
+            true
         } catch (e: Exception) {
-            e.message ?: e.javaClass.simpleName
+            false
         }
     }
 

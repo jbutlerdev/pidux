@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -138,6 +139,42 @@ func TestCompressSilence(t *testing.T) {
 	// total should have lost ~750ms but kept the short pause + speech
 	if want := (200 + 150 + 200 + 100 + 200) * 24; len(out)/2 > want+2400 {
 		t.Errorf("compressed too little: %d samples, want ~%d", len(out)/2, want)
+	}
+}
+
+func TestSpeakDeduplicatesConcurrentRequests(t *testing.T) {
+	// The operator scenario: prefetch worker mid-synthesis while the
+	// user taps the speaker on the SAME reply. Two Speak calls (one with
+	// raw markdown, one pre-stripped — the two real entry points) must
+	// produce exactly one pipeline run, not two competing ones.
+	dir := t.TempDir()
+	s := New(filepath.Join(dir, "t.json"), filepath.Join(dir, "cache"))
+	var calls int32
+	rt := &stubRT{fn: func(body string) ([]byte, error) {
+		atomic.AddInt32(&calls, 1)
+		time.Sleep(150 * time.Millisecond) // hold the flight open
+		return fakeWav(), nil
+	}}
+	s.client = &http.Client{Transport: rt}
+	if err := s.Set(Config{Enabled: true, URL: "http://stub.invalid/x", Speed: 1}); err != nil {
+		t.Fatal(err)
+	}
+	md := "**Bold claim** about the daemon. `code` and prose combine in one reply."
+	var wg sync.WaitGroup
+	var b1, b2 []byte
+	var e1, e2 error
+	wg.Add(2)
+	go func() { defer wg.Done(); b1, e1 = s.Speak(md, false, 1) }()        // worker path (raw md)
+	go func() { defer wg.Done(); b2, e2 = s.Speak(Plain(md), false, 1) }() // app path (pre-stripped)
+	wg.Wait()
+	if e1 != nil || e2 != nil {
+		t.Fatalf("speak failed: %v / %v", e1, e2)
+	}
+	if !bytes.Equal(b1, b2) || len(b1) < 44 {
+		t.Fatal("joiner got different bytes than the owner")
+	}
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("concurrent identical speaks hit the engine %d times; flight dedup broken", n)
 	}
 }
 
