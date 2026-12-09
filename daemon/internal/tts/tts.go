@@ -53,12 +53,26 @@ type Service struct {
 	path     string // tts.json
 	cacheDir string
 
-	mu      sync.RWMutex
-	cfg     Config
-	client  *http.Client
-	queue   chan string
-	once    sync.Once
-	dequeue sync.Once
+	mu     sync.RWMutex
+	cfg    Config
+	client *http.Client
+	queue  chan string
+	once   sync.Once
+
+	// in-flight syntheses by cache key: a speaker tap that lands while
+	// the prefetch worker is mid-synthesis of the SAME reply joins that
+	// job instead of paying for a second rewrite + second round of chunk
+	// requests. Without this the two paths duplicated each other under
+	// exactly the situation that matters — user taps a reply seconds
+	// after it lands, before the worker has finished.
+	flightMu sync.Mutex
+	flying   map[string]*flight
+}
+
+type flight struct {
+	wg   sync.WaitGroup
+	data []byte
+	err  error
 }
 
 // New loads (or initialises) the config and prepares the cache dir. The
@@ -70,6 +84,7 @@ func New(path, cacheDir string) *Service {
 		cfg:      DefaultConfig(),
 		client:   &http.Client{Timeout: 120 * time.Second},
 		queue:    make(chan string, 64),
+		flying:   map[string]*flight{},
 	}
 	_ = os.MkdirAll(cacheDir, 0o755)
 	if b, err := os.ReadFile(path); err == nil {
@@ -173,7 +188,40 @@ func (s *Service) Speak(md string, rewrite bool, speed float64) ([]byte, error) 
 	if speed <= 0 {
 		speed = c.Speed
 	}
-	text := Plain(md)
+	text := Plain(md) // normalise FIRST: the prefetch worker enqueues raw
+	// markdown while the app sends already-stripped text — normalising at
+	// the door means both paths hash to the same flight and the same
+	// audio key, so a tap landing mid-prefetch JOINS it instead of paying
+	// for a second rewrite + second batch of engine chunks.
+	fkey := s.flightKey(text, rewrite, speed)
+
+	s.flightMu.Lock()
+	if f, ok := s.flying[fkey]; ok {
+		s.flightMu.Unlock()
+		f.wg.Wait()
+		return f.data, f.err
+	}
+	f := &flight{}
+	f.wg.Add(1)
+	s.flying[fkey] = f
+	s.flightMu.Unlock()
+
+	f.data, f.err = s.speakPipeline(text, rewrite, speed)
+
+	s.flightMu.Lock()
+	delete(s.flying, fkey)
+	s.flightMu.Unlock()
+	f.wg.Done()
+	return f.data, f.err
+}
+
+// speakPipeline is the flight owner's work: warm-cache check, narration
+// rewrite, synthesis. The rewrite lives INSIDE the flight because it is
+// the expensive step that competes with live agent turns for the GPU —
+// two concurrent rewrites of the same reply doubles exactly the latency
+// the user is waiting on.
+func (s *Service) speakPipeline(text string, rewrite bool, speed float64) ([]byte, error) {
+	c := s.Config()
 	if rewrite {
 		if rw, err := s.Rewrite(context.Background(), text, c.RewritePrompt); err == nil && rw != "" {
 			text = rw
@@ -184,7 +232,23 @@ func (s *Service) Speak(md string, rewrite bool, speed float64) ([]byte, error) 
 	if b, err := os.ReadFile(file); err == nil && len(b) > 44 {
 		return b, nil
 	}
+	return s.synthesize(text, speed)
+}
 
+func (s *Service) flightKey(text string, rewrite bool, speed float64) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "f|%v|%.2f\x00%s", rewrite, speed, text)
+	return hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+// synthesize is the actual pipeline: split → per-chunk request (+retry) →
+// silence-compress → edge-fade → stitch → cache write. Timings are logged
+// because the rewrite step competes for the same GPU as live agent turns,
+// and "prefetch feels broken" turned out to be that contention — the log
+// line is what distinguishes stuck from slow.
+func (s *Service) synthesize(text string, speed float64) ([]byte, error) {
+	c := s.Config()
+	t0 := time.Now()
 	parts := Split(text, 180)
 	var fmtChunk []byte
 	var pcms [][]byte
@@ -221,10 +285,12 @@ func (s *Service) Speak(md string, rewrite bool, speed float64) ([]byte, error) 
 		gaps = append(gaps, gapAfter(p))
 	}
 	out := writeWav(fmtChunk, pcms, gaps)
+	file := filepath.Join(s.cacheDir, s.key(text, speed)+".wav")
 	tmp := file + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o644); err == nil {
 		_ = os.Rename(tmp, file)
 	}
+	log.Printf("tts: synthesised %d chunks in %v (%d bytes)", len(pcms), time.Since(t0).Round(time.Millisecond), len(out))
 	return out, nil
 }
 
@@ -303,6 +369,7 @@ func (s *Service) Rewrite(ctx context.Context, text, prompt string) (string, err
 	full := instructions + "\n\nText to narrate:\n---\n" + text + "\n---"
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	t0 := time.Now()
 	cmd := exec.CommandContext(ctx, "pi", "--no-session", "-p", full)
 	cmd.Dir = os.TempDir() // neutral cwd: no repo/AGENTS.md context in a TTS prompt
 	// Strip PIDUX_* so the pi extension stays inert: without this the
@@ -325,6 +392,11 @@ func (s *Service) Rewrite(ctx context.Context, text, prompt string) (string, err
 		return "", fmt.Errorf("empty rewrite")
 	}
 	_ = os.WriteFile(file, []byte(rewritten), 0o644)
+	// Timing matters: this LLM call shares the GPU with live agent turns,
+	// and "prefetch feels broken" was this step queueing behind a busy
+	// model. The log distinguishes stuck from contended.
+	log.Printf("tts: narration rewritten in %v (%d→%d chars)",
+		time.Since(t0).Round(time.Millisecond), len(text), len(rewritten))
 	return rewritten, nil
 }
 

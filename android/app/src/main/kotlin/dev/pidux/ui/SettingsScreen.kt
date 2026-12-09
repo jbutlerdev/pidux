@@ -827,7 +827,7 @@ fun VoiceScreen(onBack: () -> Unit) {
                         val a = PiduxRepo.apiFor(server.id)
                         saving = true
                         scope.launch {
-                            val err = a.ttsConfigSet(dev.pidux.api.TtsServerCfg(
+                            val ok = a.ttsConfigSet(dev.pidux.api.TtsServerCfg(
                                 enabled = true,
                                 url = url.trim(),
                                 token = token.ifBlank { null },
@@ -837,7 +837,7 @@ fun VoiceScreen(onBack: () -> Unit) {
                                 prefetch = prefetch,
                             ))
                             saving = false
-                            if (err == null) {
+                            if (ok) {
                                 token = ""
                                 tokenSet = token.isNotBlank() || tokenSet
                                 // server voice/endpoint may have changed — local
@@ -848,8 +848,8 @@ fun VoiceScreen(onBack: () -> Unit) {
                                     android.widget.Toast.LENGTH_SHORT).show()
                             } else {
                                 android.widget.Toast.makeText(context,
-                                    "Save failed: $err",
-                                    android.widget.Toast.LENGTH_LONG).show()
+                                    "Couldn't reach the server to save",
+                                    android.widget.Toast.LENGTH_SHORT).show()
                             }
                         }
                     }, enabled = !saving && url.isNotBlank()) {
