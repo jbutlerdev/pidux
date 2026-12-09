@@ -186,7 +186,11 @@ CodeMirror 5 from assets (offline, 13 language modes, dark theme,
 Ctrl-S, close-brackets/active-line) in a WebView with a JS bridge; save
 is compare-and-swap with a reload-vs-overwrite conflict dialog; discard
 guard when leaving dirty. Entry points: tap a file chip in a user bubble,
-or Composer **+ → Open file…** (relative-path picker).
+or Composer **+ → Open file…**, which opens a real directory browser
+(`GET /api/sessions/{id}/files`: dirs first, sizes, dotfiles/symlinks/oversized
+never offered — the picker only lists what the editor would accept; typing a
+path remains as a footer affordance). On-device E2E: browse → open → edit →
+save writes to disk with the CAS hash.
 Settled open questions: session cwd only (a per-server allow-list can
 widen additively later), no save→pi notification yet (below).
 Remaining ideas: inject "user edited X" into the agent's context so its
@@ -325,6 +329,22 @@ capture entry point later; whether the endpoint config should be
 per-server or global (per-server matches the multi-daemon model).
 
 ## Shipped drive-bys (not numbered backlog items)
+
+- **Dead keep-alives no longer brick the app after a daemon restart
+  (v1.5.50).** OkHttp had `retryOnConnectionFailure(false)` app-wide to stop
+  prompt replays — side effect: every pooled socket dies when the daemon
+  restarts, and the app answered *everything* with "unexpected end of
+  stream" until process death. Retry is back on for idempotent traffic;
+  side-effecting POSTs (prompt/create/component actions/update apply…)
+  moved to dedicated no-retry clients, so neither a double-fire nor a
+  wedged pool can happen.
+
+- **Editor renders (v1.5.50).** Inside Android WebView, both the
+  `height:100%` chain and `position:absolute` computed `.CodeMirror` to
+  0px despite a 796px viewport (verified via an injected console bridge —
+  which stays wired to logcat). The page now pins pixel heights from
+  `innerHeight` on load and resize: static position + inline px is the
+  combination that paints.
 
 - **Compaction never blocks a send (v1.5.49).** `/compact` ran as a
   *synchronous* RPC call inside the HTTP handler: the gateway 504'd after

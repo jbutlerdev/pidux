@@ -5,10 +5,14 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -64,7 +68,15 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                     content = f.content
                     dirty = false
                     phase = Phase.Ready
-                    if (pageReady) web?.let { push(it, f.content, p) }
+                    var w = web
+                    // WebView may not be composed yet, and even composed,
+                    // the page may still be parsing; wait for the bridge.
+                    for (i in 0 until 50) {
+                        w = web
+                        if (w != null && pageReady && bridgeReady(w)) break
+                        kotlinx.coroutines.delay(40)
+                    }
+                    w?.let { push(it, f.content, p) }
                 }
             } catch (e: Exception) {
                 error = e.message ?: "read failed"
@@ -124,28 +136,10 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             when (phase) {
-                Phase.Pick -> Column(Modifier.padding(16.dp).verticalScroll(rememberScrollState())) {
-                    Text(
-                        "Open a file from this session's working directory. Paths are relative; " +
-                            "dotfiles and anything outside the session directory is refused.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    var pick by remember { mutableStateOf("") }
-                    OutlinedTextField(
-                        value = pick, onValueChange = { pick = it },
-                        label = { Text("path — e.g. notes/todo.md") },
-                        singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(12.dp))
-                    Button(onClick = {
-                        if (pick.isNotBlank()) {
-                            path = pick.trim()
-                            loadFile(path)
-                        }
-                    }) { Text("Open") }
-                }
+                Phase.Pick -> FilePicker(
+                    api = api, sid = sid,
+                    onPicked = { p -> path = p; loadFile(p) },
+                )
 
                 Phase.Loading -> Box(Modifier.fillMaxSize(), Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -177,12 +171,10 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                             settings.javaScriptEnabled = true
                             settings.builtInZoomControls = false
                             setBackgroundColor(0xFF101418.toInt())
-                            webViewClient = object : WebViewClient() {
-                                override fun onPageFinished(view: WebView, url: String?) {
-                                    pageReady = true
-                                    content?.let { push(view, it, path) }
-                                }
-                            }
+                            // Order matters: the client and bridge must exist
+                            // BEFORE loadUrl — file:// pages can finish during
+                            // the call itself, and a late-attached client
+                            // never sees onPageFinished (blank editor).
                             addJavascriptInterface(object : Any() {
                                 @JavascriptInterface
                                 fun onDirty(d: Boolean) { dirty = d }
@@ -190,8 +182,25 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                                 @JavascriptInterface
                                 fun requestSave() { doSave() }
                             }, "PiduxHost")
-                            loadUrl("file:///android_asset/cm/editor.html")
+                            webViewClient = object : WebViewClient() {
+                                override fun onPageFinished(view: WebView, url: String?) {
+                                    pageReady = true
+                                    content?.let { push(view, it, path) }
+                                }
+
+                                override fun onReceivedError(view: WebView, err: android.webkit.WebResourceRequest, e: android.webkit.WebResourceError) {
+                                    android.util.Log.w("PiduxEditor", "load error ${err.url}: ${e.description}")
+                                }
+                            }
+                            // JS console → logcat: blank-editor mysteries die here
+                            webChromeClient = object : android.webkit.WebChromeClient() {
+                                override fun onConsoleMessage(m: android.webkit.ConsoleMessage): Boolean {
+                                    android.util.Log.d("PiduxEditor", "${m.lineNumber()}: ${m.message()}")
+                                    return true
+                                }
+                            }
                             web = this
+                            loadUrl("file:///android_asset/cm/editor.html")
                         }
                     },
                 )
@@ -251,13 +260,135 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
 
 private enum class Phase { Pick, Loading, Ready, Error }
 
+/**
+ * The file picker: the session's working directory, browsed. The daemon
+ * already hides what the editor would refuse (dotfiles, symlinks,
+ * oversized, sensitive names), so everything here is openable — except
+ * huge directories, which it caps. Typing a path remains as a footer
+ * affordance for muscle-memory users and paths that just got created.
+ */
+@Composable
+private fun FilePicker(api: PiduxApi?, sid: String, onPicked: (String) -> Unit) {
+    var dir by remember { mutableStateOf("") }
+    var entries by remember { mutableStateOf<List<dev.pidux.api.FsEntry>?>(null) }
+    var listError by remember { mutableStateOf<String?>(null) }
+    var manual by remember { mutableStateOf(false) }
+    var pick by remember { mutableStateOf("") }
+
+    LaunchedEffect(dir) {
+        listError = null
+        entries = null
+        try {
+            entries = api?.fsList(sid, dir)?.entries
+                ?: emptyList<dev.pidux.api.FsEntry>()
+        } catch (e: Exception) {
+            listError = e.message ?: "listing failed"
+        }
+    }
+
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (dir.isNotEmpty()) {
+                TextButton(onClick = {
+                    dir = dir.substringBeforeLast('/', "")
+                }) { Text("↑") }
+            }
+            Text(
+                "this session / " + dir,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = { manual = !manual }) {
+                Text(if (manual) "Browse" else "Path…")
+            }
+        }
+        HorizontalDivider()
+        if (manual) {
+            Column(Modifier.padding(12.dp)) {
+                OutlinedTextField(
+                    value = pick, onValueChange = { pick = it },
+                    label = { Text("path relative to the session directory") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { if (pick.isNotBlank()) onPicked(pick.trim()) }) { Text("Open") }
+            }
+            HorizontalDivider()
+        }
+        val es = entries
+        when {
+            listError != null -> Column(Modifier.padding(16.dp)) {
+                Text(listError ?: "", color = MaterialTheme.colorScheme.error,
+                     style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = { dir = dir }) { Text("Retry") }
+            }
+            es == null -> Box(Modifier.fillMaxSize(), Alignment.Center) { CircularProgressIndicator() }
+            es.isEmpty() -> Box(Modifier.fillMaxSize().padding(24.dp), Alignment.Center) {
+                Text("nothing editable here", style = MaterialTheme.typography.bodyMedium,
+                     color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            else -> androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxSize()) {
+                items(es) { e ->
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable {
+                                if (e.dir) dir = if (dir.isEmpty()) e.name else "$dir/${e.name}"
+                                else onPicked(if (dir.isEmpty()) e.name else "$dir/${e.name}")
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            if (e.dir) androidx.compose.material.icons.Icons.Filled.Folder
+                            else androidx.compose.material.icons.Icons.Filled.Description,
+                            null,
+                            tint = if (e.dir) MaterialTheme.colorScheme.primary
+                                   else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            if (e.dir) e.name + "/" else e.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (!e.dir && e.size > 0) {
+                            Text(
+                                if (e.size < 1024) "${e.size} B"
+                                else "${e.size / 1024} KB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Hand the buffer to CodeMirror. JSONObject.quote handles every nasty char. */
 private fun push(view: WebView, text: String, path: String) {
-    view.evaluateJavascript(
-        "PiduxEditor.load(${org.json.JSONObject.quote(text)}, ${org.json.JSONObject.quote(path)})",
-        null,
-    )
+    // IIFE + try/catch: a bare top-level call under evaluateJavascript is
+    // parsed in global scope, where one SyntaxError once cost an hour; the
+    // wrapper keeps failures reportable instead of silently blank.
+    val js = "(function(){try{PiduxEditor.load(" + org.json.JSONObject.quote(text) + ", " +
+        org.json.JSONObject.quote(path) + "); return 'OK'}catch(e){return 'ERR '+(e&&e.stack?e.stack:e)}})()"
+    view.evaluateJavascript(js) { r ->
+        if (r?.contains("ERR") == true) android.util.Log.e("PiduxEditor", "load failed: " + r)
+    }
 }
+
+
+/** True once editor.html's script block has defined the bridge object. */
+private suspend fun bridgeReady(view: WebView): Boolean =
+    eval(view, "typeof PiduxEditor") == "object"
 
 /** evaluateJavascript returns the value JSON-encoded; unwrap it. */
 private suspend fun eval(view: WebView, js: String): String? =

@@ -35,9 +35,18 @@ class PiduxApi(
             .readTimeout(30, TimeUnit.SECONDS)
             .pingInterval(20, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
-            // never silently replay non-idempotent POSTs (prompt/create)
-            .retryOnConnectionFailure(false)
+            // Idempotent traffic MUST retry: after a daemon restart every
+            // pooled keep-alive socket is dead, and with retry off the app
+            // returned "unexpected end of stream" until process death.
+            .retryOnConnectionFailure(true)
             .build()
+    }
+
+    // Side-effecting POSTs (prompt, create, component actions, update
+    // apply…) ride this one: a replay could run a prompt twice. A false
+    // failure here is strictly better than a double fire.
+    private val once by lazy {
+        http.newBuilder().retryOnConnectionFailure(false).build()
     }
 
     // Slash commands can block server-side for minutes: /compact runs an LLM
@@ -45,6 +54,11 @@ class PiduxApi(
     // wait on an operator dialog. Same client, but no 20s call cap.
     private val longHttp by lazy {
         http.newBuilder().callTimeout(6, TimeUnit.MINUTES).readTimeout(6, TimeUnit.MINUTES).build()
+    }
+
+    /** Long-call twin of [once]: slow POSTs must not replay either. */
+    private val longOnce by lazy {
+        longHttp.newBuilder().retryOnConnectionFailure(false).build()
     }
 
     val isConfigured: Boolean get() = baseUrl.isNotBlank() && token.isNotBlank()
@@ -117,7 +131,7 @@ class PiduxApi(
             prompt?.let { if (it.isNotBlank()) append(",\"prompt\":${js(it)}") }
             append("}")
         }
-        json.decodeFromString<Session>(execute(req("/api/sessions", body)))
+        json.decodeFromString<Session>(execute(req("/api/sessions", body), once))
     }
 
     /** One base64 vision attachment travelling with a prompt. */
@@ -162,7 +176,7 @@ class PiduxApi(
         // /compact, longer if an extension waits on a dialog). Attachment
         // prompts upload megabytes — they get the long client too.
         val slow = text.trimStart().startsWith("/") || images.isNotEmpty() || files.isNotEmpty()
-        execute(req("/api/sessions/$id/prompt", body), if (slow) longHttp else http)
+        execute(req("/api/sessions/$id/prompt", body), if (slow) longOnce else once)
     }
 
     /** Fetch an attachment blob (daemon-extracted image) by its /api/... url. */
@@ -210,7 +224,7 @@ class PiduxApi(
             if (confirmed != null) add("\"confirmed\":$confirmed")
             if (cancelled) add("\"cancelled\":true")
         }
-        execute(req("/api/sessions/$id/ui", "{" + parts.joinToString(",") + "}"))
+        execute(req("/api/sessions/$id/ui", "{" + parts.joinToString(",") + "}"), once)
         Unit
     }
 
@@ -245,7 +259,7 @@ class PiduxApi(
      * component's owner (daemon subsystem or the publishing extension). */
     suspend fun componentAction(id: String, componentId: String, action: String, value: String) = call {
         execute(req("/api/sessions/$id/component_action",
-            "{\"id\":${js(componentId)},\"action\":${js(action)},\"value\":${js(value)}}"))
+            "{\"id\":${js(componentId)},\"action\":${js(action)},\"value\":${js(value)}}"), once)
         Unit
     }
 
@@ -268,7 +282,7 @@ class PiduxApi(
     }
 
     suspend fun generateName(id: String): Session = call {
-        json.decodeFromString<Session>(execute(req("/api/sessions/$id/name", "{\"generate\":true}")))
+        json.decodeFromString<Session>(execute(req("/api/sessions/$id/name", "{\"generate\":true}"), once))
     }
 
     suspend fun deleteSession(id: String, purge: Boolean = false) = call {
@@ -300,6 +314,11 @@ class PiduxApi(
             execute(req("/api/sessions/$id/file?path=" + java.net.URLEncoder.encode(path, "UTF-8"))))
     }
 
+    suspend fun fsList(id: String, dir: String): FsListResp = call {
+        json.decodeFromString<FsListResp>(
+            execute(req("/api/sessions/$id/files?path=" + java.net.URLEncoder.encode(dir, "UTF-8"))))
+    }
+
     /** Returns null on success, or the current server hash on conflict. */
     suspend fun fsWrite(id: String, path: String, content: String, baseHash: String): String? = call {
         val body = json.encodeToString(FsWriteReq.serializer(), FsWriteReq(path, content, baseHash))
@@ -326,7 +345,7 @@ class PiduxApi(
      *  build when channel="main") and restart itself. */
     suspend fun updateApply(version: String, channel: String = "releases") = call {
         execute(req("/api/update/apply",
-            "{\"version\":${js(version)},\"channel\":${js(channel)}}"))
+            "{\"version\":${js(version)},\"channel\":${js(channel)}}"), once)
         Unit
     }
 }

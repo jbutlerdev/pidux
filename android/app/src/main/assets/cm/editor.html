@@ -9,8 +9,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
 <link rel="stylesheet" href="lib/codemirror.min.css">
 <style>
-  html, body { margin: 0; padding: 0; height: 100%; background: #101418; }
-  .CodeMirror { height: 100%; font-size: 13px; font-family: monospace; line-height: 1.45; }
+  html, body { margin: 0; padding: 0; height: 100%; background: #101418; overflow: hidden; }
+  /* Height comes from JS (pixel inline style): percentage chains AND
+     absolute positioning both computed to 0px in Android WebView here.
+     Static + inline px is the combination that renders. */
+  .CodeMirror { font-size: 13px; font-family: monospace; line-height: 1.45; }
   /* readable dark theme without shipping a theme file */
   .CodeMirror { color: #e6e6e6; }
   .CodeMirror-gutters { background: #101418; border-right: 1px solid #2a3138; }
@@ -43,10 +46,21 @@
 <script src="addon/selection/active-line.min.js"></script>
 </head>
 <body>
+<script>console.log('EDITOR PAGE BOOT href=' + location.href + ' cm=' + (typeof CodeMirror));</script>
 <textarea id="src"></textarea>
 <script>
 var cm = null;
 var dirty = false;
+
+function fitToViewport() {
+  // Android WebView has been observed computing html/body height:100% as
+  // 0px despite a 796px viewport — trust innerHeight, not the percentage
+  // chain, or the editor renders invisibly tall-zero.
+  var h = window.innerHeight || document.documentElement.clientHeight || 0;
+  document.documentElement.style.height = h + "px";
+  document.body.style.height = h + "px";
+  return h;
+}
 
 function modeFor(path) {
   var m = /(?:^|\.)([a-z0-9]+)$/i.exec(path || "");
@@ -71,8 +85,10 @@ window.PiduxEditor = {
   load: function (text, path) {
     var m = modeFor(path);
     if (cm) cm.toTextArea();
+    var h = fitToViewport();
     cm = CodeMirror.fromTextArea(document.getElementById("src"), {
       mode: m,
+      height: h > 0 ? h + "px" : "100%",
       lineNumbers: true,
       lineWrapping: false,
       autoCloseBrackets: true,
@@ -82,6 +98,12 @@ window.PiduxEditor = {
       tabSize: 2
     });
     cm.setValue(text || "");
+    // belt and braces: the option height + an explicit inline nudge after
+    // layout settles (WebView has been observed reporting innerHeight late)
+    setTimeout(function () {
+      var h = fitToViewport();
+      if (cm && h > 0) { cm.getWrapperElement().style.height = h + "px"; cm.refresh(); }
+    }, 50);
     dirty = false;
     cm.on("change", function () {
       if (!dirty) { dirty = true; if (window.PiduxHost) PiduxHost.onDirty(true); }
@@ -93,6 +115,10 @@ window.PiduxEditor = {
 };
 
 // Ctrl/Cmd+S on a keyboard (tablet keyboards exist).
+window.addEventListener("resize", function () {
+  var h = fitToViewport();
+  if (cm && h > 0) { cm.getWrapperElement().style.height = h + "px"; cm.refresh(); }
+});
 window.addEventListener("keydown", function (e) {
   if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); window.PiduxEditor.save(); }
 });

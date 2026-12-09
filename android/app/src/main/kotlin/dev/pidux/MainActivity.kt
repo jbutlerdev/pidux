@@ -282,8 +282,11 @@ class MainActivity : ComponentActivity() {
                                     sessionId = entry.arguments?.getString("id") ?: "",
                                     onBack = { nav.popBackStack() },
                                     onOpenFile = { path ->
+                                        // sid is a full URL — must be re-encoded
+                                        // into the route (a raw "https://…" makes
+                                        // the route unmatchable and crashes nav).
                                         nav.navigate(
-                                            "editor/" + (entry.arguments?.getString("sid") ?: "") + "/" +
+                                            "editor/" + Uri.encode(entry.arguments?.getString("sid") ?: "") + "/" +
                                                 (entry.arguments?.getString("id") ?: "") + "/" + Uri.encode(path),
                                         )
                                     },
