@@ -1473,7 +1473,16 @@ func writeErr(w http.ResponseWriter, code int, msg string) {
 func logMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/ws") {
-			log.Println(r.Method, path.Clean(r.URL.Path))
+			// client tag: which app is hammering us? (UA prefix only —
+			// full strings are long; the pidux app identifies itself)
+			ua := r.UserAgent()
+			if len(ua) > 24 {
+				ua = ua[:24]
+			}
+			if ua == "" {
+				ua = "-"
+			}
+			log.Println(r.Method, path.Clean(r.URL.Path), "|", ua, r.RemoteAddr)
 		}
 		next.ServeHTTP(w, r)
 	})

@@ -224,6 +224,20 @@ class MainActivity : ComponentActivity() {
                                                          color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 }
                                             }
+                                        } else if (overlay == "editor" && editorTarget != null) {
+                                            // REPLACE the chat pane — as a sibling overlay the
+                                            // ChatScreen stayed composed and its 3.5s poll kept
+                                            // hammering /session + /messages (and recomposing
+                                            // behind the WebView), which made the editor's
+                                            // typing feel like mud. Composed-away chat =
+                                            // its loops die on their own.
+                                            val (esrv, esid, epath) = editorTarget!!
+                                            EditorScreen(
+                                                api = PiduxRepo.apiFor(esrv),
+                                                sid = esid,
+                                                initialPath = epath,
+                                                onBack = { editorTarget = null },
+                                            )
                                         } else {
                                             // key() so switching sessions resets ChatScreen state
                                             key(d.second) {
@@ -254,14 +268,6 @@ class MainActivity : ComponentActivity() {
                                     )
                                     "display" -> DisplayScreen(onBack = { overlay = "settings" })
                                     "voice" -> VoiceScreen(onBack = { overlay = "settings" })
-                                    "editor" -> editorTarget?.let { (esrv, esid, epath) ->
-                                        EditorScreen(
-                                            api = PiduxRepo.apiFor(esrv),
-                                            sid = esid,
-                                            initialPath = epath,
-                                            onBack = { editorTarget = null },
-                                        )
-                                    }
                                     "new" -> NewSessionScreen(
                                         onBack = { overlay = null },
                                         onCreated = { sid, id -> detail = sid to id; overlay = null },
