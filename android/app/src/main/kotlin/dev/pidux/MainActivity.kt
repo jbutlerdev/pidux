@@ -137,6 +137,7 @@ class MainActivity : ComponentActivity() {
                         prefetch = prefs[KEY_TTS_PREFETCH] ?: false,
                         speed = prefs[KEY_TTS_SPEED] ?: 1f,
                         rewrite = prefs[KEY_TTS_REWRITE] ?: false,
+                        cacheCount = prefs[KEY_TTS_CACHE_N] ?: 5,
                     ))
                     configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")

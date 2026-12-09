@@ -41,6 +41,7 @@ import dev.pidux.KEY_TTS_TOKEN
 import dev.pidux.KEY_TTS_VOICE
 import dev.pidux.KEY_TTS_SPEED
 import dev.pidux.KEY_TTS_REWRITE
+import dev.pidux.KEY_TTS_CACHE_N
 import dev.pidux.KEY_TTS_PREFETCH
 import dev.pidux.dataStore
 import dev.pidux.api.DaemonUpdateStatus
@@ -440,6 +441,33 @@ fun SettingsScreen(
                         })
                     },
                 )
+                if (tts.prefetch) {
+                    var nText by remember(tts.cacheCount) { mutableStateOf(tts.cacheCount.toString()) }
+                    OutlinedTextField(
+                        value = nText,
+                        onValueChange = { d ->
+                            if (d.all { it.isDigit() } && d.length <= 2) {
+                                nText = d
+                                val v = d.toIntOrNull()?.coerceIn(1, 20)
+                                if (v != null && v != tts.cacheCount) {
+                                    PiduxRepo.setTts(tts.copy(cacheCount = v))
+                                    scope.launch { context.dataStore.edit { it[KEY_TTS_CACHE_N] = v } }
+                                }
+                            }
+                        },
+                        label = { Text("Pre-cache messages") },
+                        supportingText = {
+                            Text("how many of the newest replies to prepare per conversation " +
+                                "(the LLM rewrite runs only on the newest; archived " +
+                                "conversations are wiped)")
+                        },
+                        singleLine = true,
+                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
+                        modifier = Modifier.width(200.dp),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
                 TextButton(onClick = {
                     scope.launch {
                         dev.pidux.ui.Tts.busy.value = "test"

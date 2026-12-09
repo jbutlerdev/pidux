@@ -270,23 +270,26 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
     val ttsCfgPre by PiduxRepo.tts.collectAsState()
     LaunchedEffect(messages.size, ttsCfgPre) {
         if (!ttsCfgPre.usable || !ttsCfgPre.prefetch) return@LaunchedEffect
-        messages.takeLast(10).forEach { m ->
-            if (m.role == "assistant" && m.text.isNotBlank()) {
-                val spoken = Tts.plain(m.text)
-                if (spoken.isNotBlank()) {
-                    val cfg = ttsCfgPre
-                    launch(Dispatchers.IO) {
-                        // With LLM rewrite on, pre-warm pays the model call too
-                        // (both features are opt-in; the result is cached).
-                        val rw: SpeechRewriter? = api?.let { a ->
-                            object : SpeechRewriter {
-                                override suspend fun rewrite(t: String) = a.ttsRewrite(t)
-                            }
-                        }
-                        val prepared = Tts.prepare(cfg, spoken, rw)
-                        Tts.fetch(context, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed))
-                    }
-                }
+        val cfg = ttsCfgPre
+        val rw: SpeechRewriter? = api?.let { a ->
+            object : SpeechRewriter {
+                override suspend fun rewrite(t: String) = a.ttsRewrite(t)
+            }
+        }
+        // Pre-cache the last N assistant replies (Settings → Voice). The
+        // LLM rewrite — the expensive, model-backed step — is reserved for
+        // the newest reply (the one you actually listen to); older replies
+        // still synthesise plain, and tapping one mid-conversation pays
+        // the rewrite on demand.
+        val recent = messages.filter { it.role == "assistant" && it.text.isNotBlank() }
+            .takeLast(cfg.cacheCount.coerceIn(1, 20))
+        recent.forEachIndexed { idx, m ->
+            val spoken = Tts.plain(m.text)
+            if (spoken.isBlank()) return@forEachIndexed
+            val isLatest = idx == recent.lastIndex
+            launch(Dispatchers.IO) {
+                val prepared = if (isLatest) Tts.prepare(context, cfg, spoken, rw, sessionId) else spoken
+                Tts.fetch(context, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sessionId)
             }
         }
     }
@@ -879,7 +882,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                         "custom", "model_change", "thinking_level_change" ->
                             CenterHint(m.text.ifBlank { m.role })
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
-                                       time = fmtClock(m.ts),
+                                       time = fmtClock(m.ts), sid = sessionId,
                                        api = api,
                                        pal = pal,
                                        maxWidth = bubbleMax,
@@ -1447,6 +1450,7 @@ private fun splitAttachments(text: String): Pair<List<String>, String> {
 @Composable
 private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    time: String = "",
+                   sid: String = "",
                    markdown: Boolean = false,
                    maxWidth: Dp = 340.dp,
                    pal: PiduxRepo.ChatPalette = PiduxRepo.ChatPalette(),
@@ -1584,7 +1588,7 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                                         override suspend fun rewrite(t: String) = a.ttsRewrite(t)
                                     }
                                 }
-                                SpeakerButton(spoken, ttsCfg, bubContent, rw)
+                                SpeakerButton(spoken, ttsCfg, bubContent, rw, sid)
                             }
                         }
                     }
@@ -1599,7 +1603,7 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
  *  global busy/playing keys so pre-fetch results light it up instantly. */
 @Composable
 private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color,
-                          rewriter: SpeechRewriter?) {
+                          rewriter: SpeechRewriter?, sid: String) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     val k = Tts.key(cfg.url, spoken, cfg.speed)
@@ -1612,9 +1616,9 @@ private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color,
                 scope.launch {
                     Tts.busy.value = k
                     // LLM narration rewrite (if on) happens under the spinner —
-                    // it's a model call and can take tens of seconds.
-                    val prepared = Tts.prepare(cfg, spoken, rewriter)
-                    val f = Tts.fetch(ctx, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed))
+                    // cached per message, so only the first listen pays.
+                    val prepared = Tts.prepare(ctx, cfg, spoken, rewriter, sid)
+                    val f = Tts.fetch(ctx, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sid)
                     Tts.busy.value = null
                     when {
                         f == null -> android.widget.Toast.makeText(ctx,

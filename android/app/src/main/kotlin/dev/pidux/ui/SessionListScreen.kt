@@ -49,6 +49,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
     val archived by PiduxRepo.archivedSessions.collectAsState()
     var showArchived by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val ctx = androidx.compose.ui.platform.LocalContext.current
     val selected = remember { mutableStateListOf<String>() }
     val connected by PiduxRepo.connected.collectAsState()
     val previews by PiduxRepo.previews.collectAsState()
@@ -91,8 +92,11 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                             val owner = allShown.associate { it.id to it.serverId }
                             scope.launch {
                                 ids.groupBy { owner[it] ?: "" }.forEach { (sid, group) ->
-                                    if (sid.isNotEmpty())
+                                    if (sid.isNotEmpty()) {
                                         runCatching { PiduxRepo.apiFor(sid).bulkArchive(group, to) }
+                                        // an archived conversation's TTS footprint is dead weight
+                                        if (to) group.forEach { dev.pidux.ui.Tts.clearSession(ctx, it) }
+                                    }
                                 }
                                 selected.clear()
                                 PiduxRepo.refreshAll()
@@ -238,6 +242,8 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                         if (rowW > 0f && kotlin.math.abs(offX) >= rowW * 0.4f) {
                                             scope.launch {
                                                 runCatching { PiduxRepo.apiFor(s.serverId).archive(s.id, !s.archived) }
+                                                // wipe cached audio + narration when archiving
+                                                if (!s.archived) dev.pidux.ui.Tts.clearSession(ctx, s.id)
                                                 PiduxRepo.refreshAll()
                                             }
                                         }
