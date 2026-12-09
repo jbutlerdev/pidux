@@ -62,6 +62,12 @@ type Server struct {
 
 	// ttsS is the server-side speech engine (config, cache, prefetch worker).
 	ttsS *tts.Service
+
+	// coalescing timers for TTS prefetch: agent_settled fires at every
+	// message boundary; only the last settle before quiet earns a
+	// synthesis (see ttsPrefetchLast).
+	ptmu    sync.Mutex
+	ptimers map[string]*time.Timer
 }
 
 type promptStamp struct {
