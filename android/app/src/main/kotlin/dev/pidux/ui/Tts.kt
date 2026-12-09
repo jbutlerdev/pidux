@@ -44,13 +44,47 @@ object Tts {
             .digest((url + "\u0000" + text + "\u0000" + speed).toByteArray())
             .joinToString("") { "%02x".format(it) }.take(32)
 
+    /** Per-session filename tag so archiving can wipe a conversation's
+     *  whole TTS footprint (audio + narration) in one prefix sweep. */
+    private fun tag(sid: String?): String =
+        sid?.let { MessageDigest.getInstance("SHA-256").digest(it.toByteArray())
+            .joinToString("") { b -> "%02x".format(b) }.take(8) + "_" } ?: ""
+
+    /** Cached narration text (the LLM rewrite), keyed per conversation +
+     *  original message so tapping the same reply twice is instant —
+     *  no second model call, and the audio key stays stable too. */
+    private fun rwFile(ctx: Context, sid: String?, orig: String): File {
+        val h = MessageDigest.getInstance("SHA-256")
+            .digest((sid + "\u0000" + orig).toByteArray())
+            .joinToString("") { "%02x".format(it) }.take(32)
+        return File(ctx.cacheDir, "tts_rw_${tag(sid)}$h.txt")
+    }
+
     /** Optionally rewrite [text] into natural spoken narration via the
-     *  daemon's pi (Settings → Voice → LLM speech rewrite). Falls back to
-     *  the original text on any failure — the speaker must never depend
-     *  on the model call succeeding. */
-    suspend fun prepare(cfg: PiduxRepo.TtsConfig, text: String,
-                        rewriter: SpeechRewriter?): String =
-        if (!cfg.rewrite || rewriter == null) text else rewriter.rewrite(text) ?: text
+     *  daemon's pi (Settings → Voice → LLM speech rewrite). The result is
+     *  persisted per message, so repeat plays never re-pay the model.
+     *  Falls back to the original text on any failure — the speaker must
+     *  never depend on the model call succeeding. */
+    suspend fun prepare(ctx: Context, cfg: PiduxRepo.TtsConfig, text: String,
+                        rewriter: SpeechRewriter?, sid: String? = null): String {
+        if (!cfg.rewrite || rewriter == null) return text
+        val f = rwFile(ctx, sid, text)
+        if (f.length() > 0) return f.readText().ifBlank { text }
+        val out = try { rewriter.rewrite(text) } catch (e: Exception) { null } ?: return text
+        runCatching { f.writeText(out) }
+        return out
+    }
+
+    /** Drop every cached audio + narration file for one conversation
+     *  (called when a session is archived). */
+    fun clearSession(ctx: Context, sid: String) {
+        val t = tag(sid)
+        runCatching {
+            ctx.cacheDir.listFiles()
+                ?.filter { it.name.startsWith("tts_$t") || it.name.startsWith("tts_rw_$t") }
+                ?.forEach { it.delete() }
+        }
+    }
 
     private fun cacheFile(ctx: Context, k: String) = File(ctx.cacheDir, "tts_$k.audio")
 
@@ -59,20 +93,28 @@ object Tts {
      *  back into one wav: real-world engines routinely choke on oversized
      *  inputs (the lab Kokoro 500s beyond ~200 chars despite advertising a
      *  400-char chunker), and agent replies are routinely thousands. */
-    suspend fun fetch(ctx: Context, cfg: PiduxRepo.TtsConfig, text: String, k: String): File? {
+    suspend fun fetch(ctx: Context, cfg: PiduxRepo.TtsConfig, text: String, k: String,
+                      sid: String? = null): File? {
         if (!cfg.usable || text.isBlank()) return null
-        val f = cacheFile(ctx, k)
+        val f = File(ctx.cacheDir, "tts_${tag(sid)}$k.audio")
         if (f.length() > 0) return f
         return withContext(Dispatchers.IO) {
             val parts = splitForSpeech(text)
             val pieces = mutableListOf<Pair<ByteArray, ByteArray>>() // fmt, pcm
             for (p in parts) {
-                val wav = requestWav(cfg, p) ?: run {
-                    Log.w("pidux-tts", "chunk failed (${parts.size} parts)")
-                    return@withContext null
+                var wav = requestWav(cfg, p)
+                if (wav == null) {
+                    // The server may be mid-recycle (it restarts itself on
+                    // allocator pressure and every N requests) — give it a
+                    // beat and try the chunk once more before giving up.
+                    kotlinx.coroutines.delay(6_000)
+                    wav = requestWav(cfg, p)
                 }
-                wavPcm(wav)?.let { pieces += it }
-                    ?: run { return@withContext null }
+                wav?.let { w -> wavPcm(w)?.let { pieces += it } ?: run { return@withContext null } }
+                    ?: run {
+                        Log.w("pidux-tts", "chunk failed (${parts.size} parts)")
+                        return@withContext null
+                    }
             }
             if (pieces.isEmpty()) return@withContext null
             val tmp = File(f.absolutePath + ".tmp")

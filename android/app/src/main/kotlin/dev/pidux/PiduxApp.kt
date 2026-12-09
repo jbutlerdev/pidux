@@ -44,6 +44,7 @@ val KEY_TTS_PREFETCH = booleanPreferencesKey("tts_prefetch")
 val KEY_TTS_VOICE = stringPreferencesKey("tts_voice")
 val KEY_TTS_SPEED = androidx.datastore.preferences.core.floatPreferencesKey("tts_speed")
 val KEY_TTS_REWRITE = booleanPreferencesKey("tts_rewrite")
+val KEY_TTS_CACHE_N = androidx.datastore.preferences.core.intPreferencesKey("tts_cache_n")
 
 class PiduxApp : Application() {
     override fun onCreate() {

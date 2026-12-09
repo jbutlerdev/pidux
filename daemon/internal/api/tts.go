@@ -54,8 +54,18 @@ func (s *Server) handleTtsRewrite(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	prompt := narrationInstructions + "\n\nText to narrate:\n---\n" + text + "\n---"
-	cmd := exec.CommandContext(ctx, "pi", "-p", prompt)
+	cmd := exec.CommandContext(ctx, "pi", "--no-session", "-p", prompt)
 	cmd.Dir = os.TempDir() // neutral cwd: no repo/AGENTS.md context in a TTS prompt
+	// Strip PIDUX_* so the pi extension stays inert: without this the
+	// one-shot registers itself with the daemon as a real session and
+	// pollutes the user's session list with TTS plumbing.
+	env := make([]string, 0, len(os.Environ()))
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "PIDUX_") {
+			env = append(env, e)
+		}
+	}
+	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
