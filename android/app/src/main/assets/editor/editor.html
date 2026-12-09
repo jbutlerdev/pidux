@@ -59,6 +59,22 @@ require(['vs/editor/editor.main'], function () {
     wordWrap: 'off',
     scrollBeyondLastLine: false,
     automaticLayout: false,
+    // Unisoc-tab survivability: the suggestion/hover/occurrence engines
+    // re-tokenize around the caret on every keystroke — on a phone-grade
+    // SoC that IS the lag. Typing matters more than IntelliSense here.
+    quickSuggestions: false,
+    suggestOnTriggerCharacters: false,
+    parameterHints: { enabled: false },
+    hover: { enabled: false },
+    occurrencesHighlight: false,
+    matchingBrackets: true,
+    renderLineHighlight: 'line',
+    renderWhitespace: 'none',
+    dragAndDrop: false,
+    smoothScrolling: false,
+    cursorBlinking: 'solid',
+    animations: { scrollBeyondLastLine: 'none' },
+    padding: { top: 4, bottom: 4 },
     renderLineHighlight: 'all',
     tabSize: 2,
     padding: { top: 6 },

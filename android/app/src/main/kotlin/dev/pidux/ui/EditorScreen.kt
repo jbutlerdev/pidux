@@ -411,7 +411,7 @@ private fun FilePicker(api: PiduxApi?, sid: String, onPicked: (String) -> Unit) 
 /** Hand the buffer to Monaco. Returns true once the model actually lands
  *  (load() reports false while require() is still booting). JSONObject.quote
  *  handles every nasty char. */
-private fun push(view: WebView, text: String, path: String, nonce: String): Boolean {
+private suspend fun push(view: WebView, text: String, path: String, nonce: String): Boolean {
     // IIFE + try/catch: a bare top-level call under evaluateJavascript is
     // parsed in global scope, where one SyntaxError once cost an hour; the
     // wrapper keeps failures reportable instead of silently blank.
@@ -419,15 +419,17 @@ private fun push(view: WebView, text: String, path: String, nonce: String): Bool
         org.json.JSONObject.quote(text) + ", " + org.json.JSONObject.quote(path) + ", " +
         org.json.JSONObject.quote(nonce) +
         "))}catch(e){return 'ERR '+(e&&e.stack?e.stack:e)}})()"
-    var ok = false
-    val latch = java.util.concurrent.CountDownLatch(1)
-    view.evaluateJavascript(js) { r ->
-        ok = r?.contains("true") == true
-        if (r?.contains("ERR") == true) android.util.Log.e("PiduxEditor", "load failed: " + r)
-        latch.countDown()
+    // suspendCancellableCoroutine, NOT a latch: the evaluateJavascript
+    // callback is posted to the main looper, and the load loop runs on
+    // main — latch.await starved its own callback, freezing the UI one
+    // full second per attempt (the "runs like shit" report). Suspend
+    // yields instead; the callback resumes us.
+    return suspendCancellableCoroutine { cont ->
+        view.evaluateJavascript(js) { r ->
+            if (r?.contains("ERR") == true) android.util.Log.e("PiduxEditor", "load failed: " + r)
+            cont.resume(r?.contains("true") == true)
+        }
     }
-    latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
-    return ok
 }
 
 
