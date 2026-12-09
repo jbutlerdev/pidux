@@ -28,6 +28,7 @@ window.MonacoEnvironment = {
 <script>
 var editor = null;
 var dirty = false;
+var lastNonce = null;
 var ready = false;
 
 require.config({ paths: { vs: 'vs' } });
@@ -57,7 +58,7 @@ require(['vs/editor/editor.main'], function () {
     lineNumbers: 'on',
     wordWrap: 'off',
     scrollBeyondLastLine: false,
-    automaticLayout: true,
+    automaticLayout: false,
     renderLineHighlight: 'all',
     tabSize: 2,
     padding: { top: 6 },
@@ -66,6 +67,26 @@ require(['vs/editor/editor.main'], function () {
 
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, function () {
     if (window.PiduxHost) PiduxHost.requestSave();
+  });
+
+  // automaticLayout polls on a timer and fights the IME when the soft
+  // keyboard toggles (visible as editor flash + keyboard bouncing back);
+  // layout on real resize events, debounced instead.
+  var rt = 0;
+  window.addEventListener('resize', function () {
+    clearTimeout(rt);
+    rt = setTimeout(function () { if (editor) editor.layout(); }, 120);
+  });
+
+  // Tap always raises the keyboard: if the textarea is already focused
+  // (e.g. right after BACK dismissed the IME), a tap changes nothing and
+  // Android keeps the keyboard hidden. Blur + refocus forces the signal.
+  document.getElementById('editor').addEventListener('pointerdown', function () {
+    var ta = editor && editor.getDomNode() && editor.getDomNode().querySelector('.inputarea');
+    if (ta && document.activeElement === ta) {
+      ta.blur();
+      setTimeout(function () { ta.focus(); }, 0);
+    }
   });
 
   ready = true;
@@ -101,8 +122,12 @@ function langFor(path) {
 
 window.PiduxEditor = {
   ready: function () { return ready; },
-  load: function (text, path) {
+  load: function (text, path, nonce) {
     if (!ready) return false;
+    // Same buffer already loaded: succeed idempotently. Without this the
+    // push() retry storm re-created the model every 40ms, refocus()d, and
+    // the keyboard popped back every time you dismissed it.
+    if (nonce && nonce === lastNonce) return true;
     // unique URI per load: push() retries until Monaco boots, and a fixed
     // URI would collide with the model a half-finished attempt registered.
     var uri = monaco.Uri.parse("file:///" + encodeURI(path || "untitled") +
@@ -115,7 +140,12 @@ window.PiduxEditor = {
     model.onDidChangeContent(function () {
       if (!dirty) { dirty = true; if (window.PiduxHost) PiduxHost.onDirty(true); }
     });
-    editor.focus();
+    lastNonce = nonce || null;
+    // Deliberately NO editor.focus() here: a programmatic focus on load
+    // leaves the hidden textarea focused, and a later real tap then causes
+    // no focus CHANGE — so Android never raises the keyboard. (It also
+    // re-fired on every retry push: the keyboard bounced back when
+    // dismissed. Both bugs die by not grabbing focus at load.)
     return true;
   },
   getText: function () { return editor ? editor.getValue() : ""; },
