@@ -114,6 +114,7 @@ func main() {
 	// api server's prompt path, so scheduled check-ins are ordinary messages.
 	// Schedules live in the db, so they survive pi/daemon restarts.
 	cronSched := cron.NewScheduler(cronStore, srv, srv.CronStatus, 15*time.Second)
+	cronSched.OnJobsChanged(srv.CronJobsChanged)
 	cronSched.Start()
 
 	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: srv.Handler()}

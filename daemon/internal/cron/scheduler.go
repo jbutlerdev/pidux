@@ -25,7 +25,14 @@ type Scheduler struct {
 	status   StatusFunc
 	interval time.Duration
 	stop     chan struct{}
+	// onChange is called with each session whose jobs the tick mutated
+	// (fires, skips) — the api server re-renders the cron card through it.
+	onChange func(sessionID, jobID string)
 }
+
+// OnJobsChanged installs the mutation callback (usually the server's
+// cronChanged fan-out). Optional; the scheduler runs without it.
+func (s *Scheduler) OnJobsChanged(fn func(sessionID, jobID string)) { s.onChange = fn }
 
 func NewScheduler(store *Store, firer Firer, status StatusFunc, interval time.Duration) *Scheduler {
 	if interval <= 0 {
@@ -66,13 +73,24 @@ func (s *Scheduler) tick() {
 		log.Printf("cron: due scan: %v", err)
 		return
 	}
-	for _, j := range due {
+	// Sessions the tick touched (fires and skips alike); their cards get
+	// re-rendered once at the end so "next …" / "last …" never lie.
+	type touched struct{ sessionID, jobID string }
+	var changed []touched
+	note := func(j *Job) {
+		if s.onChange != nil {
+			changed = append(changed, touched{j.SessionID, j.ID})
+		}
+	}
+	for i := range due {
+		j := &due[i]
 		if j.Enabled && s.status != nil && s.status(j.SessionID) == "running" {
 			// Open question from the backlog (max concurrency when a fire
 			// lands mid-run): we SKIP rather than queue — a check-in that
 			// finds the agent already working is redundant, and piling up
 			// follow-ups would spam the transcript. The next slot retries.
 			_ = s.store.MarkFired(j.ID, time.Now(), "skipped", "session running")
+			note(j)
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -81,9 +99,14 @@ func (s *Scheduler) tick() {
 		if err != nil {
 			_ = s.store.MarkFired(j.ID, time.Now(), "error", err.Error())
 			log.Printf("cron: job %s (%s) fire failed: %v", j.ID, j.Name, err)
+			note(j)
 			continue
 		}
 		_ = s.store.MarkFired(j.ID, time.Now(), "ok", disp)
 		log.Printf("cron: job %s (%s) fired (%s)", j.ID, j.Name, disp)
+		note(j)
+	}
+	for _, c := range changed {
+		s.onChange(c.sessionID, c.jobID)
 	}
 }

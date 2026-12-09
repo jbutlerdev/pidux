@@ -182,3 +182,20 @@ data class ServerEvent(
     /** which upstream emitted this event (client-side tag) */
     val serverId: String = "",
 )
+
+// ── file editing ────────────────────────────────────────────────────────
+@Serializable
+data class FsFile(
+    val path: String,
+    val content: String,
+    val hash: String,
+    val size: Long = 0,
+    val mtime: String = "",
+    val new: Boolean = false,
+)
+
+@Serializable
+data class FsWriteReq(val path: String, val content: String, val baseHash: String)
+
+@Serializable
+data class ConflictResp(val error: String = "", val hash: String = "", val detail: String = "")

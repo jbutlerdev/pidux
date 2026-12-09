@@ -36,8 +36,9 @@ type Manager struct {
 
 	// Prompts pi rejected because compaction was in progress, held here and
 	// retried (in send order) when the session frees up; see Prompt/flushQueued.
-	qmu    sync.Mutex
-	queued map[string][]*queuedPrompt
+	qmu        sync.Mutex
+	queued     map[string][]*queuedPrompt
+	compacting map[string]bool // sessions with an in-flight /compact (queue prompts preemptively)
 
 	// stopping is set during daemon Shutdown so waitExit records children as
 	// "idle" (resume-all material) rather than "exited" (observed death).
@@ -69,7 +70,7 @@ func NewManager(d *db.DB, h *hub.Hub, t *tail.Manager, sessionsDir, piBin string
 		piBin = "pi"
 	}
 	return &Manager{db: d, hub: h, tails: t, sessionsDir: sessionsDir, piBin: piBin,
-		procs: map[string]*Proc{}, queued: map[string][]*queuedPrompt{}}
+		procs: map[string]*Proc{}, queued: map[string][]*queuedPrompt{}, compacting: map[string]bool{}}
 }
 
 // queuedPrompt is a prompt the agent (pi) refused because compaction was
@@ -430,6 +431,14 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 	if len(images) > 0 {
 		cmd["images"] = images
 	}
+	// Preemptive queue while a /compact is in flight: pi's event loop is
+	// inside the summarisation call and may not answer this command at all
+	// (the 30s timeout used to surface as a plain send failure), so we do
+	// not depend on pi's refusal string here. The string match below stays
+	// as the backstop for pi's own auto-compactions.
+	if deliverAs == "" && m.IsCompacting(id) {
+		return m.enqueue(id, text, images, "compaction in flight"), nil
+	}
 	resp, err := m.Command(id, cmd, 30*time.Second)
 	if err != nil {
 		// pi refuses prompts while compaction runs ("Cannot submit a prompt
@@ -437,16 +446,7 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 		// babysit retries for an LLM call they cannot see: hold the message
 		// here and deliver it when the session frees up.
 		if deliverAs == "" && strings.Contains(err.Error(), "compaction is in progress") {
-			m.qmu.Lock()
-			// Append (FIFO): several messages typed during one compaction must
-			// all be delivered, in order — a single slot would silently drop
-			// all but the last.
-			m.queued[id] = append(m.queued[id], &queuedPrompt{text: text, images: images, received: time.Now()})
-			m.qmu.Unlock()
-			log.Printf("hosted %s: queued prompt behind compaction (%d chars)", id, len(text))
-			// handlePrompt broadcasts the user_prompt event (disposition
-			// "queued") — broadcasting here too would double the client bubble.
-			return &Response{Success: true, Data: json.RawMessage(`{"disposition":"queued"}`)}, nil
+			return m.enqueue(id, text, images, "pi refused during compaction"), nil
 		}
 		return resp, err
 	}
@@ -531,6 +531,38 @@ func (m *Manager) updateModel(id, provider, modelID string) {
 		_ = m.db.UpsertSession(s)
 		ingest.BroadcastSession(m.db, m.hub, id)
 	}
+}
+
+// enqueue parks a prompt for delivery when the session next frees. FIFO:
+// several messages typed during one compaction must all arrive, in order.
+// The queue lives in the daemon (server side) — the app may background,
+// lose the WS, or be killed while the summarisation runs.
+func (m *Manager) enqueue(id, text string, images []ImageContent, why string) *Response {
+	m.qmu.Lock()
+	m.queued[id] = append(m.queued[id], &queuedPrompt{text: text, images: images, received: time.Now()})
+	m.qmu.Unlock()
+	log.Printf("hosted %s: queued prompt behind compaction (%d chars, %s)", id, len(text), why)
+	// handlePrompt broadcasts the user_prompt event (disposition "queued")
+	// — broadcasting here too would double the client bubble.
+	return &Response{Success: true, Data: json.RawMessage(`{"disposition":"queued"}`)}
+}
+
+// IsCompacting reports whether the daemon has an in-flight /compact for the
+// session. (pi's auto-compaction sets this only via the refusal backstop.)
+func (m *Manager) IsCompacting(id string) bool {
+	m.qmu.Lock()
+	defer m.qmu.Unlock()
+	return m.compacting[id]
+}
+
+func (m *Manager) setCompacting(id string, on bool) {
+	m.qmu.Lock()
+	if on {
+		m.compacting[id] = true
+	} else {
+		delete(m.compacting, id)
+	}
+	m.qmu.Unlock()
 }
 
 // flushQueued delivers prompts that were held behind compaction, in send
@@ -620,14 +652,25 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 	if name == "compact" || name == "clone" {
 		m.db.SetSessionStatus(id, "running")
 		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
-		defer func() {
+		if name == "compact" {
+			m.setCompacting(id, true)
+		}
+		// Async: the HTTP caller must NOT wait on an LLM summarisation —
+		// blocking here produced gateway 504s while the client sat on a
+		// "working" spinner, and the queued-message path never engaged
+		// because the refusal arrived (if at all) long after the timeout.
+		go func() {
+			if _, err := m.Command(id, cmd, 10*time.Minute); err != nil {
+				log.Printf("hosted %s: builtin /%s failed: %v", id, name, err)
+			}
+			m.setCompacting(id, false)
 			m.db.SetSessionStatus(id, "idle")
 			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
 			// The session just freed up — deliver anything that was typed
 			// (and sent) while this was running.
 			m.flushQueued(id)
 		}()
-		return m.Command(id, cmd, 5*time.Minute)
+		return &Response{Success: true, Data: json.RawMessage(`{"disposition":"started"}`)}, nil
 	}
 	return m.Command(id, cmd, 120*time.Second)
 }

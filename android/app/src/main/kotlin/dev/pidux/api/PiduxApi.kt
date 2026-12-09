@@ -294,6 +294,26 @@ class PiduxApi(
 
     /** The daemon's self-update state (running version vs latest release,
      *  or vs the rolling `main` prerelease when channel="main"). */
+    // ── file editing (docs/BACKLOG.md 5) ───────────────────────────────
+    suspend fun fsRead(id: String, path: String): FsFile = call {
+        json.decodeFromString<FsFile>(
+            execute(req("/api/sessions/$id/file?path=" + java.net.URLEncoder.encode(path, "UTF-8"))))
+    }
+
+    /** Returns null on success, or the current server hash on conflict. */
+    suspend fun fsWrite(id: String, path: String, content: String, baseHash: String): String? = call {
+        val body = json.encodeToString(FsWriteReq.serializer(), FsWriteReq(path, content, baseHash))
+        try {
+            execute(req("/api/sessions/$id/file", body))
+            null
+        } catch (e: IllegalStateException) {
+            val m = e.message.orEmpty()
+            if (m.contains("\"error\":\"conflict\""))
+                json.decodeFromString<ConflictResp>(m).hash
+            else throw e
+        }
+    }
+
     suspend fun updateStatus(refresh: Boolean = false, channel: String = "releases"): DaemonUpdateStatus = call {
         val parts = mutableListOf<String>()
         if (refresh) parts += "refresh=1"

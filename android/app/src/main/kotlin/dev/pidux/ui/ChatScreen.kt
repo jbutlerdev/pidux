@@ -97,7 +97,8 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
+fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
+               onOpenFile: (String) -> Unit = {}) {
     val api = PiduxRepo.apiFor(serverId)
     val scope = rememberCoroutineScope()
 
@@ -888,7 +889,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             CenterHint(m.text.ifBlank { m.role })
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
                                        time = fmtClock(m.ts), sid = sessionId,
-                                       api = api,
+                                       api = api, onOpenFile = onOpenFile,
                                        pal = pal,
                                        maxWidth = bubbleMax,
                                        markdown = renderMd)
@@ -1107,6 +1108,14 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                             onClick = {
                                 addMenu = false
                                 documentPicker.launch(arrayOf("*/*"))
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Open file…") },
+                            leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                            onClick = {
+                                addMenu = false
+                                onOpenFile("")
                             },
                         )
                         DropdownMenuItem(
@@ -1460,6 +1469,7 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                    maxWidth: Dp = 340.dp,
                    pal: PiduxRepo.ChatPalette = PiduxRepo.ChatPalette(),
                    api: PiduxApi? = null,
+                   onOpenFile: ((String) -> Unit)? = null,
                    entry: kotlinx.serialization.json.JsonElement? = null) {
     val calls = if (role == "assistant" && !streaming) toolCallsOf(entry) else emptyList()
     val images = if (!streaming && api != null) imagesOf(entry) else emptyList()
@@ -1542,7 +1552,13 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                                 shape = RoundedCornerShape(8.dp),
                             ) {
                                 Row(
-                                    Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    Modifier
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                        .then(
+                                            if (user && onOpenFile != null)
+                                                Modifier.clickable { onOpenFile(name) }
+                                            else Modifier
+                                        ),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Icon(Icons.Filled.Description, null, modifier = Modifier.size(13.dp))
