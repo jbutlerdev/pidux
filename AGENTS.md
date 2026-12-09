@@ -19,3 +19,10 @@ release. Rolling artifacts also exist: the `main` prerelease always carries
 the latest R8-shrunk release APK (`releases/download/main/app-release.apk`; an unshrunk `app-debug.apk` rides along for bisection).
 
 Ship the usual way: branch → PR → wait for CI green → rebase-merge to main.
+
+## The `main` tag trap
+
+A git **tag** named `main` exists (the rolling-prerelease anchor — CI's
+`tag_name: main`). It can point at stale history and makes `git fetch <url> main`
+/ `git checkout main` on fresh clones ambiguous (tag vs branch). Never delete
+it; when scripting, qualify branches: `refs/heads/main`.
