@@ -131,17 +131,9 @@ class MainActivity : ComponentActivity() {
                         asstLink = prefs[KEY_COL_ASST_LINK],
                         background = prefs[KEY_COL_CHAT_BG],
                     ))
-                    PiduxRepo.setTts(PiduxRepo.TtsConfig(
-                        enabled = prefs[KEY_TTS_ENABLED] ?: false,
-                        url = prefs[KEY_TTS_URL] ?: "",
-                        token = prefs[KEY_TTS_TOKEN] ?: "",
-                        voice = prefs[KEY_TTS_VOICE] ?: "",
-                        prefetch = prefs[KEY_TTS_PREFETCH] ?: false,
-                        speed = prefs[KEY_TTS_SPEED] ?: 1f,
-                        rewrite = prefs[KEY_TTS_REWRITE] ?: false,
-                        cacheCount = prefs[KEY_TTS_CACHE_N] ?: 5,
-                        rewritePrompt = prefs[KEY_TTS_REWRITE_PROMPT] ?: "",
-                    ))
+                    // (TTS config hydrates in PiduxRepo.attach — it is a
+                    // single JSON blob now, and the heavy parts live on
+                    // the daemon; only the per-device switches ride here.)
                     configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")
                     if (configured == true) startService(Intent(this@MainActivity, PiduxService::class.java))

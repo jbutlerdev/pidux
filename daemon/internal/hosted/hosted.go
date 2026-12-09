@@ -40,6 +40,11 @@ type Manager struct {
 	queued     map[string][]*queuedPrompt
 	compacting map[string]bool // sessions with an in-flight /compact (queue prompts preemptively)
 
+	// OnTurnSettled, if set, runs on a goroutine each time a hosted
+	// session's agent settles (turn complete). The server uses it to
+	// prefetch TTS audio server-side so every device hears it instantly.
+	OnTurnSettled func(sessionID string)
+
 	// stopping is set during daemon Shutdown so waitExit records children as
 	// "idle" (resume-all material) rather than "exited" (observed death).
 	stopping atomic.Bool
@@ -666,6 +671,10 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 			m.setCompacting(id, false)
 			m.db.SetSessionStatus(id, "idle")
 			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+			if m.OnTurnSettled != nil {
+				sid := id
+				go m.OnTurnSettled(sid)
+			}
 			// The session just freed up — deliver anything that was typed
 			// (and sent) while this was running.
 			m.flushQueued(id)
@@ -781,6 +790,10 @@ func (m *Manager) readLoop(p *Proc) {
 			m.db.SetSessionStatus(p.SessionID, "idle")
 			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "idle"}))
 			m.hub.Broadcast(hub.NewEvent("agent_settled", p.SessionID, nil))
+			if m.OnTurnSettled != nil {
+				id := p.SessionID
+				go m.OnTurnSettled(id)
+			}
 			// The turn freed the session: deliver prompts queued behind a
 			// compaction (auto-compaction ends here, unlike /compact).
 			go m.flushQueued(p.SessionID)

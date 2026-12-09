@@ -1,6 +1,7 @@
 package dev.pidux
 
 import android.app.Application
+import dev.pidux.repo.PiduxRepo
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
@@ -46,11 +47,16 @@ val KEY_TTS_SPEED = androidx.datastore.preferences.core.floatPreferencesKey("tts
 val KEY_TTS_REWRITE = booleanPreferencesKey("tts_rewrite")
 val KEY_TTS_CACHE_N = androidx.datastore.preferences.core.intPreferencesKey("tts_cache_n")
 val KEY_TTS_REWRITE_PROMPT = stringPreferencesKey("tts_rewrite_prompt")
+val KEY_TTS_CFG = stringPreferencesKey("tts_cfg_json")
+val KEY_NOTIF_CFG = stringPreferencesKey("notif_cfg_json")
+val KEY_PALETTE_CFG = stringPreferencesKey("palette_cfg_json")
+val KEY_MDRENDER_CFG = stringPreferencesKey("mdrender_cfg")
 
 class PiduxApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashReporter.install(this)
+        PiduxRepo.attach(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_SESSIONS, "Agent done", NotificationManager.IMPORTANCE_DEFAULT).apply {

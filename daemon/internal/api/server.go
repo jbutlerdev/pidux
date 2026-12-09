@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jbutlerdev/pidux/daemon/internal/tts"
 	"io"
 	"io/fs"
 	"log"
@@ -58,6 +59,9 @@ type Server struct {
 
 	// per-session goal checklists (rendered as the pidux:goal component)
 	goals *goals.Store
+
+	// ttsS is the server-side speech engine (config, cache, prefetch worker).
+	ttsS *tts.Service
 }
 
 type promptStamp struct {
@@ -94,11 +98,20 @@ func isBuiltinCommand(name string) bool {
 }
 
 func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.Manager, ng *namegen.Generator, cs *cron.Store, web fs.FS) *Server {
-	return &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, cron: cs, web: web,
+	srv := &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, cron: cs, web: web,
 		comps:       components.NewStore(),
 		goals:       goals.NewStore(d),
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
+	// TTS lives here so every device gets the same voice, the same cache and
+	// the same settings (Settings → Voice edits the SERVER config now). The
+	// data dir is derived from the db path — both live under
+	// ~/.local/share/pidux by default.
+	dataDir := filepath.Dir(cfg.DBPath)
+	srv.ttsS = tts.New(filepath.Join(dataDir, "tts.json"), filepath.Join(dataDir, "tts-cache"))
+	// Hosted turns: warm the audio cache when the agent settles.
+	hm.OnTurnSettled = srv.ttsPrefetchLast
+	return srv
 }
 
 func (s *Server) Handler() http.Handler {
@@ -133,6 +146,9 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/cron/jobs", s.auth(s.handleCronListAll))
 	mux.Handle("POST /api/cron/jobs/{id}/run", s.auth(s.handleCronRun))
 	mux.Handle("POST /api/tts/rewrite", s.auth(s.handleTtsRewrite))
+	mux.Handle("GET /api/tts/config", s.auth(s.handleTtsConfigGet))
+	mux.Handle("PUT /api/tts/config", s.auth(s.handleTtsConfigPut))
+	mux.Handle("POST /api/tts/speak", s.auth(s.handleTtsSpeak))
 	mux.Handle("POST /api/cron/jobs/{id}/enable", s.auth(s.handleCronEnable))
 	mux.Handle("DELETE /api/cron/jobs/{id}", s.auth(s.handleCronDelete))
 	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))
@@ -381,6 +397,7 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 						}
 						s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
 						s.hub.Broadcast(hub.NewEvent("agent_settled", id, nil))
+						go s.ttsPrefetchLast(id) // the compacted turn is a real reply too
 					}()
 					s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{
 						"text": req.Text, "source": "remote", "command": "builtin"}))
@@ -1288,6 +1305,10 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 				s.db.SetSessionStatus(m.SessionID, "idle")
 				s.hub.Broadcast(hub.NewEvent("status", m.SessionID, map[string]string{"status": "idle"}))
 				s.hub.Broadcast(hub.NewEvent("agent_settled", m.SessionID, nil))
+				// Attached sessions get the same server-side TTS prefetch
+				// hosted turns receive.
+				id := m.SessionID
+				go s.ttsPrefetchLast(id)
 			case "session_info_changed":
 				if m.Name != "" {
 					s.db.SetSessionName(m.SessionID, m.Name)

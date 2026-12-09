@@ -230,6 +230,65 @@ class PiduxApi(
 
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
+    // ── Server-side TTS ────────────────────────────────────────────────────
+    //
+    // The daemon owns the speech pipeline (upstream URL/token, chunking,
+    // wav stitching, disk cache, prefetch worker). The app only asks for
+    // audio and plays it — which is what makes TTS identical on every
+    // device and survive reinstalls.
+
+    /** Synthesise [text] (raw markdown; the daemon strips + narrates).
+     *  Returns wav bytes, or null when unconfigured/failed. Synthesis can
+     *  take a while cold — longHttp. */
+    suspend fun ttsSpeak(text: String, speed: Float? = null): ByteArray? = call {
+        try {
+            val body = buildString {
+                append("{\"text\":").append(js(text))
+                if (speed != null) append(",\"speed\":").append(speed)
+                append("}")
+            }
+            val req = Request.Builder().url("$baseUrl/api/tts/speak")
+                .header("Content-Type", "application/json")
+                .apply { if (token.isNotBlank()) header("Authorization", "Bearer $token") }
+                .apply { if (cfClientId.isNotBlank()) header("CF-Access-Client-Id", cfClientId) }
+                .apply { if (cfClientSecret.isNotBlank()) header("CF-Access-Client-Secret", cfClientSecret) }
+                .post(body.toRequestBody(JSON))
+                .build()
+            longHttp.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.bytes()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Read the daemon's TTS config (token never comes back — tokenSet does). */
+    suspend fun ttsConfig(): TtsServerCfg? = call {
+        runCatching { json.decodeFromString(TtsServerCfg.serializer(), execute(req("/api/tts/config"))) }.getOrNull()
+    }
+
+    /** Partial update of the daemon's TTS config; null fields are left alone,
+     *  and a null/blank token keeps the stored upstream token. */
+    suspend fun ttsConfigSet(c: TtsServerCfg): Boolean = call {
+        try {
+            // Send exactly the fields the caller set; absent = unchanged.
+            val parts = mutableListOf<String>()
+            c.enabled?.let { parts += "\"enabled\":" + it }
+            c.url?.let { parts += "\"url\":" + js(it) }
+            if (!c.token.isNullOrBlank()) parts += "\"token\":" + js(c.token)
+            c.voice?.let { parts += "\"voice\":" + js(it) }
+            c.speed?.let { parts += "\"speed\":" + it }
+            c.rewrite?.let { parts += "\"rewrite\":" + it }
+            c.rewritePrompt?.let { parts += "\"rewritePrompt\":" + js(it) }
+            c.prefetch?.let { parts += "\"prefetch\":" + it }
+            c.cacheCount?.let { parts += "\"cacheCount\":" + it }
+            execute(req("/api/tts/config", parts.joinToString(",", "{", "}")), once)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     /** Ask the daemon's pi to rewrite [text] into natural spoken narration.
      *  Blocks on a model call (tens of seconds) — long client. [prompt]
      *  overrides the daemon's narration instructions when non-blank.
@@ -349,6 +408,23 @@ class PiduxApi(
         Unit
     }
 }
+
+/** Daemon TTS config (GET/PUT /api/tts/config). Token is write-only: GET
+ *  reports tokenSet; PUT with a blank/absent token keeps the stored one.
+ *  Null fields on PUT mean "leave unchanged". */
+@Serializable
+data class TtsServerCfg(
+    val enabled: Boolean? = null,
+    val url: String? = null,
+    val token: String? = null,
+    val tokenSet: Boolean? = null,
+    val voice: String? = null,
+    val speed: Double? = null,
+    val rewrite: Boolean? = null,
+    val rewritePrompt: String? = null,
+    val prefetch: Boolean? = null,
+    val cacheCount: Int? = null,
+)
 
 @Serializable
 private data class RewriteResp(val rewritten: String = "")
