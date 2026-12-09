@@ -257,6 +257,9 @@ object PiduxRepo {
          *  before speaking (drops markdown, reads out symbols). Costs a
          *  model call per spoken message — opt-in. */
         val rewrite: Boolean = false,
+        /** Instructions for the narration rewrite (Settings → Voice →
+         *  Rewrite prompt). Blank = daemon's built-in default. */
+        val rewritePrompt: String = "",
         /** Pre-fetch/re-write this many most recent assistant replies per
          *  conversation (rewrite is reserved for the newest one). */
         val cacheCount: Int = 5,

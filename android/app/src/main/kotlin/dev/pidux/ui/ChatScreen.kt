@@ -273,7 +273,8 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
         val cfg = ttsCfgPre
         val rw: SpeechRewriter? = api?.let { a ->
             object : SpeechRewriter {
-                override suspend fun rewrite(t: String) = a.ttsRewrite(t)
+                override suspend fun rewrite(t: String) =
+                    a.ttsRewrite(t, cfg.rewritePrompt.ifBlank { null })
             }
         }
         // Pre-cache the last N assistant replies (Settings → Voice). The
@@ -1585,7 +1586,8 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                             run {
                                 val rw: SpeechRewriter? = api?.let { a ->
                                     object : SpeechRewriter {
-                                        override suspend fun rewrite(t: String) = a.ttsRewrite(t)
+                                        override suspend fun rewrite(t: String) =
+                                            a.ttsRewrite(t, ttsCfg.rewritePrompt.ifBlank { null })
                                     }
                                 }
                                 SpeakerButton(spoken, ttsCfg, bubContent, rw, sid)

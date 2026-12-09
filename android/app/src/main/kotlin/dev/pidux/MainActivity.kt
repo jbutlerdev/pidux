@@ -37,6 +37,7 @@ import dev.pidux.ui.NewSessionScreen
 import dev.pidux.ui.SessionListScreen
 import dev.pidux.ui.SettingsScreen
 import dev.pidux.ui.DisplayScreen
+import dev.pidux.ui.VoiceScreen
 import dev.pidux.svc.PiduxService
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -138,6 +139,7 @@ class MainActivity : ComponentActivity() {
                         speed = prefs[KEY_TTS_SPEED] ?: 1f,
                         rewrite = prefs[KEY_TTS_REWRITE] ?: false,
                         cacheCount = prefs[KEY_TTS_CACHE_N] ?: 5,
+                        rewritePrompt = prefs[KEY_TTS_REWRITE_PROMPT] ?: "",
                     ))
                     configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")
@@ -239,8 +241,10 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onBack = { overlay = null },
                                         onDisplay = { overlay = "display" },
+                                        onVoice = { overlay = "voice" },
                                     )
                                     "display" -> DisplayScreen(onBack = { overlay = "settings" })
+                                    "voice" -> VoiceScreen(onBack = { overlay = "settings" })
                                     "new" -> NewSessionScreen(
                                         onBack = { overlay = null },
                                         onCreated = { sid, id -> detail = sid to id; overlay = null },
@@ -282,10 +286,14 @@ class MainActivity : ComponentActivity() {
                                         PiduxRepo.configure(servers)
                                     }
                                 }, onBack = { nav.popBackStack() },
-                                   onDisplay = { nav.navigate("display") })
+                                   onDisplay = { nav.navigate("display") },
+                                   onVoice = { nav.navigate("voice") })
                             }
                             composable("display") {
                                 DisplayScreen(onBack = { nav.popBackStack() })
+                            }
+                            composable("voice") {
+                                VoiceScreen(onBack = { nav.popBackStack() })
                             }
                         }
                         }

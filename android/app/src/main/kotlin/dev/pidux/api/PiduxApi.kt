@@ -217,11 +217,16 @@ class PiduxApi(
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
     /** Ask the daemon's pi to rewrite [text] into natural spoken narration.
-     *  Blocks on a model call (tens of seconds) — long client. Null on any
-     *  failure; callers fall back to speaking the original text. */
-    suspend fun ttsRewrite(text: String): String? = call {
+     *  Blocks on a model call (tens of seconds) — long client. [prompt]
+     *  overrides the daemon's narration instructions when non-blank.
+     *  Null on any failure; callers fall back to speaking the original. */
+    suspend fun ttsRewrite(text: String, prompt: String? = null): String? = call {
         try {
-            val body = "{\"text\":${js(text)}}"
+            val body = buildString {
+                append("{\"text\":").append(js(text))
+                if (!prompt.isNullOrBlank()) append(",\"prompt\":").append(js(prompt))
+                append("}")
+            }
             val out = execute(req("/api/tts/rewrite", body), longHttp)
             json.decodeFromString(RewriteResp.serializer(), out).rewritten
                 .ifBlank { null }
