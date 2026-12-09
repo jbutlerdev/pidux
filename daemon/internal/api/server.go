@@ -129,6 +129,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/cron", s.auth(s.handleCronCreate))
 	mux.Handle("GET /api/cron/jobs", s.auth(s.handleCronListAll))
 	mux.Handle("POST /api/cron/jobs/{id}/run", s.auth(s.handleCronRun))
+	mux.Handle("POST /api/tts/rewrite", s.auth(s.handleTtsRewrite))
 	mux.Handle("POST /api/cron/jobs/{id}/enable", s.auth(s.handleCronEnable))
 	mux.Handle("DELETE /api/cron/jobs/{id}", s.auth(s.handleCronDelete))
 	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))

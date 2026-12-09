@@ -22,6 +22,11 @@ import java.util.concurrent.TimeUnit
  * replays are instant and "pre-fetch replies" makes the speaker icon
  * effectively instant.
  */
+/** LLM narration rewriter (daemon pi); null when unavailable. */
+interface SpeechRewriter {
+    suspend fun rewrite(text: String): String?
+}
+
 object Tts {
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -34,10 +39,18 @@ object Tts {
     val busy = androidx.compose.runtime.mutableStateOf<String?>(null)
     val playing = androidx.compose.runtime.mutableStateOf<String?>(null)
 
-    fun key(url: String, text: String): String =
+    fun key(url: String, text: String, speed: Float = 1f): String =
         MessageDigest.getInstance("SHA-256")
-            .digest((url + "\u0000" + text).toByteArray())
+            .digest((url + "\u0000" + text + "\u0000" + speed).toByteArray())
             .joinToString("") { "%02x".format(it) }.take(32)
+
+    /** Optionally rewrite [text] into natural spoken narration via the
+     *  daemon's pi (Settings → Voice → LLM speech rewrite). Falls back to
+     *  the original text on any failure — the speaker must never depend
+     *  on the model call succeeding. */
+    suspend fun prepare(cfg: PiduxRepo.TtsConfig, text: String,
+                        rewriter: SpeechRewriter?): String =
+        if (!cfg.rewrite || rewriter == null) text else rewriter.rewrite(text) ?: text
 
     private fun cacheFile(ctx: Context, k: String) = File(ctx.cacheDir, "tts_$k.audio")
 
@@ -84,6 +97,9 @@ object Tts {
             // extractors handle unreliably — especially from an
             // extensionless cache file.
             .put("response_format", "wav")
+            // Playback speed (Settings → Voice slider). Servers that
+            // ignore the field simply speak at their default pace.
+            .put("speed", cfg.speed.toDouble())
             // Only send voice if configured — many self-hosted
             // servers (incl. lab Kokoro) 400 on unknown voices.
             .apply { if (cfg.voice.isNotBlank()) put("voice", cfg.voice) }

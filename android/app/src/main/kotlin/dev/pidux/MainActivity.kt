@@ -135,6 +135,8 @@ class MainActivity : ComponentActivity() {
                         token = prefs[KEY_TTS_TOKEN] ?: "",
                         voice = prefs[KEY_TTS_VOICE] ?: "",
                         prefetch = prefs[KEY_TTS_PREFETCH] ?: false,
+                        speed = prefs[KEY_TTS_SPEED] ?: 1f,
+                        rewrite = prefs[KEY_TTS_REWRITE] ?: false,
                     ))
                     configured = servers.any { it.usable }
                     startAt = intent?.getStringExtra("open_session")

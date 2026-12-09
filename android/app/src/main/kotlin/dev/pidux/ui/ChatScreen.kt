@@ -276,7 +276,15 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
                 if (spoken.isNotBlank()) {
                     val cfg = ttsCfgPre
                     launch(Dispatchers.IO) {
-                        Tts.fetch(context, cfg, spoken, Tts.key(cfg.url, spoken))
+                        // With LLM rewrite on, pre-warm pays the model call too
+                        // (both features are opt-in; the result is cached).
+                        val rw: SpeechRewriter? = api?.let { a ->
+                            object : SpeechRewriter {
+                                override suspend fun rewrite(t: String) = a.ttsRewrite(t)
+                            }
+                        }
+                        val prepared = Tts.prepare(cfg, spoken, rw)
+                        Tts.fetch(context, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed))
                     }
                 }
             }
@@ -1570,7 +1578,14 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                         )
                         if (!user && !streaming && spoken.isNotBlank() && ttsCfg.usable) {
-                            SpeakerButton(spoken, ttsCfg, bubContent)
+                            run {
+                                val rw: SpeechRewriter? = api?.let { a ->
+                                    object : SpeechRewriter {
+                                        override suspend fun rewrite(t: String) = a.ttsRewrite(t)
+                                    }
+                                }
+                                SpeakerButton(spoken, ttsCfg, bubContent, rw)
+                            }
                         }
                     }
                 }
@@ -1583,10 +1598,11 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
  *  (or replay from cache), tap again to stop. States come from Tts's
  *  global busy/playing keys so pre-fetch results light it up instantly. */
 @Composable
-private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color) {
+private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color,
+                          rewriter: SpeechRewriter?) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    val k = Tts.key(cfg.url, spoken)
+    val k = Tts.key(cfg.url, spoken, cfg.speed)
     val isPlaying = Tts.playing.value == k
     val isBusy = Tts.busy.value == k
     Box(
@@ -1595,7 +1611,10 @@ private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color)
                 if (isPlaying) { Tts.stop(); return@clickable }
                 scope.launch {
                     Tts.busy.value = k
-                    val f = Tts.fetch(ctx, cfg, spoken, k)
+                    // LLM narration rewrite (if on) happens under the spinner —
+                    // it's a model call and can take tens of seconds.
+                    val prepared = Tts.prepare(cfg, spoken, rewriter)
+                    val f = Tts.fetch(ctx, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed))
                     Tts.busy.value = null
                     when {
                         f == null -> android.widget.Toast.makeText(ctx,
