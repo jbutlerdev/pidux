@@ -160,43 +160,60 @@ func (s *Server) handleTtsSpeak(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(wav)
 }
 
-// ttsPrefetchLast warms the audio cache for a session's newest assistant
-// reply. Called on agent_settled from hosted and attached paths.
-//
-// The settle event arrives on the child's stdout BEFORE the tail watcher
-// has ingested the jsonl reply into the messages table (measured ~1–2 s
-// behind), so reading once would usually see no assistant row at all.
-// Poll briefly for it instead; re-enqueueing identical text is a cheap
-// cache-key no-op, so duplicate settles are harmless.
+// ttsPrefetchLast is called on EVERY agent_settled — including the
+// message-boundary settles that fire mid-tool-loop. Each call therefore
+// COALESCES rather than enqueues: the session's timer is reset, and only
+// the final settle before 45 s of quiet actually synthesises anything.
+// Without this, every "let me check X" fragment between tool calls paid
+// for a full rewrite + chunk batch (proved on-device: a 122-char
+// mid-turn fragment was narrated at 23:21) and — worse — queued ahead
+// of the turn's real final reply in the serial worker, delaying the one
+// audio the user might actually tap.
 func (s *Server) ttsPrefetchLast(sessionID string) {
-	if !s.ttsS.Usable() {
+	if !s.ttsS.Usable() || !s.ttsS.Config().Prefetch {
 		return
 	}
-	if !s.ttsS.Config().Prefetch {
+	s.ptmu.Lock()
+	defer s.ptmu.Unlock()
+	if s.ptimers == nil {
+		s.ptimers = map[string]*time.Timer{}
+	}
+	if t, ok := s.ptimers[sessionID]; ok {
+		t.Stop()
+	}
+	s.ptimers[sessionID] = time.AfterFunc(45*time.Second, func() {
+		s.ptmu.Lock()
+		delete(s.ptimers, sessionID)
+		s.ptmu.Unlock()
+		s.ttsPrefetchNow(sessionID)
+	})
+}
+
+// ttsPrefetchNow enqueues the session's newest assistant reply once.
+// Reads are retried for ~6 s because the tail watcher may still be
+// ingesting the jsonl when the timer fires; we enqueue whatever was
+// newest at the end of that window (last writer wins), which covers
+// both the fast-ingest and slow-ingest orderings without the old
+// baseline-diff skip that silently swallowed already-ingested replies.
+func (s *Server) ttsPrefetchNow(sessionID string) {
+	if !s.ttsS.Usable() || !s.ttsS.Config().Prefetch {
 		return
 	}
-	// Baseline: whatever assistant text is already ingested. The reply we
-	// are waiting for must DIFFER from it (re-enqueueing the old one would
-	// be a harmless cache hit, but waiting for the real one is the point).
-	prev := ""
-	if msgs, err := s.db.ListMessages(sessionID, 10, 0, 0); err == nil {
-		for _, m := range msgs {
-			if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" {
-				prev = m.Text
-				break
-			}
-		}
-	}
-	for attempt := 0; attempt < 20; attempt++ {
-		msgs, err := s.db.ListMessages(sessionID, 10, 0, 0) // newest first
-		if err == nil {
+	latest := ""
+	for attempt := 0; attempt < 8; attempt++ {
+		if msgs, err := s.db.ListMessages(sessionID, 10, 0, 0); err == nil {
 			for _, m := range msgs {
-				if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" && m.Text != prev {
-					s.ttsS.Enqueue(m.Text)
-					return
+				if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" {
+					if m.Text != latest {
+						latest = m.Text
+					}
+					break
 				}
 			}
 		}
 		time.Sleep(750 * time.Millisecond)
+	}
+	if latest != "" {
+		s.ttsS.Enqueue(latest)
 	}
 }
