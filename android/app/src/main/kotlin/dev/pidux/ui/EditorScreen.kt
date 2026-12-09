@@ -70,13 +70,18 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                     phase = Phase.Ready
                     var w = web
                     // WebView may not be composed yet, and even composed,
-                    // the page may still be parsing; wait for the bridge.
+                    // Monaco's AMD require() boots asynchronously; retry
+                    // until the model actually lands (~2s budget).
+                    var loaded = false
                     for (i in 0 until 50) {
                         w = web
-                        if (w != null && pageReady && bridgeReady(w)) break
+                        if (w != null && pageReady) {
+                            loaded = push(w, f.content, p)
+                            if (loaded) break
+                        }
                         kotlinx.coroutines.delay(40)
                     }
-                    w?.let { push(it, f.content, p) }
+                    if (!loaded) android.util.Log.w("PiduxEditor", "buffer never landed")
                 }
             } catch (e: Exception) {
                 error = e.message ?: "read failed"
@@ -170,6 +175,12 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                         WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.builtInZoomControls = false
+                            // Monaco loads its AMD chunks and spawns its
+                            // worker from file:// — these three flags are
+                            // what make a vendored web editor possible.
+                            settings.allowFileAccess = true
+                            settings.allowFileAccessFromFileURLs = true
+                            settings.allowUniversalAccessFromFileURLs = true
                             setBackgroundColor(0xFF101418.toInt())
                             // Order matters: the client and bridge must exist
                             // BEFORE loadUrl — file:// pages can finish during
@@ -185,7 +196,6 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                             webViewClient = object : WebViewClient() {
                                 override fun onPageFinished(view: WebView, url: String?) {
                                     pageReady = true
-                                    content?.let { push(view, it, path) }
                                 }
 
                                 override fun onReceivedError(view: WebView, err: android.webkit.WebResourceRequest, e: android.webkit.WebResourceError) {
@@ -200,7 +210,7 @@ fun EditorScreen(api: PiduxApi?, sid: String, initialPath: String, onBack: () ->
                                 }
                             }
                             web = this
-                            loadUrl("file:///android_asset/cm/editor.html")
+                            loadUrl("file:///android_asset/editor/editor.html")
                         }
                     },
                 )
@@ -374,15 +384,25 @@ private fun FilePicker(api: PiduxApi?, sid: String, onPicked: (String) -> Unit) 
 }
 
 /** Hand the buffer to CodeMirror. JSONObject.quote handles every nasty char. */
-private fun push(view: WebView, text: String, path: String) {
+/** Hand the buffer to Monaco. Returns true once the model actually lands
+ *  (load() reports false while require() is still booting). JSONObject.quote
+ *  handles every nasty char. */
+private fun push(view: WebView, text: String, path: String): Boolean {
     // IIFE + try/catch: a bare top-level call under evaluateJavascript is
     // parsed in global scope, where one SyntaxError once cost an hour; the
     // wrapper keeps failures reportable instead of silently blank.
-    val js = "(function(){try{PiduxEditor.load(" + org.json.JSONObject.quote(text) + ", " +
-        org.json.JSONObject.quote(path) + "); return 'OK'}catch(e){return 'ERR '+(e&&e.stack?e.stack:e)}})()"
+    val js = "(function(){try{return String(PiduxEditor.ready()&&PiduxEditor.load(" +
+        org.json.JSONObject.quote(text) + ", " + org.json.JSONObject.quote(path) +
+        "))}catch(e){return 'ERR '+(e&&e.stack?e.stack:e)}})()"
+    var ok = false
+    val latch = java.util.concurrent.CountDownLatch(1)
     view.evaluateJavascript(js) { r ->
+        ok = r?.contains("true") == true
         if (r?.contains("ERR") == true) android.util.Log.e("PiduxEditor", "load failed: " + r)
+        latch.countDown()
     }
+    latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
+    return ok
 }
 
 
