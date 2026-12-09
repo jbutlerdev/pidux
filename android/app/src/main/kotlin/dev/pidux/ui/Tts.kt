@@ -28,6 +28,28 @@ interface SpeechRewriter {
 }
 
 object Tts {
+    /** Built-in narration instructions — mirrors the daemon's default in
+     *  daemon/internal/api/tts.go, so "Restore default" shows the same text
+     *  the server would use. Keeping it short is rule #1 for a reason: the
+     *  first cut of this feature narrated longer than the original. */
+    const val DEFAULT_REWRITE_PROMPT =
+        "You convert one assistant chat reply into text that a text-to-speech " +
+        "voice will read aloud to the user.\n\n" +
+        "Rules:\n" +
+        "- Be concise: aim for clearly shorter than the original. Drop greetings, " +
+        "boilerplate, and anything that adds nothing when spoken aloud.\n" +
+        "- Keep the same language as the reply.\n" +
+        "- Plain conversational sentences only: no markdown, no bullet markers, " +
+        "no headings, no tables, no emoji.\n" +
+        "- Never read code verbatim. Briefly say what code, files, or commands do " +
+        "instead, and spell paths and commands as words where short, or name what " +
+        "they are where long.\n" +
+        "- Read URLs by their site name (\"the pidux docs page\"), not character " +
+        "by character.\n" +
+        "- Preserve every substantive fact, decision and question.\n" +
+        "- Do not add commentary, framing or your own opinions. Output only the " +
+        "narration text."
+
     private val http = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)

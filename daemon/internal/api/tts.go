@@ -25,17 +25,19 @@ import (
 const narrationInstructions = `You convert one assistant chat reply into text that a text-to-speech voice will read aloud to the user.
 
 Rules:
+- Be concise: aim for clearly shorter than the original. Drop greetings, boilerplate, and anything that adds nothing when spoken aloud.
 - Keep the same language as the reply.
 - Plain conversational sentences only: no markdown, no bullet markers, no headings, no tables, no emoji.
 - Never read code verbatim. Briefly say what code/files/commands do instead (e.g. "a small Python script that renames the files"), and spell paths and commands as words where short, or name what they are where long.
 - Read URLs by their site name ("the pidux docs page"), not character by character.
-- Preserve every substantive fact, decision and question; drop boilerplate and greetings that add nothing when spoken.
+- Preserve every substantive fact, decision and question.
 - Do not add commentary, framing or your own opinions. Output only the narration text.`
 
 // handleTtsRewrite POST /api/tts/rewrite {"text": "..."} -> {"rewritten": "..."}.
 func (s *Server) handleTtsRewrite(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text string `json:"text"`
+		Text   string `json:"text"`
+		Prompt string `json:"prompt"` // optional: user's custom narration instructions
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "bad json", http.StatusBadRequest)
@@ -53,7 +55,11 @@ func (s *Server) handleTtsRewrite(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 
-	prompt := narrationInstructions + "\n\nText to narrate:\n---\n" + text + "\n---"
+	instructions := narrationInstructions
+	if p := strings.TrimSpace(body.Prompt); p != "" {
+		instructions = p // Settings → Voice → Rewrite prompt
+	}
+	prompt := instructions + "\n\nText to narrate:\n---\n" + text + "\n---"
 	cmd := exec.CommandContext(ctx, "pi", "--no-session", "-p", prompt)
 	cmd.Dir = os.TempDir() // neutral cwd: no repo/AGENTS.md context in a TTS prompt
 	// Strip PIDUX_* so the pi extension stays inert: without this the
