@@ -21,3 +21,4 @@ android/app/*.aab
 .DS_Store
 .idea/
 .vscode/
+daemon/daemon.log
