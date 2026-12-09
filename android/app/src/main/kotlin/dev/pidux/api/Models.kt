@@ -199,3 +199,9 @@ data class FsWriteReq(val path: String, val content: String, val baseHash: Strin
 
 @Serializable
 data class ConflictResp(val error: String = "", val hash: String = "", val detail: String = "")
+
+@Serializable
+data class FsEntry(val name: String, val size: Long = 0, val dir: Boolean = false)
+
+@Serializable
+data class FsListResp(val path: String, val entries: List<FsEntry> = emptyList())

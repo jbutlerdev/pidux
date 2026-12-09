@@ -128,6 +128,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/sessions/{id}/cron", s.auth(s.handleCronList))
 	mux.Handle("POST /api/sessions/{id}/cron", s.auth(s.handleCronCreate))
 	mux.Handle("GET /api/sessions/{id}/file", s.auth(s.handleFileRead))
+	mux.Handle("GET /api/sessions/{id}/files", s.auth(s.handleFileList))
 	mux.Handle("POST /api/sessions/{id}/file", s.auth(s.handleFileWrite))
 	mux.Handle("GET /api/cron/jobs", s.auth(s.handleCronListAll))
 	mux.Handle("POST /api/cron/jobs/{id}/run", s.auth(s.handleCronRun))

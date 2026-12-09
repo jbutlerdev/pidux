@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -138,6 +139,72 @@ func (s *Server) sessionCwd(w http.ResponseWriter, r *http.Request) (string, boo
 		return "", false
 	}
 	return sess.Cwd, true
+}
+
+// FsEntry is one listing row (picker).
+type FsEntry struct {
+	Name string `json:"name"`
+	Size int64  `json:"size,omitempty"`
+	Dir  bool   `json:"dir"`
+}
+
+// handleFileList GET /api/sessions/{id}/files?path=rel → {path,entries}.
+// The picker's view of the session cwd: directories first, alphabetical,
+// dotfiles/sensitive/symlinks/oversized files omitted (same rules as the
+// editor itself — the picker never offers what cannot be opened).
+func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
+	cwd, ok := s.sessionCwd(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	if strings.TrimSpace(rel) == "" {
+		rel = "."
+	}
+	full, err := resolveEditPath(cwd, rel)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	des, err := os.ReadDir(full)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	dirs, files := []FsEntry{}, []FsEntry{}
+	for _, de := range des {
+		name := de.Name()
+		if strings.HasPrefix(name, ".") {
+			continue // dotfiles and .git, .pi, .ssh alike
+		}
+		lower := strings.ToLower(name)
+		skip := false
+		for _, sn := range sensitiveNames {
+			if lower == strings.TrimPrefix(sn, ".") {
+				skip = true
+			}
+		}
+		if skip {
+			continue
+		}
+		if de.IsDir() {
+			dirs = append(dirs, FsEntry{Name: name, Dir: true})
+			continue
+		}
+		if de.Type()&os.ModeSymlink != 0 {
+			continue // the editor refuses symlinks; don't dangle them
+		}
+		if info, serr := de.Info(); serr == nil && info.Size() <= editMaxBytes {
+			files = append(files, FsEntry{Name: name, Size: info.Size()})
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].Name < dirs[j].Name })
+	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+	entries := append(dirs, files...)
+	if len(entries) > 500 {
+		entries = entries[:500]
+	}
+	writeJSON(w, 200, map[string]any{"path": rel, "entries": entries})
 }
 
 // handleFileRead GET /api/sessions/{id}/file?path=rel → {path,content,hash,size,mtime}
