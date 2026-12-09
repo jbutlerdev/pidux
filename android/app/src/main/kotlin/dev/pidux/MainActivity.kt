@@ -38,6 +38,7 @@ import dev.pidux.ui.SessionListScreen
 import dev.pidux.ui.SettingsScreen
 import dev.pidux.ui.DisplayScreen
 import dev.pidux.ui.VoiceScreen
+import dev.pidux.ui.EditorScreen
 import dev.pidux.svc.PiduxService
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -176,6 +177,7 @@ class MainActivity : ComponentActivity() {
                         val wide = LocalConfiguration.current.screenWidthDp >= 760
                         var detail by remember { mutableStateOf<Pair<String, String>?>(null) }
                         var overlay by remember { mutableStateOf<String?>(null) }
+                        var editorTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
                         LaunchedEffect(startAt) {
                             startAt?.let {
                                 // Notification route: dedicated open_server extra + bare session id.
@@ -226,7 +228,10 @@ class MainActivity : ComponentActivity() {
                                             // key() so switching sessions resets ChatScreen state
                                             key(d.second) {
                                                 ChatScreen(serverId = d.first, sessionId = d.second,
-                                                           onBack = { detail = null })
+                                                           onBack = { detail = null },
+                                                           onOpenFile = { path ->
+                                                               editorTarget = Triple(d.first, d.second, path)
+                                                           })
                                             }
                                         }
                                     }
@@ -245,6 +250,14 @@ class MainActivity : ComponentActivity() {
                                     )
                                     "display" -> DisplayScreen(onBack = { overlay = "settings" })
                                     "voice" -> VoiceScreen(onBack = { overlay = "settings" })
+                                    "editor" -> editorTarget?.let { (esrv, esid, epath) ->
+                                        EditorScreen(
+                                            api = PiduxRepo.apiFor(esrv),
+                                            sid = esid,
+                                            initialPath = epath,
+                                            onBack = { editorTarget = null },
+                                        )
+                                    }
                                     "new" -> NewSessionScreen(
                                         onBack = { overlay = null },
                                         onCreated = { sid, id -> detail = sid to id; overlay = null },
@@ -268,6 +281,12 @@ class MainActivity : ComponentActivity() {
                                     serverId = entry.arguments?.getString("sid")?.let { Uri.decode(it) } ?: "",
                                     sessionId = entry.arguments?.getString("id") ?: "",
                                     onBack = { nav.popBackStack() },
+                                    onOpenFile = { path ->
+                                        nav.navigate(
+                                            "editor/" + (entry.arguments?.getString("sid") ?: "") + "/" +
+                                                (entry.arguments?.getString("id") ?: "") + "/" + Uri.encode(path),
+                                        )
+                                    },
                                 )
                             }
                             composable("new") {
@@ -294,6 +313,15 @@ class MainActivity : ComponentActivity() {
                             }
                             composable("voice") {
                                 VoiceScreen(onBack = { nav.popBackStack() })
+                            }
+                            composable("editor/{sid}/{id}/{path}") { entry ->
+                                EditorScreen(
+                                    api = PiduxRepo.apiFor(
+                                        entry.arguments?.getString("sid")?.let { Uri.decode(it) } ?: ""),
+                                    sid = entry.arguments?.getString("id") ?: "",
+                                    initialPath = entry.arguments?.getString("path")?.let { Uri.decode(it) } ?: "",
+                                    onBack = { nav.popBackStack() },
+                                )
                             }
                         }
                         }

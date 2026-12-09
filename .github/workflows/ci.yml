@@ -24,7 +24,7 @@ jobs:
         run: go build ./...
 
   android:
-    name: Build Android app (assembleDebug)
+    name: Build Android app (assembleRelease)
     runs-on: ubuntu-latest
     permissions:
       contents: write   # publish the rolling 'main' prerelease
@@ -41,8 +41,15 @@ jobs:
           SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 3 -name sdkmanager -type f | head -1)
           yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" >/dev/null
-      - name: assembleDebug
+      - name: assembleRelease
         working-directory: android
+        # R8-shrunk release build, signed with the checked-in debug key when
+        # no production keystore props are passed — installs over anything.
+        # (docs/BACKLOG.md 6: ~1.9 MB vs 19 MB unshrunk.)
+        run: ./gradlew --no-daemon :app:assembleRelease
+      - name: assembleDebug (fallback artifact)
+        working-directory: android
+        # Kept for bisection when R8 is the suspect: same build, unshrunk.
         run: ./gradlew --no-daemon :app:assembleDebug
       - uses: actions/setup-go@v5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -90,6 +97,7 @@ jobs:
           body: |
             Automatic rolling build of main (v${{ env.VERSION }}). Commit: ${{ github.sha }}
           files: |
+            android/app/build/outputs/apk/release/app-release.apk
             android/app/build/outputs/apk/debug/app-debug.apk
             piduxd-main.tar.gz
           token: ${{ secrets.GITHUB_TOKEN }}

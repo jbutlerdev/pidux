@@ -11,6 +11,7 @@
  * PIDUX_HOSTED=1; they are driven through the RPC pipe instead.
  */
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -91,7 +92,11 @@ export default function (pi: ExtensionAPI) {
     let body: Record<string, unknown> | undefined;
     switch (action) {
       case "add": method = "POST"; body = { text: String(extra.text ?? "") }; break;
-      case "toggle": method = "POST"; path = "/goals/toggle"; body = { id: Number(extra.value) }; break;
+      case "toggle":
+        method = "POST"; path = "/goals/toggle";
+        body = { id: Number(extra.value) };
+        if (extra.note) body.note = String(extra.note);
+        break;
       case "rm": method = "POST"; path = "/goals/remove"; body = { id: Number(extra.value) }; break;
       case "clear": method = "POST"; path = "/goals/clear"; body = {}; break;
     }
@@ -170,6 +175,93 @@ export default function (pi: ExtensionAPI) {
         say(`goal: ${err?.message ?? err}`, "error");
       }
     },
+  });
+
+  // ── goals, for the model ─────────────────────────────────────────────
+  // Without these two hooks the checklist is human-only decoration: the
+  // agent could neither see the goals nor keep them current. The tool
+  // gives the model write access (it updates the card the user watches);
+  // before_agent_start injects a status message whenever the list has
+  // CHANGED since the last injection — quiet otherwise, so it never
+  // bloats a stable conversation.
+
+  const goalInjectSig = new Map<string, string>();
+
+  pi.registerTool({
+    name: "pidux_goal",
+    label: "pidux goal",
+    description:
+      "Read or update this session's pidux goal checklist (the user sees it live in the pidux app). " +
+      "Use it when the user states something worth tracking (add), when you complete a tracked goal (done), " +
+      "or when one becomes irrelevant (rm). n is the 1-based number from action=list ordering.",
+    parameters: Type.Object({
+      action: Type.String({ description: "list | add | done | rm | clear" }),
+      n: Type.Optional(Type.Number({ description: "1-based entry number (done/rm)" })),
+      text: Type.Optional(Type.String({ description: "goal text (add)" })),
+      note: Type.Optional(Type.String({ description: "completion note (done)" })),
+    }),
+    async execute(_toolCallId: string, params: any, _signal: any, _onUpdate: any, ctx: any) {
+      const action = String(params?.action ?? "");
+      try {
+        let extra: Record<string, unknown> = { action };
+        if (action === "add") {
+          if (!params?.text) return { content: [{ type: "text", text: "pidux_goal: add needs text" }], details: {} };
+          extra = { action, text: String(params.text) };
+        } else if (action === "done" || action === "rm") {
+          const ls = await goalCall(ctx, { action: "list" });
+          const g = (ls.goals || [])[Number(params?.n) - 1];
+          if (!g) return { content: [{ type: "text", text: `pidux_goal: no entry #${params?.n}` }], details: {} };
+          extra = { action: action === "done" ? "toggle" : "rm", value: String(g.id) };
+          if (action === "done" && params?.note) extra.note = String(params.note);
+        }
+        const r = await goalCall(ctx, extra);
+        const text = r.error ? `pidux_goal: ${r.error}`
+          : action === "add" ? `goal added: "${r.goal?.text ?? params?.text}"`
+          : action === "clear" ? "goals cleared"
+          : action === "list" ? ((r.goals || []).length
+              ? (r.goals || []).map((g: any, i: number) => `${i + 1}. ${g.done ? "[done]" : "[open]"} ${g.text}${g.note ? ` (${g.note})` : ""}`).join("\n")
+              : "no goals tracked yet")
+          : `goal ${action === "rm" ? "removed" : "toggled"}: "${r.goal?.text ?? ""}"`;
+        // A model-side change must re-arm the status injection.
+        goalInjectSig.delete(ctx.sessionManager.getSessionId());
+        return { content: [{ type: "text", text }], details: {} };
+      } catch (e: any) {
+        return { content: [{ type: "text", text: `pidux_goal: ${e?.message ?? e}` }], details: {} };
+      }
+    },
+  });
+
+  pi.on("before_agent_start", async (event: any, ctx: any) => {
+    // Only user-started runs; goal writes themselves must not re-inject.
+    if (event?.messageType !== "user") return;
+    try {
+      const sid = ctx.sessionManager.getSessionId();
+      const r = await goalCall(ctx, { action: "list" });
+      const gs: any[] = r?.goals || [];
+      if (!gs.length) {
+        goalInjectSig.delete(sid);
+        return;
+      }
+      const sig = gs.map((g: any) => `${g.id}:${g.done ? 1 : 0}:${g.text}`).join("|");
+      if (goalInjectSig.get(sid) === sig) return; // unchanged — stay quiet
+      goalInjectSig.set(sid, sig);
+      const open = gs.filter((g: any) => !g.done).length;
+      const lines = gs
+        .map((g: any, i: number) => `${i + 1}. ${g.done ? "[done]" : "[open]"} ${g.text}${g.note ? ` (${g.note})` : ""}`)
+        .join("\n");
+      return {
+        message: {
+          customType: "pidux-goals",
+          content:
+            `[pidux goals] The user is tracking these goals for this session (${open} open):\n` +
+            lines +
+            "\nKeep working toward the open ones. When you finish one, mark it with the pidux_goal tool (action done, n = the number above); add entries when the user states something worth tracking. Do not recite the list back unless asked.",
+          display: true,
+        },
+      };
+    } catch {
+      // goals are best-effort; never block a run over them
+    }
   });
 
   // cronCall routes /cron traffic like goalCall: attached sessions ride the
@@ -527,18 +619,28 @@ export default function (pi: ExtensionAPI) {
         void (async () => {
           try {
             if (name === "compact") {
-              const result = await new Promise<any>((resolve, reject) => {
-                try {
-                  ctx.compact({
-                    customInstructions: args || undefined,
-                    onComplete: (r: any) => resolve(r),
-                    onError: (e: any) => reject(e instanceof Error ? e : new Error(String(e?.message ?? e))),
-                  });
-                } catch (e) {
-                  reject(e instanceof Error ? e : new Error(String(e)));
+              // Do NOT gate the reply on onComplete: the summarisation is an
+              // LLM call that can outlive the daemon's request timeout, and
+              // the daemon (rightly) does not block the client's HTTP call
+              // on it. Ack the dispatch; the daemon tracks running/idle.
+              let acked = false;
+              const ack = (payload: any) => {
+                if (!acked) {
+                  acked = true;
+                  respond(payload);
                 }
-              });
-              respond(result ?? { command: "compact" });
+              };
+              try {
+                ctx.compact({
+                  customInstructions: args || undefined,
+                  onComplete: () => ack({ command: "compact", done: true }),
+                  onError: (e: any) => ack({ error: String(e?.message ?? e) }),
+                });
+                // ctx.compact returning without throwing means it started.
+                setTimeout(() => ack({ command: "compact", disposition: "started" }), 0);
+              } catch (e) {
+                ack({ error: String(e instanceof Error ? e.message : e) });
+              }
             } else if (name === "thinking") {
               const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
               if (!levels.includes(args)) {

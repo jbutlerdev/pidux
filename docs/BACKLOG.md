@@ -102,9 +102,12 @@ extension relays CRUD over the WS it already has (`{type:"cron"}` →
 - Runs are recorded in `cron_runs` (status ok/error/skipped/manual + detail),
   surfaced at `GET /api/cron/jobs/{id}/runs`; REST also covers create/list/
   run-now/enable/delete under `/api/sessions/{id}/cron` and `/api/cron/jobs`.
-- Remaining (deferred to feature 2): the **list component** in the chat UI
-  showing upcoming runs / last result / next fire, with tap-to-run/edit.
-  Today management is the `/cron` command and the REST API.
+- The **list component** shipped with feature 2 (daemon-rendered
+  `pidux:cron` card: status chip, schedule, next fire, run/on-off/remove
+  buttons per row). Last gap — the card going stale when the *scheduler*
+  fired a job (only user mutations re-rendered it) — is closed: the tick
+  reports touched sessions through `Scheduler.OnJobsChanged` and each
+  card re-publishes. **Item complete.**
 
 _(original design notes below retained for history)_
 
@@ -173,7 +176,24 @@ offline) and the Google project setup for it.
 
 ## 5. File editing (in-app editor)
 
-Let users edit files on the server directly from the app.
+**MVP shipped.** Daemon REST: `GET/POST /api/sessions/{id}/file` —
+session-cwd-scoped reads and CAS (sha256 ETag) writes; 409 conflict with
+the current hash instead of clobbering; atomic temp+rename; text-only
+NUL/UTF-8 sniff; 1 MB cap; dotfiles/dot-dirs and a sensitive-name list
+refused; symlink *and hard-link* escapes refused (unit-tested); traversal
+rejected explicitly rather than silently re-based. App: `EditorScreen` =
+CodeMirror 5 from assets (offline, 13 language modes, dark theme,
+Ctrl-S, close-brackets/active-line) in a WebView with a JS bridge; save
+is compare-and-swap with a reload-vs-overwrite conflict dialog; discard
+guard when leaving dirty. Entry points: tap a file chip in a user bubble,
+or Composer **+ → Open file…** (relative-path picker).
+Settled open questions: session cwd only (a per-server allow-list can
+widen additively later), no save→pi notification yet (below).
+Remaining ideas: inject "user edited X" into the agent's context so its
+model view stays honest; a Files tab browsing the cwd; diff preview
+before save; editing through attached sessions when cwd is remote.
+
+Originally: let users edit files on the server directly from the app.
 
 - Editor: **Monaco** (or CodeMirror 6 — lighter on mobile WebView) in an
   AndroidView WebView; syntax highlighting, dirty-state, save/conflict
@@ -192,6 +212,14 @@ Let users edit files on the server directly from the app.
   context stays honest).
 
 ## 6. Ship a smaller APK ("only what's necessary")
+
+**Shipped.** `isMinifyEnabled`/`isShrinkResources` on release + a
+kotlinx-serialization/commonmark proguard ruleset: the rolling `main`
+prerelease now carries R8-shrunk **`app-release.apk` (1.9 MB, from 19 MB
+— 90%)** plus unshrunk `app-debug.apk` as a bisection fallback. R8 also
+tree-shook `material-icons-extended` (kept as a dependency — the ~20
+icons we use are what survives), so the planned icon swap stayed on the
+do-not-both list.
 
 Measured 2026-12-07 against the 19 MB rolling `app-debug.apk`
 (v1.5.14) vs ranch-native (1.2 MB, `/root/src/ranch-2/mobile-native`,
@@ -297,6 +325,26 @@ capture entry point later; whether the endpoint config should be
 per-server or global (per-server matches the multi-daemon model).
 
 ## Shipped drive-bys (not numbered backlog items)
+
+- **Compaction never blocks a send (v1.5.49).** `/compact` ran as a
+  *synchronous* RPC call inside the HTTP handler: the gateway 504'd after
+  60 s while the app sat on a spinner, and prompts typed during compaction
+  failed outright because pi's event loop — deep in the summarisation call
+  — never answered the prompt command, so the daemon's refusal-string
+  queue never engaged. Built-ins now dispatch asynchronously (immediate
+  `{"disposition":"started"}`, running/idle status + queue flush from the
+  watcher goroutine, both hosted and attached paths), and `Prompt`
+  queues **preemptively** on the daemon's own compacting flag — pi's
+  refusal string remains the backstop for its auto-compactions. The queue
+  lives server-side in the daemon (FIFO, 10-min TTL, flushed on settle).
+
+- **Goals are functional, not decorative (v1.5.49).** The card was human-
+  only: the agent could neither see the checklist nor keep it current.
+  The extension now registers a `pidux_goal` **tool** (list/add/done/rm/
+  clear — model-side writes update the card the user watches) and injects
+  a `[pidux goals]` status message on `before_agent_start` **only when the
+  list changed** since the last injection (quiet otherwise). Also fixed:
+  hosted `/goal done <n> <note>` silently dropped the note.
 
 - **Queue messages typed during compaction** (v1.5.18). Sending while
   `/compact` runs returned pi's "Cannot submit a prompt while compaction is

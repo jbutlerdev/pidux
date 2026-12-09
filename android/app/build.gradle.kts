@@ -16,8 +16,8 @@ android {
         applicationId = "dev.pidux"
         minSdk = 26
         targetSdk = 35
-        versionCode = 61
-        versionName = "1.5.48"
+        versionCode = 62
+        versionName = "1.5.49"
     }
 
     signingConfigs {
@@ -48,7 +48,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 is the whole size game: unshrunk Compose builds ship ~60 MB
+            // of DEX (docs/BACKLOG.md item 6). Minify + resource shrink
+            // roughly halves the APK; rules cover kotlinx-serialization
+            // (generated serializers, enum names) which R8 cannot see.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
         }

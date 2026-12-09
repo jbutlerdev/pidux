@@ -158,6 +158,13 @@ func (s *Server) cronChanged(sessionID, jobID string) {
 	s.publishCronComponent(sessionID)
 }
 
+// CronJobsChanged is the exported fan-out for the scheduler's tick: fired
+// or skipped jobs mutate next_run_at/last_status, and the chat card must
+// stop showing the pre-fire truth.
+func (s *Server) CronJobsChanged(sessionID, jobID string) {
+	s.cronChanged(sessionID, jobID)
+}
+
 // publishCronComponent renders a session's scheduled jobs as a component
 // tree and (re)publishes it, so scheduled check-ins are visible in the chat
 // with run / pause / remove controls — the first consumer of the component

@@ -127,6 +127,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
 	mux.Handle("GET /api/sessions/{id}/cron", s.auth(s.handleCronList))
 	mux.Handle("POST /api/sessions/{id}/cron", s.auth(s.handleCronCreate))
+	mux.Handle("GET /api/sessions/{id}/file", s.auth(s.handleFileRead))
+	mux.Handle("POST /api/sessions/{id}/file", s.auth(s.handleFileWrite))
 	mux.Handle("GET /api/cron/jobs", s.auth(s.handleCronListAll))
 	mux.Handle("POST /api/cron/jobs/{id}/run", s.auth(s.handleCronRun))
 	mux.Handle("POST /api/tts/rewrite", s.auth(s.handleTtsRewrite))
@@ -364,7 +366,27 @@ func (s *Server) handlePrompt(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 200, map[string]any{"ok": true, "command": "builtin", "data": resp.Data})
 				return
 			case s.hub.HasExt(id):
-				// compaction is an LLM call and may take minutes
+				// compaction is an LLM call and may take minutes: it must
+				// not hold the HTTP request (gateway 504s) — dispatch it and
+				// do the status bookkeeping from a watcher goroutine.
+				if name == "compact" {
+					reqID := "builtin-" + hosted.NewUUID()
+					s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+					go func() {
+						if _, err := s.hub.RequestExt(id, reqID, map[string]any{
+							"type": "run_builtin", "req_id": reqID, "session_id": id,
+							"name": name, "args": args}, 10*time.Minute); err != nil {
+							log.Printf("attached %s: /compact dispatch failed: %v", id, err)
+						}
+						s.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+						s.hub.Broadcast(hub.NewEvent("agent_settled", id, nil))
+					}()
+					s.hub.Broadcast(hub.NewEvent("user_prompt", id, map[string]string{
+						"text": req.Text, "source": "remote", "command": "builtin"}))
+					writeJSON(w, 200, map[string]any{"ok": true, "command": "builtin",
+						"data": json.RawMessage(`{"disposition":"started"}`)})
+					return
+				}
 				reqID := "builtin-" + hosted.NewUUID()
 				payload, err := s.hub.RequestExt(id, reqID, map[string]any{
 					"type": "run_builtin", "req_id": reqID, "session_id": id,
