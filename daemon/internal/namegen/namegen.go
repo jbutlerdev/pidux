@@ -15,10 +15,10 @@ import (
 // the conversation. Uses the user's own pi installation: same providers,
 // same auth, no extra configuration.
 type Generator struct {
-	piBin  string
-	model  string
-	mu     sync.Mutex
-	busy   map[string]bool
+	piBin string
+	model string
+	mu    sync.Mutex
+	busy  map[string]bool
 }
 
 func New(piBin, model string) *Generator {

@@ -667,7 +667,39 @@ private data class ColorItem(
 fun VoiceScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val tts by PiduxRepo.tts.collectAsState()
+    val tts by PiduxRepo.tts.collectAsState()          // this device only
+    val servers by PiduxRepo.serverConfigs.collectAsState()
+    val serverId = remember { mutableStateOf(servers.firstOrNull { it.usable }?.id) }
+    if (serverId.value == null) serverId.value = servers.firstOrNull { it.usable }?.id
+    val server = servers.firstOrNull { it.id == serverId.value }
+
+    // The server-side config mirror (GET /api/tts/config). Editing here
+    // writes to the daemon: one voice, one endpoint, one cache for every
+    // device talking to this server.
+    var loaded by remember { mutableStateOf(false) }
+    var tokenSet by remember { mutableStateOf(false) }
+    var url by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var voice by remember { mutableStateOf("") }
+    var rewrite by remember { mutableStateOf(true) }
+    var prefetch by remember { mutableStateOf(true) }
+    var promptDraft by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+
+    LaunchedEffect(serverId.value) {
+        val s = server ?: return@LaunchedEffect
+        loaded = false
+        val c = PiduxRepo.apiFor(s.id).ttsConfig()
+        tokenSet = c?.tokenSet == true
+        url = c?.url ?: ""
+        voice = c?.voice ?: ""
+        rewrite = c?.rewrite ?: true
+        prefetch = c?.prefetch ?: true
+        promptDraft = c?.rewritePrompt ?: ""
+        token = ""
+        loaded = true
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(title = { Text("Voice") }, navigationIcon = {
@@ -683,53 +715,76 @@ fun VoiceScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ListItem(
-                headlineContent = { Text("Text to speech") },
-                supportingContent = { Text("read assistant replies with your own TTS server") },
+                headlineContent = { Text("Speak replies on this device") },
+                supportingContent = { Text("shows the speaker button on assistant replies; " +
+                    "the voice itself is configured on the server below") },
                 trailingContent = {
                     Switch(checked = tts.enabled, onCheckedChange = { v ->
-                        scope.launch { context.dataStore.edit { it[KEY_TTS_ENABLED] = v } }
                         PiduxRepo.setTts(tts.copy(enabled = v))
                     })
                 },
             )
             if (tts.enabled) {
+                ListItem(
+                    headlineContent = { Text("My speed") },
+                    supportingContent = {
+                        Column {
+                            Text("%s× — personal override; 1.00× uses the server's speed"
+                                .format("%.2f".format(tts.speed)))
+                            Slider(
+                                value = tts.speed,
+                                onValueChange = { PiduxRepo.setTts(tts.copy(speed = it)) },
+                                valueRange = 0.5f..2f,
+                                steps = 29,
+                            )
+                        }
+                    },
+                )
+
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Text(
-                    "OpenAI-style endpoint: pidux POSTs {\"input\": text} and plays the audio " +
-                        "it gets back. Anything self-hosted that answers that shape works.",
+                    "Server speech (shared by all your devices connected to " +
+                        (server?.shortName ?: "the server") + ")",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                if (server == null) {
+                    Text("No configured server to talk to — add one in Settings first.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    return@Column
+                }
+                if (!loaded) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    return@Column
+                }
+                Text(
+                    "OpenAI-style endpoint: the daemon POSTs {\"input\": text} and caches " +
+                        "the audio it gets back. Anything self-hosted that answers that " +
+                        "shape works (e.g. the lab Kokoro server).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(4.dp))
                 OutlinedTextField(
-                    value = tts.url,
-                    onValueChange = { v ->
-                        PiduxRepo.setTts(tts.copy(url = v))
-                        scope.launch { context.dataStore.edit { it[KEY_TTS_URL] = v } }
-                    },
-                    label = { Text("Speech endpoint") },
-                    placeholder = { Text("https://tts.example.com/v1/audio/speech") },
+                    value = url,
+                    onValueChange = { url = it },
+                    label = { Text("Speech endpoint (on the server)") },
+                    placeholder = { Text("http://10.10.199.51:8766/v1/audio/speech") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
-                    value = tts.token,
-                    onValueChange = { v ->
-                        PiduxRepo.setTts(tts.copy(token = v))
-                        scope.launch { context.dataStore.edit { it[KEY_TTS_TOKEN] = v } }
-                    },
-                    label = { Text("Token (optional)") },
+                    value = token,
+                    onValueChange = { token = it },
+                    label = { Text(if (tokenSet) "Token — stored \u2713 (blank keeps it)"
+                                   else "Token (optional)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
-                    value = tts.voice,
-                    onValueChange = { v ->
-                        PiduxRepo.setTts(tts.copy(voice = v))
-                        scope.launch { context.dataStore.edit { it[KEY_TTS_VOICE] = v } }
-                    },
+                    value = voice,
+                    onValueChange = { voice = it },
                     label = { Text("Voice (optional)") },
                     placeholder = { Text("server default — e.g. af_heart") },
                     singleLine = true,
@@ -737,119 +792,88 @@ fun VoiceScreen(onBack: () -> Unit) {
                 )
                 Spacer(Modifier.height(6.dp))
                 ListItem(
-                    headlineContent = { Text("Speed") },
-                    supportingContent = {
-                        Column {
-                            Text("how fast the voice reads — %s×".format("%.2f".format(tts.speed)))
-                            Slider(
-                                value = tts.speed,
-                                onValueChange = { PiduxRepo.setTts(tts.copy(speed = it)) },
-                                onValueChangeFinished = {
-                                    val v = PiduxRepo.tts.value.speed
-                                    scope.launch { context.dataStore.edit { it[KEY_TTS_SPEED] = v } }
-                                },
-                                valueRange = 0.5f..2f,
-                                steps = 29,
-                            )
-                        }
-                    },
-                )
-                ListItem(
                     headlineContent = { Text("LLM speech rewrite") },
                     supportingContent = {
-                        Text("have your pi model rewrite replies into natural narration before " +
+                        Text("the server's pi rewrites replies into natural narration before " +
                             "speaking — drops markdown, reads out symbols; costs a model call")
                     },
-                    trailingContent = {
-                        Switch(checked = tts.rewrite, onCheckedChange = { v ->
-                            scope.launch { context.dataStore.edit { it[KEY_TTS_REWRITE] = v } }
-                            PiduxRepo.setTts(tts.copy(rewrite = v))
-                        })
-                    },
+                    trailingContent = { Switch(checked = rewrite, onCheckedChange = { rewrite = it }) },
                 )
                 ListItem(
-                    headlineContent = { Text("Pre-fetch replies") },
+                    headlineContent = { Text("Pre-synthesize replies") },
                     supportingContent = {
-                        Text("synthesize every reply as it arrives, so the speaker is instant — " +
-                            "off if your server bills per request")
+                        Text("the server synthesises every reply as it lands, so the speaker " +
+                            "is instant on every device — off if your engine bills per request")
                     },
-                    trailingContent = {
-                        Switch(checked = tts.prefetch, onCheckedChange = { v ->
-                            scope.launch { context.dataStore.edit { it[KEY_TTS_PREFETCH] = v } }
-                            PiduxRepo.setTts(tts.copy(prefetch = v))
-                        })
-                    },
+                    trailingContent = { Switch(checked = prefetch, onCheckedChange = { prefetch = it }) },
                 )
-                if (tts.prefetch) {
-                    var nText by remember(tts.cacheCount) { mutableStateOf(tts.cacheCount.toString()) }
+                if (rewrite) {
                     OutlinedTextField(
-                        value = nText,
-                        onValueChange = { d ->
-                            if (d.all { it.isDigit() } && d.length <= 2) {
-                                nText = d
-                                val v = d.toIntOrNull()?.coerceIn(1, 20)
-                                if (v != null && v != tts.cacheCount) {
-                                    PiduxRepo.setTts(tts.copy(cacheCount = v))
-                                    scope.launch { context.dataStore.edit { it[KEY_TTS_CACHE_N] = v } }
-                                }
-                            }
-                        },
-                        label = { Text("Pre-cache messages") },
-                        supportingText = {
-                            Text("how many of the newest replies to prepare per conversation " +
-                                "(the LLM rewrite runs only on the newest; archived " +
-                                "conversations are wiped)")
-                        },
-                        singleLine = true,
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),
-                        modifier = Modifier.width(200.dp),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                }
-                if (tts.rewrite) {
-                    OutlinedTextField(
-                        value = tts.rewritePrompt,
-                        onValueChange = { v ->
-                            PiduxRepo.setTts(tts.copy(rewritePrompt = v))
-                            scope.launch { context.dataStore.edit { it[KEY_TTS_REWRITE_PROMPT] = v } }
-                        },
+                        value = promptDraft,
+                        onValueChange = { promptDraft = it },
                         label = { Text("Rewrite prompt") },
                         supportingText = {
-                            Text("how your pi should turn a reply into speech — tighten it here " +
-                                "if the narration rambles; blank uses the built-in default")
+                            Text("how the server's pi should turn a reply into speech — " +
+                                "tighten it here if the narration rambles; blank uses the " +
+                                "built-in default")
                         },
                         minLines = 6,
                         maxLines = 14,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row {
-                        TextButton(onClick = {
-                            PiduxRepo.setTts(tts.copy(rewritePrompt = dev.pidux.ui.Tts.DEFAULT_REWRITE_PROMPT))
-                            scope.launch { context.dataStore.edit {
-                                it[KEY_TTS_REWRITE_PROMPT] = dev.pidux.ui.Tts.DEFAULT_REWRITE_PROMPT } }
-                        }) { Text("Restore default") }
-                        TextButton(onClick = {
-                            PiduxRepo.setTts(tts.copy(rewritePrompt = ""))
-                            scope.launch { context.dataStore.edit { it[KEY_TTS_REWRITE_PROMPT] = "" } }
-                        }) { Text("Use server default") }
-                    }
                 }
-                TextButton(onClick = {
-                    scope.launch {
-                        dev.pidux.ui.Tts.busy.value = "test"
-                        val t = "Hello from pidux. Dictation and voice replies, right in the chat."
-                        val k = dev.pidux.ui.Tts.key(tts.url, t, tts.speed)
-                        val f = dev.pidux.ui.Tts.fetch(context, PiduxRepo.tts.value, t, k)
-                        dev.pidux.ui.Tts.busy.value = null
-                        if (f != null) dev.pidux.ui.Tts.play(k, f)
-                        else android.widget.Toast.makeText(context,
-                            "TTS request failed — check the endpoint",
-                            android.widget.Toast.LENGTH_SHORT).show()
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = {
+                        val a = PiduxRepo.apiFor(server.id)
+                        saving = true
+                        scope.launch {
+                            val ok = a.ttsConfigSet(dev.pidux.api.TtsServerCfg(
+                                enabled = true,
+                                url = url.trim(),
+                                token = token.ifBlank { null },
+                                voice = voice.trim(),
+                                rewrite = rewrite,
+                                rewritePrompt = promptDraft,
+                                prefetch = prefetch,
+                            ))
+                            saving = false
+                            if (ok) {
+                                token = ""
+                                tokenSet = token.isNotBlank() || tokenSet
+                                // server voice/endpoint may have changed — local
+                                // audio keyed off the old sound is stale
+                                dev.pidux.ui.Tts.clearAll(context)
+                                android.widget.Toast.makeText(context,
+                                    "Saved to server — every device speaks with this voice now",
+                                    android.widget.Toast.LENGTH_SHORT).show()
+                            } else {
+                                android.widget.Toast.makeText(context,
+                                    "Couldn't reach the server to save",
+                                    android.widget.Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }, enabled = !saving && url.isNotBlank()) {
+                        if (saving) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        else Text("Save to server")
                     }
-                }) { Text("Test voice") }
+                    TextButton(onClick = {
+                        val a = PiduxRepo.apiFor(server.id)
+                        scope.launch {
+                            dev.pidux.ui.Tts.busy.value = "test"
+                            val t = "Hello from pidux. This voice is configured on the server, " +
+                                "so every device you sign in from hears the same thing."
+                            val bytes = a.ttsSpeak(t, tts.speed.takeIf { it > 0f && it != 1f })
+                            dev.pidux.ui.Tts.busy.value = null
+                            val k = dev.pidux.ui.Tts.key(t, tts.speed)
+                            val f = bytes?.let { dev.pidux.ui.Tts.store(context, k, null, it) }
+                            if (f != null) dev.pidux.ui.Tts.play(k, f)
+                            else android.widget.Toast.makeText(context,
+                                "TTS request failed — check the endpoint and that the engine is up",
+                                android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }) { Text("Test voice") }
+                }
             }
-
         }
     }
 }

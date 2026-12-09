@@ -2,7 +2,11 @@ package dev.pidux.repo
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
+import dev.pidux.KEY_MDRENDER_CFG
+import dev.pidux.KEY_NOTIF_CFG
+import dev.pidux.KEY_PALETTE_CFG
 import dev.pidux.KEY_SERVERS
+import dev.pidux.KEY_TTS_CFG
 import dev.pidux.api.PiduxApi
 import dev.pidux.api.ServerEvent
 import dev.pidux.api.Session
@@ -15,6 +19,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -90,6 +95,55 @@ object PiduxRepo {
     private val json = Json { ignoreUnknownKeys = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO +
         kotlinx.coroutines.CoroutineExceptionHandler { _, t -> android.util.Log.w("PiduxRepo", t) })
+
+    // ── Settings persistence ─────────────────────────────────────────────────
+    //
+    // TtsConfig/NotifPolicy/ChatPalette/mdRender used to live only in these
+    // MutableStateFlows — every app restart silently reset them, which is
+    // why 'TTS prefetch doesn't seem to be working': it was off again after
+    // each relaunch, along with the URL and token that made it usable at
+    // all. attach() hydrates at process start (PiduxApp.onCreate); setters
+    // write through to DataStore.
+
+    private var appCtx: android.content.Context? = null
+
+    fun attach(ctx: android.content.Context) {
+        val c = ctx.applicationContext
+        appCtx = c
+        scope.launch {
+            val prefs = c.dataStore.data.first()
+            prefs[KEY_TTS_CFG]?.let { raw ->
+                runCatching { json.decodeFromString(TtsConfig.serializer(), raw) }
+                    .getOrNull()?.let { _tts.value = it }
+            }
+            prefs[KEY_NOTIF_CFG]?.let { raw ->
+                runCatching { json.decodeFromString(NotifPolicy.serializer(), raw) }
+                    .getOrNull()?.let { _notifPolicy.value = it }
+            }
+            prefs[KEY_PALETTE_CFG]?.let { raw ->
+                runCatching { json.decodeFromString(ChatPalette.serializer(), raw) }
+                    .getOrNull()?.let { _chatPalette.value = it }
+            }
+            prefs[KEY_MDRENDER_CFG]?.let { _mdRender.value = it == "1" }
+            // One-time migration from the pre-server-side per-field TTS
+            // prefs: carry the device's enable + speed across so the
+            // speaker doesn't vanish under existing users.
+            if (prefs[KEY_TTS_CFG] == null) {
+                val legacy = c.getSharedPreferences("pidux", android.content.Context.MODE_PRIVATE)
+                if (legacy.contains("tts_enabled")) {
+                    _tts.value = TtsConfig(
+                        enabled = legacy.getBoolean("tts_enabled", false),
+                        speed = prefs[dev.pidux.KEY_TTS_SPEED] ?: 1f,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun persist(key: androidx.datastore.preferences.core.Preferences.Key<String>, value: String) {
+        val c = appCtx ?: return
+        scope.launch { c.dataStore.edit { it[key] = value } }
+    }
 
     // ── Connection diagnostics (tag: pidux.diag) ───────────────────────────────
     //
@@ -214,6 +268,7 @@ object PiduxRepo {
     /** Per-event on/off + coarse urgency (0 silent, 1 normal, 2 urgent); the
      *  service maps urgency to a notification channel so the OS settings
      *  screen remains the fine-grained dial for sound/peeking. */
+    @Serializable
     data class NotifPolicy(
         val done: Boolean = true,
         val input: Boolean = true,
@@ -224,10 +279,14 @@ object PiduxRepo {
     )
     private val _notifPolicy = MutableStateFlow(NotifPolicy())
     val notifPolicy: StateFlow<NotifPolicy> = _notifPolicy.asStateFlow()
-    fun setNotifPolicy(p: NotifPolicy) { _notifPolicy.value = p }
+    fun setNotifPolicy(p: NotifPolicy) {
+        _notifPolicy.value = p
+        persist(KEY_NOTIF_CFG, json.encodeToString(NotifPolicy.serializer(), p))
+    }
 
     /** Chat palette overrides (Settings → Display options). Hex strings
      *  (#AARRGGBB/#RRGGBB); null = follow the Material theme. */
+    @Serializable
     data class ChatPalette(
         val userBubble: String? = null,
         val userLink: String? = null,
@@ -237,38 +296,33 @@ object PiduxRepo {
     )
     private val _chatPalette = MutableStateFlow(ChatPalette())
     val chatPalette: StateFlow<ChatPalette> = _chatPalette.asStateFlow()
-    fun setChatPalette(p: ChatPalette) { _chatPalette.value = p }
+    fun setChatPalette(p: ChatPalette) {
+        _chatPalette.value = p
+        persist(KEY_PALETTE_CFG, json.encodeToString(ChatPalette.serializer(), p))
+    }
 
-    /** Text-to-speech (Settings → Voice). Hidden until enabled; url is the
-     *  full speech endpoint (OpenAI-style: POST {"input": text} → audio). */
+    /** Per-device TTS switches (Settings → Voice). Everything that
+     *  describes HOW speech is produced — endpoint URL, upstream token,
+     *  voice, rewrite prompt, prefetch policy — moved to the daemon
+     *  (internal/tts, GET/PUT /api/tts/config) so phone and tablet share
+     *  one voice, one cache and one setup. What stays here is genuinely
+     *  per-device: whether THIS device shows the speaker, and whether the
+     *  listener wants a personal speed override. */
+    @Serializable
     data class TtsConfig(
         val enabled: Boolean = false,
-        val url: String = "",
-        val token: String = "",
-        /** Optional voice id — omitted from the request when blank, since
-         *  many self-hosted servers (incl. lab Kokoro) 400 on unknown voices. */
-        val voice: String = "",
-        /** Warm the cache by synthesising every assistant reply eagerly.
-         *  Costs tokens when the server bills per request — opt-in. */
-        val prefetch: Boolean = false,
-        /** Playback speed multiplier sent to the server (0.5–2.0). */
+        /** Playback speed override sent with each request; 1f = whatever
+         *  the server is configured for (Settings → Voice → Speed). */
         val speed: Float = 1f,
-        /** Ask the daemon's pi to rewrite replies into natural narration
-         *  before speaking (drops markdown, reads out symbols). Costs a
-         *  model call per spoken message — opt-in. */
-        val rewrite: Boolean = false,
-        /** Instructions for the narration rewrite (Settings → Voice →
-         *  Rewrite prompt). Blank = daemon's built-in default. */
-        val rewritePrompt: String = "",
-        /** Pre-fetch/re-write this many most recent assistant replies per
-         *  conversation (rewrite is reserved for the newest one). */
-        val cacheCount: Int = 5,
     ) {
-        val usable get() = enabled && url.isNotBlank()
+        val usable get() = enabled
     }
     private val _tts = MutableStateFlow(TtsConfig())
     val tts: StateFlow<TtsConfig> = _tts.asStateFlow()
-    fun setTts(c: TtsConfig) { _tts.value = c }
+    fun setTts(c: TtsConfig) {
+        _tts.value = c
+        persist(KEY_TTS_CFG, json.encodeToString(TtsConfig.serializer(), c))
+    }
 
     /** Sessions blocked on a ctx.ui dialog (select/confirm/input/editor),
      *  i.e. waiting for someone to answer. */
@@ -304,7 +358,10 @@ object PiduxRepo {
 
     fun dismissUpdate() { _updateInfo.value = null }
 
-    fun setMdDefault(on: Boolean) { _mdRender.value = on }
+    fun setMdDefault(on: Boolean) {
+        _mdRender.value = on
+        persist(KEY_MDRENDER_CFG, if (on) "1" else "0")
+    }
 
     // ---------------- server registry ----------------
 

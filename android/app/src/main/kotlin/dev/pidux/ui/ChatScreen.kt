@@ -265,40 +265,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
         onDispose { recognizer.value?.destroy(); recognizer.value = null }
     }
 
-    // Optional pre-warm (Settings → Voice): synthesize recent assistant
-    // replies ahead of the tap so the speaker is instant. Cached fetches
-    // are no-ops, and the server is the user's own — only when they opt in.
-    val ttsCfgPre by PiduxRepo.tts.collectAsState()
-    LaunchedEffect(messages.size, ttsCfgPre) {
-        if (!ttsCfgPre.usable || !ttsCfgPre.prefetch) return@LaunchedEffect
-        val cfg = ttsCfgPre
-        val rw: SpeechRewriter? = api?.let { a ->
-            object : SpeechRewriter {
-                override suspend fun rewrite(t: String) =
-                    a.ttsRewrite(t, cfg.rewritePrompt.ifBlank { null })
-            }
-        }
-        // Pre-cache the last N assistant replies (Settings → Voice). The
-        // LLM rewrite — the expensive, model-backed step — is reserved for
-        // the newest reply (the one you actually listen to); older replies
-        // still synthesise plain, and tapping one mid-conversation pays
-        // the rewrite on demand.
-        val recent = messages.filter { it.role == "assistant" && it.text.isNotBlank() }
-            .takeLast(cfg.cacheCount.coerceIn(1, 20))
-        // One sequential job (not N parallel ones): background pre-warm
-        // must stay polite — the speaker tap cancels this job outright.
-        val job = launch(Dispatchers.IO) {
-            recent.forEachIndexed { idx, m ->
-                val spoken = Tts.plain(m.text)
-                if (spoken.isBlank()) return@forEachIndexed
-                val isLatest = idx == recent.lastIndex
-                val prepared = if (isLatest) Tts.prepare(context, cfg, spoken, rw, sessionId) else spoken
-                Tts.fetch(context, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sessionId)
-            }
-        }
-        Tts.prefetchJob = job
-        job.invokeOnCompletion { if (Tts.prefetchJob === job) Tts.prefetchJob = null }
-    }
+    // TTS pre-warm used to live here; it now runs in the daemon (it
+    // synthesises on agent_settled for every session, warm or not), so
+    // every device hears instant audio without any client loop.
+
     var runningCommand by remember { mutableStateOf<String?>(null) }
     // Images picked in the composer, waiting to ride along with the next
     // prompt (vision attachments). Downscaled + re-encoded on pick.
@@ -1610,15 +1580,7 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
                         )
                         if (!user && !streaming && spoken.isNotBlank() && ttsCfg.usable) {
-                            run {
-                                val rw: SpeechRewriter? = api?.let { a ->
-                                    object : SpeechRewriter {
-                                        override suspend fun rewrite(t: String) =
-                                            a.ttsRewrite(t, ttsCfg.rewritePrompt.ifBlank { null })
-                                    }
-                                }
-                                SpeakerButton(spoken, ttsCfg, bubContent, rw, sid)
-                            }
+                            SpeakerButton(spoken, ttsCfg, bubContent, sid, api)
                         }
                     }
                 }
@@ -1627,38 +1589,38 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
     }
 }
 
-/** Speaker control in the assistant bubble footer: tap to synthesize
- *  (or replay from cache), tap again to stop. States come from Tts's
- *  global busy/playing keys so pre-fetch results light it up instantly. */
+/** Speaker control in the assistant bubble footer: tap to hear the reply
+ *  (fetched from the daemon's speech engine, or replayed from the local
+ *  cache), tap again to stop. All the heavy lifting — narration rewrite,
+ *  chunking, stitching, upstream calls — happens in the daemon. */
 @Composable
 private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color,
-                          rewriter: SpeechRewriter?, sid: String) {
+                          sid: String, api: PiduxApi?) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
-    val k = Tts.key(cfg.url, spoken, cfg.speed)
+    val k = Tts.key(spoken, cfg.speed)
     val isPlaying = Tts.playing.value == k
     val isBusy = Tts.busy.value == k
     Box(
         Modifier.size(34.dp).clip(CircleShape)
             .clickable {
                 if (isPlaying) { Tts.stop(); return@clickable }
-                // User intent beats background work: stop the pre-warm so
-                // its chunk requests can't sit in front of ours.
-                Tts.prefetchJob?.cancel()
+                val a = api ?: return@clickable
                 scope.launch {
                     Tts.busy.value = k
                     try {
-                        // LLM narration rewrite (if on) happens under the spinner —
-                        // cached per message, so only the first listen pays.
-                        val prepared = Tts.prepare(ctx, cfg, spoken, rewriter, sid)
-                        val f = Tts.fetch(ctx, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sid)
+                        val speed = cfg.speed.takeIf { it > 0f && it != 1f }
+                        val f = Tts.cacheGet(ctx, k, sid) ?: run {
+                            val bytes = a.ttsSpeak(spoken, speed)
+                            bytes?.let { Tts.store(ctx, k, sid, it) }
+                        }
                         when {
                             f == null -> android.widget.Toast.makeText(ctx,
-                                "TTS request failed — check Settings → Voice (endpoint, server up?)",
+                                "TTS failed — is speech enabled on the server? (Settings → Voice)",
                                 android.widget.Toast.LENGTH_LONG).show()
                             !Tts.play(k, f) -> android.widget.Toast.makeText(ctx,
                                 "TTS audio couldn't be played",
-                                android.widget.Toast.LENGTH_LONG).show()
+                                android.widget.Toast.LENGTH_SHORT).show()
                         }
                     } finally {
                         // never leave a button spinning on a dead coroutine
