@@ -251,6 +251,12 @@ object PiduxRepo {
         /** Warm the cache by synthesising every assistant reply eagerly.
          *  Costs tokens when the server bills per request — opt-in. */
         val prefetch: Boolean = false,
+        /** Playback speed multiplier sent to the server (0.5–2.0). */
+        val speed: Float = 1f,
+        /** Ask the daemon's pi to rewrite replies into natural narration
+         *  before speaking (drops markdown, reads out symbols). Costs a
+         *  model call per spoken message — opt-in. */
+        val rewrite: Boolean = false,
     ) {
         val usable get() = enabled && url.isNotBlank()
     }

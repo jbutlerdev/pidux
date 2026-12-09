@@ -39,6 +39,8 @@ import dev.pidux.KEY_TTS_ENABLED
 import dev.pidux.KEY_TTS_URL
 import dev.pidux.KEY_TTS_TOKEN
 import dev.pidux.KEY_TTS_VOICE
+import dev.pidux.KEY_TTS_SPEED
+import dev.pidux.KEY_TTS_REWRITE
 import dev.pidux.KEY_TTS_PREFETCH
 import dev.pidux.dataStore
 import dev.pidux.api.DaemonUpdateStatus
@@ -395,6 +397,37 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 ListItem(
+                    headlineContent = { Text("Speed") },
+                    supportingContent = {
+                        Column {
+                            Text("how fast the voice reads — %s×".format("%.2f".format(tts.speed)))
+                            Slider(
+                                value = tts.speed,
+                                onValueChange = { PiduxRepo.setTts(tts.copy(speed = it)) },
+                                onValueChangeFinished = {
+                                    val v = PiduxRepo.tts.value.speed
+                                    scope.launch { context.dataStore.edit { it[KEY_TTS_SPEED] = v } }
+                                },
+                                valueRange = 0.5f..2f,
+                                steps = 29,
+                            )
+                        }
+                    },
+                )
+                ListItem(
+                    headlineContent = { Text("LLM speech rewrite") },
+                    supportingContent = {
+                        Text("have your pi model rewrite replies into natural narration before " +
+                            "speaking — drops markdown, reads out symbols; costs a model call")
+                    },
+                    trailingContent = {
+                        Switch(checked = tts.rewrite, onCheckedChange = { v ->
+                            scope.launch { context.dataStore.edit { it[KEY_TTS_REWRITE] = v } }
+                            PiduxRepo.setTts(tts.copy(rewrite = v))
+                        })
+                    },
+                )
+                ListItem(
                     headlineContent = { Text("Pre-fetch replies") },
                     supportingContent = {
                         Text("synthesize every reply as it arrives, so the speaker is instant — " +
@@ -411,7 +444,7 @@ fun SettingsScreen(
                     scope.launch {
                         dev.pidux.ui.Tts.busy.value = "test"
                         val t = "Hello from pidux. Dictation and voice replies, right in the chat."
-                        val k = dev.pidux.ui.Tts.key(tts.url, t)
+                        val k = dev.pidux.ui.Tts.key(tts.url, t, tts.speed)
                         val f = dev.pidux.ui.Tts.fetch(context, PiduxRepo.tts.value, t, k)
                         dev.pidux.ui.Tts.busy.value = null
                         if (f != null) dev.pidux.ui.Tts.play(k, f)

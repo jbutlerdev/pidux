@@ -3,6 +3,7 @@ package dev.pidux.api
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -215,6 +216,20 @@ class PiduxApi(
 
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
+    /** Ask the daemon's pi to rewrite [text] into natural spoken narration.
+     *  Blocks on a model call (tens of seconds) — long client. Null on any
+     *  failure; callers fall back to speaking the original text. */
+    suspend fun ttsRewrite(text: String): String? = call {
+        try {
+            val body = "{\"text\":${js(text)}}"
+            val out = execute(req("/api/tts/rewrite", body), longHttp)
+            json.decodeFromString(RewriteResp.serializer(), out).rewritten
+                .ifBlank { null }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     /** Latest declarative UI trees published for the session (extension
      * components + daemon-rendered ones like the cron list). */
     suspend fun components(id: String): List<UIComponent> = call {
@@ -290,3 +305,6 @@ class PiduxApi(
         Unit
     }
 }
+
+@Serializable
+private data class RewriteResp(val rewritten: String = "")
