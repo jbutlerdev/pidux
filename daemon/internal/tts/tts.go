@@ -188,6 +188,7 @@ func (s *Service) Speak(md string, rewrite bool, speed float64) ([]byte, error) 
 	parts := Split(text, 180)
 	var fmtChunk []byte
 	var pcms [][]byte
+	var gaps []int // ms of deliberate pause AFTER piece i (last piece unused)
 	for _, p := range parts {
 		wav, err := s.requestWav(c, p, speed)
 		if err != nil {
@@ -206,9 +207,20 @@ func (s *Service) Speak(md string, rewrite bool, speed float64) ([]byte, error) 
 		if fmtChunk == nil {
 			fmtChunk = f
 		}
-		pcms = append(pcms, pcm)
+		// Every standalone engine request carries its own leading and
+		// trailing silence (and the prosody of a "complete" utterance).
+		// Stitching those tails verbatim inserts fake periods mid-sentence
+		// — the operator's complaint. Strip the engine's silence and
+		// re-insert a pause only where the TEXT calls for one: full stop
+		// after real sentence ends, short one after comma-ish breaks,
+		// nothing at all where we hard-cut a long sentence mid-flow.
+		if pcm = CompressSilence(pcm); len(pcm) == 0 {
+			continue // chunk turned out to be pure silence
+		}
+		pcms = append(pcms, edgeFade(pcm))
+		gaps = append(gaps, gapAfter(p))
 	}
-	out := writeWav(fmtChunk, pcms)
+	out := writeWav(fmtChunk, pcms, gaps)
 	tmp := file + ".tmp"
 	if err := os.WriteFile(tmp, out, 0o644); err == nil {
 		_ = os.Rename(tmp, file)
@@ -219,7 +231,10 @@ func (s *Service) Speak(md string, rewrite bool, speed float64) ([]byte, error) 
 func (s *Service) key(text string, speed float64) string {
 	c := s.Config()
 	h := sha256.New()
-	fmt.Fprintf(h, "%s\x00%s\x00%.2f\x00%s", c.URL, c.Voice, speed, text)
+	// seed bumps when the stitch pipeline changes meaningfully, so stale
+	// caches synthesized the old way are not served forever (v2: silence
+	// trimming + punctuation-aware gaps).
+	fmt.Fprintf(h, "v2\x00%s\x00%s\x00%.2f\x00%s", c.URL, c.Voice, speed, text)
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
@@ -406,7 +421,10 @@ func Split(text string, limit int) []string {
 				cur = ""
 			}
 			rs := []rune(piece)
-			cut := lastSpace(rs, limit)
+			cut := lastPunctSpace(rs, limit)
+			if cut < limit/3 {
+				cut = lastSpace(rs, limit)
+			}
 			if cut < limit/3 {
 				cut = limit
 			}
@@ -435,6 +453,19 @@ func Split(text string, limit int) []string {
 		return []string{text}
 	}
 	return out
+}
+
+// lastPunctSpace finds the space just after a , ; : within upTo — cutting
+// a over-long sentence on a clause boundary makes the hard seam read as
+// the comma it actually is, instead of the engine inventing a period.
+func lastPunctSpace(rs []rune, upTo int) int {
+	end := min(upTo, len(rs)-1)
+	for i := end; i > 0; i-- {
+		if rs[i] == ' ' && (rs[i-1] == ',' || rs[i-1] == ';' || rs[i-1] == ':') {
+			return i
+		}
+	}
+	return -1
 }
 
 func lastSpace(rs []rune, upTo int) int {
@@ -485,11 +516,37 @@ func wavPCM(b []byte) ([]byte, []byte, bool) {
 	return nil, nil, false
 }
 
-// writeWav stitches PCM chunks back into one wav sharing fmt.
-func writeWav(fmtChunk []byte, pcms [][]byte) []byte {
+// gapAfter decides the pause (ms) between stitched chunks from how the
+// earlier chunk's TEXT ends — punctuation prosody belongs to the words,
+// not to the transport boundary.
+func gapAfter(part string) int {
+	t := strings.TrimRight(part, " \"')\u201d\u2019")
+	if t == "" {
+		return 0
+	}
+	switch rune(t[len(t)-1]) {
+	case '.', '!', '?', '\u2026':
+		return 90 // real sentence end: a breath (the engine adds one anyway)
+	case ',', ';', ':':
+		return 45 // clause break: a comma's worth of pause
+	default:
+		return 0 // hard mid-sentence cut: glue it back seamlessly
+	}
+}
+
+// writeWav stitches PCM chunks back into one wav sharing fmt, inserting
+// gaps[i] ms of silence between piece i and piece i+1.
+func writeWav(fmtChunk []byte, pcms [][]byte, gaps []int) []byte {
+	// gaps may be shorter than pcms-1; pad with 0 rather than crash.
+	for len(gaps) < len(pcms) {
+		gaps = append(gaps, 0)
+	}
 	total := 0
-	for _, p := range pcms {
+	for i, p := range pcms {
 		total += len(p)
+		if i < len(pcms)-1 {
+			total += gapMsSamples(gaps[i]) * 2 // s16le mono
+		}
 	}
 	out := make([]byte, 0, 44+total)
 	u32 := func(v int) []byte {
@@ -503,8 +560,140 @@ func writeWav(fmtChunk []byte, pcms [][]byte) []byte {
 	out = append(out, fmtChunk...)
 	out = append(out, []byte("data")...)
 	out = append(out, u32(total)...)
-	for _, p := range pcms {
+	for i, p := range pcms {
 		out = append(out, p...)
+		if i < len(pcms)-1 && gaps[i] > 0 {
+			out = append(out, make([]byte, gapMsSamples(gaps[i])*2)...)
+		}
+	}
+	return out
+}
+
+// gapMsSamples converts ms to s16le mono sample count at the fmt's rate
+// when known; the engines here are all 24 kHz (Kokoro) — parsing fmt for
+// odd servers is not worth the misalignment risk, and 20 ms granularity
+// is inaudible either way.
+func gapMsSamples(ms int) int { return ms * 24 }
+
+// CompressSilence caps long silent runs in s16le mono 24 kHz PCM.
+//
+// The complaint this exists for: Kokoro's own sentence tokenizer
+// synthesizes every clause of a request separately and concatenates them
+// with ~400–700 ms of dead air — the user hears "a period where there is
+// no period", mid-sentence, even though our chunking is seamless (proved
+// on-device: one plain 150-char request to the engine, two 400 ms+ runs
+// inside it). Real prosodic pauses are under ~300 ms, so runs longer than
+// that are engine artefact: we keep a natural 150 ms of them and drop
+// the rest. Engine-agnostic — any OpenAI-shaped server gets the same
+// rhythm, including ones that stitch sentences the naive way.
+func CompressSilence(pcm []byte) []byte {
+	const th = 2000 // near-silence threshold, ~6% full scale
+	const maxRun = 320 * 24
+	const keep = 150 * 24 // ms of pause to preserve (samples @24kHz s16le mono)
+	samples := len(pcm) / 2
+	quiet := func(i int) bool {
+		v := int(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8))
+		if v < 0 {
+			v = -v
+		}
+		return v < th
+	}
+	out := make([]byte, 0, len(pcm))
+	i := 0
+	for i < samples {
+		if !quiet(i) {
+			start := i
+			for i < samples && !quiet(i) {
+				i++
+			}
+			out = append(out, pcm[start*2:i*2]...)
+			continue
+		}
+		start := i
+		for i < samples && quiet(i) {
+			i++
+		}
+		run := i - start
+		if run > maxRun {
+			run = keep
+		}
+		out = append(out, pcm[start*2:(start+run)*2]...)
+	}
+	return out
+}
+
+// TrimSilence returns the span of s16le mono PCM between the first and
+// last sample above a low threshold (≈1.5% full scale), plus a 10 ms
+// guard band on each side so soft consonant energy survives. Used to find
+// where the engine's real speech actually starts and ends.
+func TrimSilence(pcm []byte) (span []byte, ok bool) {
+	const th = 512
+	const padSamples = 240 // 10 ms @24kHz
+	samples := len(pcm) / 2
+	amp := func(i int) int {
+		v := int(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8))
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	first, last := -1, -1
+	for i := 0; i < samples; i++ {
+		if amp(i) >= th {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		return nil, false // pure silence: nothing to glue
+	}
+	for i := samples - 1; i >= first; i-- {
+		if amp(i) >= th {
+			last = i
+			break
+		}
+	}
+	lo := first - padSamples
+	if lo < 0 {
+		lo = 0
+	}
+	hi := last + 1 + padSamples
+	if hi > samples {
+		hi = samples
+	}
+	return pcm[lo*2 : hi*2], true
+}
+
+// edgeFade drops the engine's dead air OUTSIDE the speech span but keeps
+// the span intact — the 10 ms guard bands are ramped to zero (fade-in /
+// fade-out) instead of being hard-cut, so seams never click. Crucially
+// this does NOT eat speech: the first version trimmed the guard band
+// away and clipped soft onsets like the leading "P" of "Perfect".
+func edgeFade(pcm []byte) []byte {
+	span, ok := TrimSilence(pcm)
+	if !ok {
+		return nil
+	}
+	out := make([]byte, len(span))
+	copy(out, span)
+	samples := len(out) / 2
+	ramp := 240 // 10 ms @24kHz
+	if samples < 2 {
+		return out
+	}
+	at := func(i int) int {
+		return int(int16(uint16(out[2*i]) | uint16(out[2*i+1])<<8))
+	}
+	put := func(i, v int) {
+		out[2*i] = byte(uint16(v))
+		out[2*i+1] = byte(uint16(v) >> 8)
+	}
+	for i := 0; i < ramp && i < samples/2; i++ {
+		put(i, at(i)*i/ramp)
+	}
+	for i := 0; i < ramp && i < samples/2; i++ {
+		j := samples - 1 - i
+		put(j, at(j)*i/ramp)
 	}
 	return out
 }
