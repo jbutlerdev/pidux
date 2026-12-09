@@ -160,45 +160,27 @@ func (s *Server) handleTtsSpeak(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(wav)
 }
 
-// ttsPrefetchLast is called on EVERY agent_settled — including the
-// message-boundary settles that fire mid-tool-loop. Each call therefore
-// COALESCES rather than enqueues: the session's timer is reset, and only
-// the final settle before 45 s of quiet actually synthesises anything.
-// Without this, every "let me check X" fragment between tool calls paid
-// for a full rewrite + chunk batch (proved on-device: a 122-char
-// mid-turn fragment was narrated at 23:21) and — worse — queued ahead
-// of the turn's real final reply in the serial worker, delaying the one
-// audio the user might actually tap.
+// ttsPrefetchLast runs on agent_settled — pi's TRUE idle signal (rpc.md:
+// "Wait for agent_settled when the client needs to know Pi will not
+// continue automatically"; agent_end is the low-level one and may still
+// be followed by retries). No debounce/coalescing here: settling means
+// settling. (A 45 s coalescing timer briefly lived in PR #65 on the
+// false premise that settles fire mid-tool-loop — they do not; the
+// "fragments" it defended against were genuine turn-final messages.)
+//
+// The 6 s read window is NOT a turn heuristic: it exists only because
+// the tail watcher lags the settle event by 1–2 s when writing the
+// jsonl reply into the messages table. We enqueue whatever is newest at
+// the end of that window (last writer wins), which covers both the
+// tail-beats-settle and settle-beats-tail orderings.
 func (s *Server) ttsPrefetchLast(sessionID string) {
 	if !s.ttsS.Usable() || !s.ttsS.Config().Prefetch {
 		return
 	}
-	s.ptmu.Lock()
-	defer s.ptmu.Unlock()
-	if s.ptimers == nil {
-		s.ptimers = map[string]*time.Timer{}
-	}
-	if t, ok := s.ptimers[sessionID]; ok {
-		t.Stop()
-	}
-	s.ptimers[sessionID] = time.AfterFunc(45*time.Second, func() {
-		s.ptmu.Lock()
-		delete(s.ptimers, sessionID)
-		s.ptmu.Unlock()
-		s.ttsPrefetchNow(sessionID)
-	})
+	s.ttsPrefetchNow(sessionID)
 }
 
-// ttsPrefetchNow enqueues the session's newest assistant reply once.
-// Reads are retried for ~6 s because the tail watcher may still be
-// ingesting the jsonl when the timer fires; we enqueue whatever was
-// newest at the end of that window (last writer wins), which covers
-// both the fast-ingest and slow-ingest orderings without the old
-// baseline-diff skip that silently swallowed already-ingested replies.
 func (s *Server) ttsPrefetchNow(sessionID string) {
-	if !s.ttsS.Usable() || !s.ttsS.Config().Prefetch {
-		return
-	}
 	latest := ""
 	for attempt := 0; attempt < 8; attempt++ {
 		if msgs, err := s.db.ListMessages(sessionID, 10, 0, 0); err == nil {
