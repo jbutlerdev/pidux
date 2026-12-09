@@ -284,15 +284,19 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit) {
         // the rewrite on demand.
         val recent = messages.filter { it.role == "assistant" && it.text.isNotBlank() }
             .takeLast(cfg.cacheCount.coerceIn(1, 20))
-        recent.forEachIndexed { idx, m ->
-            val spoken = Tts.plain(m.text)
-            if (spoken.isBlank()) return@forEachIndexed
-            val isLatest = idx == recent.lastIndex
-            launch(Dispatchers.IO) {
+        // One sequential job (not N parallel ones): background pre-warm
+        // must stay polite — the speaker tap cancels this job outright.
+        val job = launch(Dispatchers.IO) {
+            recent.forEachIndexed { idx, m ->
+                val spoken = Tts.plain(m.text)
+                if (spoken.isBlank()) return@forEachIndexed
+                val isLatest = idx == recent.lastIndex
                 val prepared = if (isLatest) Tts.prepare(context, cfg, spoken, rw, sessionId) else spoken
                 Tts.fetch(context, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sessionId)
             }
         }
+        Tts.prefetchJob = job
+        job.invokeOnCompletion { if (Tts.prefetchJob === job) Tts.prefetchJob = null }
     }
     var runningCommand by remember { mutableStateOf<String?>(null) }
     // Images picked in the composer, waiting to ride along with the next
@@ -1615,20 +1619,27 @@ private fun SpeakerButton(spoken: String, cfg: PiduxRepo.TtsConfig, tint: Color,
         Modifier.size(34.dp).clip(CircleShape)
             .clickable {
                 if (isPlaying) { Tts.stop(); return@clickable }
+                // User intent beats background work: stop the pre-warm so
+                // its chunk requests can't sit in front of ours.
+                Tts.prefetchJob?.cancel()
                 scope.launch {
                     Tts.busy.value = k
-                    // LLM narration rewrite (if on) happens under the spinner —
-                    // cached per message, so only the first listen pays.
-                    val prepared = Tts.prepare(ctx, cfg, spoken, rewriter, sid)
-                    val f = Tts.fetch(ctx, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sid)
-                    Tts.busy.value = null
-                    when {
-                        f == null -> android.widget.Toast.makeText(ctx,
-                            "TTS request failed — check Settings → Voice (endpoint, server up?)",
-                            android.widget.Toast.LENGTH_LONG).show()
-                        !Tts.play(k, f) -> android.widget.Toast.makeText(ctx,
-                            "TTS audio couldn't be played",
-                            android.widget.Toast.LENGTH_LONG).show()
+                    try {
+                        // LLM narration rewrite (if on) happens under the spinner —
+                        // cached per message, so only the first listen pays.
+                        val prepared = Tts.prepare(ctx, cfg, spoken, rewriter, sid)
+                        val f = Tts.fetch(ctx, cfg, prepared, Tts.key(cfg.url, prepared, cfg.speed), sid)
+                        when {
+                            f == null -> android.widget.Toast.makeText(ctx,
+                                "TTS request failed — check Settings → Voice (endpoint, server up?)",
+                                android.widget.Toast.LENGTH_LONG).show()
+                            !Tts.play(k, f) -> android.widget.Toast.makeText(ctx,
+                                "TTS audio couldn't be played",
+                                android.widget.Toast.LENGTH_LONG).show()
+                        }
+                    } finally {
+                        // never leave a button spinning on a dead coroutine
+                        Tts.busy.value = null
                     }
                 }
             },

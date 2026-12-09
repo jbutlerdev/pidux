@@ -57,6 +57,11 @@ object Tts {
 
     @Volatile private var player: MediaPlayer? = null
 
+    /** The in-flight pre-warm job (if any). A speaker tap cancels it —
+     *  background chunk requests must never queue ahead of the request
+     *  the user is actually waiting on. */
+    @Volatile var prefetchJob: kotlinx.coroutines.Job? = null
+
     /** cache key currently synthesising / playing (UI reads these) */
     val busy = androidx.compose.runtime.mutableStateOf<String?>(null)
     val playing = androidx.compose.runtime.mutableStateOf<String?>(null)
