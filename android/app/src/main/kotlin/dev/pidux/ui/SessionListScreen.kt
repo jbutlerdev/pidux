@@ -355,7 +355,6 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                     } else onOpen(s.serverId, s.id)
                                 },
                                 onLongClick = { if (selected.isEmpty()) selected.add(s.id) },
-                                onCall = onCall?.let { f -> { f(s.serverId, s.id, null) } },
                             )
                         }
                     }
@@ -373,7 +372,6 @@ fun ConversationRow(s: Session, preview: String, unread: Boolean,
                     isSelected: Boolean = false,
                     serverLabel: String? = null, serverTint: Color? = null,
                     waiting: Boolean = false,
-                    onCall: (() -> Unit)? = null,
                     onClick: () -> Unit, onLongClick: () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth()
@@ -443,18 +441,6 @@ fun ConversationRow(s: Session, preview: String, unread: Boolean,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.outline
             )
-        }
-        if (onCall != null) {
-            // Tap-to-call this conversation — the agent keeps its full
-            // context; the call prompt makes it speak like a phone agent.
-            IconButton(
-                onClick = onCall,
-                modifier = Modifier.padding(start = 2.dp).size(40.dp),
-            ) {
-                Icon(Icons.Filled.Phone, "Voice call",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp))
-            }
         }
     }
 }
