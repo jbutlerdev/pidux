@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Staging area for in-app update downloads (Updater.kt). The install
+     intent grants this URI read-only to the package installer. -->
+<paths>
+    <external-cache-path name="apk" path="apk/" />
+    <cache-path name="internal-apk" path="apk/" />
+</paths>
