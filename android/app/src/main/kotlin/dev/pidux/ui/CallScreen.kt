@@ -251,7 +251,7 @@ fun CallScreen(
         // …"). In chat that's a feature; on a call it's clutter, and it
         // silently broke echo-dedup (server copy never equalled the local
         // echo) so every utterance appeared twice.
-        val tsPrefix = Regex("^\\[\\d{2}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}\\] ")
+        val tsPrefix = Regex("\\[\\d{2}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}\\] ?")
         // (rowid, text) of the last-narrated and last-seen assistant rows.
         // Speaking only what was ALSO seen unchanged on the previous poll
         // keeps streaming partials ("Eight.") from being narrated while
@@ -277,7 +277,7 @@ fun CallScreen(
                         it.text.isNotBlank() &&
                         !(it.role == "assistant" &&
                             it.text.replace(toolBubble, " ").isBlank())
-                    }.map { it.copy(text = tsPrefix.replace(it.text, "")) }
+                    }.map { it.copy(text = tsPrefix.replace(it.text, "")) } // replace() is replaceAll: queued-then-flushed prompts can carry DOUBLE stamps
                         .filter { it.text.isNotBlank() }
                     if (fresh.isNotEmpty()) {
                         // Upsert by rowid so a grown row REPLACES its
