@@ -169,7 +169,6 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
             )
         }
     ) { pad ->
-        val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
         Column(Modifier.fillMaxSize().padding(pad)) {
         if (multi && selected.isEmpty()) {
             Row(
@@ -265,9 +264,6 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                             ctx.startActivity(
                                 dev.pidux.update.Updater.installPermissionIntent(ctx))
                         }) { Text("allow installs") }
-                    }
-                    TextButton(onClick = { uriHandler.openUri(u.url.toString()) }) {
-                        Text("web", style = MaterialTheme.typography.labelMedium)
                     }
                     TextButton(onClick = {
                         dev.pidux.update.Updater.reset()

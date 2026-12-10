@@ -63,7 +63,6 @@ fun SettingsScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val uriHandler = LocalUriHandler.current
 
     val configs by PiduxRepo.serverConfigs.collectAsState()
     val connStates by PiduxRepo.connStates.collectAsState()
@@ -310,12 +309,45 @@ fun SettingsScreen(
             }
             info?.let { u ->
                 if (u.available) {
-                    Text(
-                        "${if (u.channel == "main") "New build" else "New version"} ${u.label} available — tap to open",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.clickable { uriHandler.openUri(u.url.toString()) }
-                    )
+                    // Same in-app path as the session-list banner — the
+                    // browser hop lived here and kept surprising people
+                    // who updated from Settings.
+                    val dl by dev.pidux.update.Updater.state.collectAsState()
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            when (val d = dl) {
+                                is dev.pidux.update.UpdateDownload.Downloading ->
+                                    "downloading ${d.percent}%…"
+                                is dev.pidux.update.UpdateDownload.Ready ->
+                                    "${d.archiveVersion} ready to install"
+                                is dev.pidux.update.UpdateDownload.Failed ->
+                                    "failed: ${d.message}"
+                                else ->
+                                    "${if (u.channel == "main") "New build" else "New version"} ${u.label} available"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        when (val d = dl) {
+                            is dev.pidux.update.UpdateDownload.Ready -> TextButton(onClick = {
+                                if (!dev.pidux.update.Updater.canInstall(context))
+                                    context.startActivity(
+                                        dev.pidux.update.Updater.installPermissionIntent(context))
+                                else dev.pidux.update.Updater.install(context, d.file)
+                            }) { Text(if (dev.pidux.update.Updater.canInstall(context)) "install" else "allow installs") }
+                            is dev.pidux.update.UpdateDownload.Failed -> TextButton(onClick = {
+                                scope.launch { dev.pidux.update.Updater.download(context, u.url, u.label) }
+                            }) { Text("retry") }
+                            is dev.pidux.update.UpdateDownload.Downloading -> {}
+                            else -> TextButton(onClick = {
+                                scope.launch { dev.pidux.update.Updater.download(context, u.url, u.label) }
+                            }) { Text("update") }
+                        }
+                    }
                 } else {
                     Text(
                         "up to date (${BuildConfig.VERSION_NAME} · git ${BuildConfig.GIT_HASH})",

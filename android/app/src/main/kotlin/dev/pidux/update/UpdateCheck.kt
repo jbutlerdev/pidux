@@ -79,9 +79,14 @@ object UpdateCheck {
             var url = rel["html_url"]?.jsonPrimitive?.contentOrNull
                 ?: "https://github.com/${BuildConfig.GH_REPO}/releases/tag/main"
             val apk = runCatching {
-                rel["assets"]?.jsonArray?.mapNotNull {
+                val urls = rel["assets"]?.jsonArray?.mapNotNull {
                     it.jsonObject["browser_download_url"]?.jsonPrimitive?.contentOrNull
-                }?.firstOrNull { it.endsWith(".apk", true) }
+                }.orEmpty()
+                // GitHub returns assets in upload order, which historically
+                // put the 20 MB unshrunk debug build first; the phone should
+                // always take the 3 MB R8 release.
+                urls.firstOrNull { it.endsWith("app-release.apk", true) }
+                    ?: urls.firstOrNull { it.endsWith(".apk", true) }
             }.getOrNull()
             if (apk != null) url = apk
             val newer = builtSha.isNotEmpty() && BuildConfig.GIT_HASH != "unknown" &&

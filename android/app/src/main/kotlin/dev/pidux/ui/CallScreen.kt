@@ -194,7 +194,11 @@ fun CallScreen(
                 if (liveSid.isBlank()) {
                     val name = "Call " + java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
                         .format(java.util.Date())
-                    liveSid = api.createSession(cwd ?: "/root", name, null, null).id
+                    val dir = cwd ?: "/root"
+                    // A calls folder that no longer exists made the hosted
+                    // spawn fail with a misleading fork/exec error.
+                    runCatching { api.mkdir(dir) }
+                    liveSid = api.createSession(dir, name, null, null).id
                 }
                 // Optional faster model for the call; remember the current
                 // one so hang-up restores it before the recap prompt.
