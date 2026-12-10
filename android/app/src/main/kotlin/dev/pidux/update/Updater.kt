@@ -44,6 +44,7 @@ object Updater {
      *  progress; on success the installer is NOT launched (caller does
      *  that once UI is in a good spot). */
     suspend fun download(context: Context, url: Uri, label: String) {
+        withContext(Dispatchers.IO) {
         _state.value = UpdateDownload.Downloading(0, 0, 0)
         try {
             val dir = File(context.externalCacheDir ?: context.cacheDir, "apk").apply { mkdirs() }
@@ -55,7 +56,7 @@ object Updater {
             http.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
                     _state.value = UpdateDownload.Failed("github ${resp.code}")
-                    return
+                    return@withContext
                 }
                 val body = resp.body ?: error("empty body")
                 val total = body.contentLength()
@@ -92,17 +93,22 @@ object Updater {
                 out.delete()
                 android.util.Log.w("pidux-updater", "archive parse failed (not an APK)")
                 _state.value = UpdateDownload.Failed("downloaded file is not an APK")
-                return
+                    return@withContext
             }
             if (ac < cur) {
                 out.delete()
                 _state.value = UpdateDownload.Failed("that build ($av) is older than installed")
-                return
+                    return@withContext
             }
             _state.value = UpdateDownload.Ready(out, av)
         } catch (e: Exception) {
             android.util.Log.w("pidux-updater", "download failed", e)
-            _state.value = UpdateDownload.Failed(e.message ?: "download failed")
+            _state.value = UpdateDownload.Failed(
+                // e.message alone was null on the exception that hid the
+                // original bug (network on main thread) — the class name
+                // is the only diagnostic in that case.
+                e.message ?: e.toString())
+        }
         }
     }
 
