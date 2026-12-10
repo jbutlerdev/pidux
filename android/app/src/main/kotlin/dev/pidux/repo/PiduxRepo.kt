@@ -340,7 +340,7 @@ object PiduxRepo {
     var onExtensionNotify: ((String?, String, Int) -> Unit)? = null
 
     // --- app updates + markdown preference ---
-    var updateChannel = "releases"
+    var updateChannel = "main"
     /** Daemon self-update channel ("releases" | "main"), per-server would be
      *  nicer but every lab server follows the same policy in practice. */
     var daemonChannel = "releases"

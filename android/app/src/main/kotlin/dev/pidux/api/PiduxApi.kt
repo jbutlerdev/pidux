@@ -88,6 +88,10 @@ class PiduxApi(
         val rb = Request.Builder()
             .url(base() + path)
             .header("Authorization", "Bearer $token")
+            // Which build is calling — visible in the daemon access log,
+            // so "did the phone actually get the new APK?" is answerable
+            // without SSHing into the phone.
+            .header("User-Agent", "pidux-android/${dev.pidux.BuildConfig.VERSION_NAME}")
         withAccess(rb)
         when {
             body != null -> rb.post(body.toRequestBody(JSON))
@@ -184,6 +188,10 @@ class PiduxApi(
         val rb = Request.Builder()
             .url(base() + path)
             .header("Authorization", "Bearer $token")
+            // Which build is calling — visible in the daemon access log,
+            // so "did the phone actually get the new APK?" is answerable
+            // without SSHing into the phone.
+            .header("User-Agent", "pidux-android/${dev.pidux.BuildConfig.VERSION_NAME}")
         withAccess(rb)
         http.newCall(rb.build()).execute().use { resp ->
             if (!resp.isSuccessful) error("HTTP ${resp.code}")
