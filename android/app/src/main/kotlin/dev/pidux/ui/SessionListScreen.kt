@@ -144,19 +144,27 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                 }
                                 DropdownMenu(expanded = callMenu,
                                     onDismissRequest = { callMenu = false }) {
-                                    DropdownMenuItem(
-                                        text = { Text("Quick voice call") },
-                                        onClick = {
-                                            callMenu = false
-                                            val sv = activeServers.firstOrNull { it.usable }?.id
-                                                ?: configs.firstOrNull()?.id
-                                            if (sv != null) onCall(sv, null, "")
-                                        })
+                                    // "First usable server" silently called
+                                    // into the WRONG daemon when several are
+                                    // configured (the laptop's broken pi spawn
+                                    // answered a call meant for the lab).
+                                    // One item per server, so the call always
+                                    // goes where you think it does.
+                                    activeServers.forEach { c ->
+                                        DropdownMenuItem(
+                                            text = { Text("Quick voice call" +
+                                                (if (multi) " · ${c.shortName}" else "")) },
+                                            onClick = {
+                                                callMenu = false
+                                                onCall(c.id, null, "")
+                                            })
+                                    }
                                     DropdownMenuItem(
                                         text = { Text("Call agent in a folder…") },
                                         onClick = {
                                             callMenu = false
-                                            val sv = activeServers.firstOrNull { it.usable }?.id
+                                            val sv = serverFilter?.singleOrNull()
+                                                ?: activeServers.firstOrNull { it.usable }?.id
                                                 ?: configs.firstOrNull()?.id
                                             if (sv != null) onCall(sv, null, null)
                                         })
