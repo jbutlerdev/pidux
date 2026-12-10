@@ -282,6 +282,8 @@ class PiduxApi(
             c.rewritePrompt?.let { parts += "\"rewritePrompt\":" + js(it) }
             c.prefetch?.let { parts += "\"prefetch\":" + it }
             c.cacheCount?.let { parts += "\"cacheCount\":" + it }
+            c.voiceProvider?.let { parts += "\"voiceProvider\":" + js(it) }
+            c.voiceModel?.let { parts += "\"voiceModel\":" + js(it) }
             execute(req("/api/tts/config", parts.joinToString(",", "{", "}")), once)
             true
         } catch (e: Exception) {
@@ -424,6 +426,11 @@ data class TtsServerCfg(
     val rewritePrompt: String? = null,
     val prefetch: Boolean? = null,
     val cacheCount: Int? = null,
+    /** Model used while a voice call is live (CallScreen switches the
+     *  session to it and restores the previous one on hang-up). A faster
+     *  model keeps call latency conversational. Blank = keep current. */
+    val voiceProvider: String? = null,
+    val voiceModel: String? = null,
 )
 
 @Serializable
