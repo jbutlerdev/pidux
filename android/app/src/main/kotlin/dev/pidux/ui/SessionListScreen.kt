@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
@@ -212,22 +213,66 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
             }
         }
         updateInfo?.takeIf { it.available }?.let { u ->
+            // In-app update: fetch the APK the release already publishes
+            // and hand it straight to the package installer — no browser
+            // hop. The one OS gate we cannot pass silently is "install
+            // unknown apps", so the banner deep-links that single toggle
+            // when it is off. "web" remains as the old escape hatch.
+            val dl by dev.pidux.update.Updater.state.collectAsState()
+            var needPerm by remember(u.url) { mutableStateOf(false) }
+            LaunchedEffect(dl, u.url) {
+                val d = dl
+                if (d is dev.pidux.update.UpdateDownload.Ready) {
+                    if (!dev.pidux.update.Updater.canInstall(ctx)) needPerm = true
+                    else dev.pidux.update.Updater.install(ctx, d.file)
+                }
+            }
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)
             ) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (u.channel == "main") "New build ${u.label} on main"
-                        else "pidux ${u.label} available",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (u.channel == "main") "New build ${u.label} on main"
+                            else "pidux ${u.label} available",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        val d = dl
+                        if (d is dev.pidux.update.UpdateDownload.Failed)
+                            Text(d.message, fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.error)
+                    }
+                    when (val d = dl) {
+                        is dev.pidux.update.UpdateDownload.Downloading ->
+                            Text("${d.percent}%", style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary)
+                        is dev.pidux.update.UpdateDownload.Ready ->
+                            TextButton(onClick = {
+                                if (!dev.pidux.update.Updater.install(ctx, d.file))
+                                    needPerm = true
+                            }) { Text("install") }
+                        else ->
+                            TextButton(onClick = {
+                                scope.launch {
+                                    dev.pidux.update.Updater.download(ctx, u.url, u.label)
+                                }
+                            }) { Text(if (d is dev.pidux.update.UpdateDownload.Failed) "retry" else "update") }
+                    }
+                    if (needPerm) {
+                        TextButton(onClick = {
+                            ctx.startActivity(
+                                dev.pidux.update.Updater.installPermissionIntent(ctx))
+                        }) { Text("allow installs") }
+                    }
+                    TextButton(onClick = { uriHandler.openUri(u.url.toString()) }) {
+                        Text("web", style = MaterialTheme.typography.labelMedium)
+                    }
                     TextButton(onClick = {
-                        uriHandler.openUri(u.url.toString())
-                    }) { Text("view") }
-                    TextButton(onClick = { PiduxRepo.dismissUpdate() }) { Text("x") }
+                        dev.pidux.update.Updater.reset()
+                        PiduxRepo.dismissUpdate()
+                    }) { Text("x") }
                 }
             }
         }
