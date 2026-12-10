@@ -256,7 +256,10 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 	cmd.Stderr = os.Stderr // pi diagnostics land in the daemon's journal
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start pi: %w", err)
+		// Include the cwd: Go's fork/exec errors name the BINARY even when
+		// the working directory is what's missing, which sent the calls
+		// investigation chasing a phantom pi problem.
+		return fmt.Errorf("start pi in %s: %w", cwd, err)
 	}
 
 	pid := cmd.Process.Pid
@@ -404,6 +407,13 @@ func (m *Manager) Command(id string, cmd map[string]any, timeout time.Duration) 
 	}
 	select {
 	case resp := <-ch:
+		if resp == nil {
+			// waitExit closes pending chans when the child dies mid-command;
+			// a closed chan yields a nil response — dereferencing it panicked
+			// the HTTP handler and killed the request. Error instead: the
+			// prompt path treats a dead process as "resume and retry".
+			return nil, errors.New("hosted process exited")
+		}
 		if !resp.Success {
 			return resp, errors.New(resp.Error)
 		}
