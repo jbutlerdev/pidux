@@ -90,6 +90,7 @@ object Updater {
             else context.packageManager.getPackageInfo(context.packageName, 0).versionCode.toLong()
             if (ac <= 0) {
                 out.delete()
+                android.util.Log.w("pidux-updater", "archive parse failed (not an APK)")
                 _state.value = UpdateDownload.Failed("downloaded file is not an APK")
                 return
             }
@@ -100,6 +101,7 @@ object Updater {
             }
             _state.value = UpdateDownload.Ready(out, av)
         } catch (e: Exception) {
+            android.util.Log.w("pidux-updater", "download failed", e)
             _state.value = UpdateDownload.Failed(e.message ?: "download failed")
         }
     }
