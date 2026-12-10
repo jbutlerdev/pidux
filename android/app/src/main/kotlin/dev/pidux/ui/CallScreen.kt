@@ -245,63 +245,91 @@ fun CallScreen(
         var seen = baselineId
         // Tool bubbles ("⟨tool:bash⟩" rows) and pure-marker assistant rows
         // are plumbing, not speech — narrating them produced garbage
-        // audio on the first real call. Anything left that Tts.plain
-        // reduces to nothing isn't worth speaking either.
+        // audio on the first real call.
         val toolBubble = Regex("⟨tool:[^⟩]*⟩")
+        // The timestamps extension stamps user rows ("[12/10/26 17:17:12]
+        // …"). In chat that's a feature; on a call it's clutter, and it
+        // silently broke echo-dedup (server copy never equalled the local
+        // echo) so every utterance appeared twice.
+        val tsPrefix = Regex("^\\[\\d{2}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2}\\] ")
+        // (rowid, text) of the last-narrated and last-seen assistant rows.
+        // Speaking only what was ALSO seen unchanged on the previous poll
+        // keeps streaming partials ("Eight.") from being narrated while
+        // the real answer ("About 35.7.") is still growing.
+        var spokenKey: Pair<Long, String>? = null
+        var candidate: Pair<Long, String>? = null
         while (phase == "live") {
             // try/catch per iteration: a poller that dies silently costs
-            // the user the entire call's audio and leaves no trace (the
-            // first on-device call lost the final answer exactly this
-            // way). Now every failure is logged and the loop survives.
+            // the user the entire call's audio and leaves no trace.
             try {
-                val msgs = runCatching { api.messages(liveSid, 30, 0, seen) }
+                // Overlap window (seen-6, not seen): assistant rows are
+                // UPSERTED as pi streams — the rowid appears early with
+                // partial text and grows. A strict after=seen poll would
+                // caption the partial and never see the final text.
+                val from = maxOf(baselineId, seen - 6)
+                val msgs = runCatching { api.messages(liveSid, 30, 0, from) }
                     .getOrDefault(emptyList())
                 if (msgs.isNotEmpty()) {
-                    seen = msgs.maxOf { it.rowid }
+                    seen = maxOf(seen, msgs.maxOf { it.rowid })
                     val fresh = msgs.filter {
                         it.rowid > baselineId &&
                         (it.role == "assistant" || it.role == "user") &&
                         it.text.isNotBlank() &&
                         !(it.role == "assistant" &&
                             it.text.replace(toolBubble, " ").isBlank())
-                    }
+                    }.map { it.copy(text = tsPrefix.replace(it.text, "")) }
+                        .filter { it.text.isNotBlank() }
                     if (fresh.isNotEmpty()) {
-                        // Don't echo our own utterances twice — sendUtterance
-                        // already appended them locally.
-                        captions = (captions + fresh.filter {
-                            !(it.role == "user" && captions.any { c -> c.role == "user" && c.text == it.text })
-                        }).takeLast(120)
-                        // highest rowid wins, never rely on page order
-                        val last = fresh.filter { it.role == "assistant" }
-                            .maxByOrNull { it.rowid }
-                        if (last != null && speaker) {
-                            val spoken = Tts.plain(last.text)
-                            if (spoken.isNotBlank()) {
-                                val k = Tts.key(spoken, ttsCfg.speed)
-                                var f = Tts.cacheGet(context, k, liveSid)
-                                if (f == null) f = runCatching { api.ttsSpeak(spoken, ttsCfg.speed) }
+                        // Upsert by rowid so a grown row REPLACES its
+                        // partial caption; drop server copies of our own
+                        // utterances (sendUtterance already echoed them —
+                        // compare on stripped text, the old raw compare
+                        // never matched through the timestamp prefix).
+                        val byId = LinkedHashMap<Long, dev.pidux.api.ChatMessage>()
+                        captions.forEach { byId[it.rowid] = it }
+                        fresh.forEach { m ->
+                            val dup = m.role == "user" && captions.any { c ->
+                                c.role == "user" && c.rowid < m.rowid &&
+                                tsPrefix.replace(c.text, "") == m.text
+                            }
+                            if (!dup) byId[m.rowid] = m
+                        }
+                        captions = byId.values.sortedBy { it.rowid }.takeLast(120)
+                    }
+                    // highest rowid wins, never rely on page order
+                    val last = fresh.filter { it.role == "assistant" }
+                        .maxByOrNull { it.rowid }
+                    val lastKey = last?.let { it.rowid to it.text }
+                    if (speaker && lastKey != null && lastKey == candidate &&
+                        lastKey != spokenKey) {
+                        spokenKey = lastKey
+                        val spoken = Tts.plain(lastKey.second)
+                        if (spoken.isNotBlank()) {
+                            val k = Tts.key(spoken, ttsCfg.speed)
+                            var f = Tts.cacheGet(context, k, liveSid)
+                            if (f == null) f = runCatching { api.ttsSpeak(spoken, ttsCfg.speed) }
+                                .getOrNull()?.let { b ->
+                                    Tts.store(context, k, liveSid, b)
+                                    Tts.cacheGet(context, k, liveSid)
+                                }
+                            if (f == null) {
+                                // Engine blip (the lab Kokoro self-recycles
+                                // under memory pressure and refuses for
+                                // ~a minute) — one retry, then let the
+                                // caption stand as the fallback.
+                                kotlinx.coroutines.delay(3000)
+                                f = runCatching { api.ttsSpeak(spoken, ttsCfg.speed) }
                                     .getOrNull()?.let { b ->
                                         Tts.store(context, k, liveSid, b)
                                         Tts.cacheGet(context, k, liveSid)
                                     }
-                                if (f == null) {
-                                    // Engine blip (the lab Kokoro self-recycles
-                                    // under memory pressure and refuses for
-                                    // ~a minute) — one retry, then let the
-                                    // caption stand as the fallback.
-                                    kotlinx.coroutines.delay(3000)
-                                    f = runCatching { api.ttsSpeak(spoken, ttsCfg.speed) }
-                                        .getOrNull()?.let { b ->
-                                            Tts.store(context, k, liveSid, b)
-                                            Tts.cacheGet(context, k, liveSid)
-                                        }
-                                }
-                                android.util.Log.d("pidux-call",
-                                    "speak rowid=${last.rowid} ok=${f != null} len=${spoken.length}")
-                                if (f != null) Tts.play(k, f)
                             }
+                            android.util.Log.d("pidux-call",
+                                "speak rowid=${lastKey.first} ok=${f != null} len=${spoken.length}")
+                            if (f != null) Tts.play(k, f)
                         }
                     }
+                    candidate = lastKey
                 }
             } catch (e: Exception) {
                 android.util.Log.e("pidux-call", "poller iteration failed", e)
