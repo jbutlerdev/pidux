@@ -277,7 +277,7 @@ fun CallScreen(
                         it.text.isNotBlank() &&
                         !(it.role == "assistant" &&
                             it.text.replace(toolBubble, " ").isBlank())
-                    }.map { it.copy(text = tsPrefix.replace(it.text, "")) } // replace() is replaceAll: queued-then-flushed prompts can carry DOUBLE stamps
+                    }.map { it.copy(text = tsPrefix.replace(it.text, "").trim()) } // replace() strips ALL stamps (queue-flushed prompts can carry doubles); trim kills the leading \n\n every assistant row starts with — that was the gap under the agent label
                         .filter { it.text.isNotBlank() }
                     if (fresh.isNotEmpty()) {
                         // Upsert by rowid so a grown row REPLACES its
