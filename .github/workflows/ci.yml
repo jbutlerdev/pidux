@@ -98,6 +98,5 @@ jobs:
             Automatic rolling build of main (v${{ env.VERSION }}). Commit: ${{ github.sha }}
           files: |
             android/app/build/outputs/apk/release/app-release.apk
-            android/app/build/outputs/apk/debug/app-debug.apk
             piduxd-main.tar.gz
           token: ${{ secrets.GITHUB_TOKEN }}
