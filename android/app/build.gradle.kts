@@ -16,8 +16,8 @@ android {
         applicationId = "dev.pidux"
         minSdk = 26
         targetSdk = 35
-        versionCode = 77
-        versionName = "1.5.67"
+        versionCode = 78
+        versionName = "1.5.68"
     }
 
     signingConfigs {
