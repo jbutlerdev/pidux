@@ -3,6 +3,7 @@ package dev.pidux.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -48,7 +49,12 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (serverId: String, id: Strin
         }
     ) { pad ->
         Column(
-            Modifier.fillMaxSize().padding(pad).padding(16.dp).imePadding(),
+            // Scrollable with imePadding AFTER the scroll modifier: with the
+            // keyboard up (name / first prompt are the fields everyone uses
+            // first) the unscrollable column left the prompt box and the
+            // Start button stranded behind the keyboard on phones.
+            Modifier.fillMaxSize().padding(pad).padding(16.dp)
+                .verticalScroll(rememberScrollState()).imePadding(),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             if (active.size > 1) {
@@ -86,12 +92,18 @@ fun NewSessionScreen(onBack: () -> Unit, onCreated: (serverId: String, id: Strin
             OutlinedTextField(
                 value = name, onValueChange = { name = it },
                 label = { Text("Session name (optional)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Next
+                )
             )
             OutlinedTextField(
                 value = model, onValueChange = { model = it },
                 label = { Text("Model (optional: provider/model)") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, modifier = Modifier.fillMaxWidth(),
+                keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                    imeAction = androidx.compose.ui.text.input.ImeAction.Next
+                )
             )
             OutlinedTextField(
                 value = prompt, onValueChange = { prompt = it },
