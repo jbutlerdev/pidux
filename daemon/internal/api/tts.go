@@ -57,6 +57,8 @@ func (s *Server) handleTtsConfigGet(w http.ResponseWriter, r *http.Request) {
 		"speed":         c.Speed,
 		"rewrite":       c.Rewrite,
 		"rewritePrompt": c.RewritePrompt,
+		"voiceProvider": c.VoiceProvider,
+		"voiceModel":    c.VoiceModel,
 		"prefetch":      c.Prefetch,
 		"cacheCount":    c.CacheCount,
 	})
@@ -75,6 +77,8 @@ func (s *Server) handleTtsConfigPut(w http.ResponseWriter, r *http.Request) {
 		Speed         *float64 `json:"speed"`
 		Rewrite       *bool    `json:"rewrite"`
 		RewritePrompt *string  `json:"rewritePrompt"`
+		VoiceProvider *string  `json:"voiceProvider"`
+		VoiceModel    *string  `json:"voiceModel"`
 		Prefetch      *bool    `json:"prefetch"`
 		CacheCount    *int     `json:"cacheCount"`
 	}
@@ -103,6 +107,12 @@ func (s *Server) handleTtsConfigPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.RewritePrompt != nil {
 		c.RewritePrompt = *body.RewritePrompt
+	}
+	if body.VoiceProvider != nil {
+		c.VoiceProvider = *body.VoiceProvider
+	}
+	if body.VoiceModel != nil {
+		c.VoiceModel = *body.VoiceModel
 	}
 	if body.Prefetch != nil {
 		c.Prefetch = *body.Prefetch

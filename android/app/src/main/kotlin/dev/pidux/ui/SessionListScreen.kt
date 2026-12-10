@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
@@ -44,7 +45,12 @@ import dev.pidux.repo.PiduxRepo
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () -> Unit, onSettings: () -> Unit,
-                      activeId: String? = null) {
+                      activeId: String? = null,
+                      // Voice calls: (serverId, sessionId?, cwd?) — sessionId
+                      // set = call that conversation; sessionId null + cwd =
+                      // new hosted session at cwd; both null = pick a folder
+                      // first (host handles the picker).
+                      onCall: ((serverId: String, sessionId: String?, cwd: String?) -> Unit)? = null) {
     val sessions by PiduxRepo.sessions.collectAsState()
     val archived by PiduxRepo.archivedSessions.collectAsState()
     var showArchived by remember { mutableStateOf(false) }
@@ -125,6 +131,37 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                         else MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         IconButton(onClick = onNew) { Icon(Icons.Filled.Add, "New session") }
+                        if (onCall != null) {
+                            // Phone-call entry points for agents that are not
+                            // in the list yet: a quick throwaway call, or a
+                            // fresh agent bound to a working directory.
+                            var callMenu by remember { mutableStateOf(false) }
+                            Box { 
+                                IconButton(onClick = { callMenu = true }) {
+                                    Icon(Icons.Filled.Phone, "Voice call",
+                                        tint = MaterialTheme.colorScheme.primary)
+                                }
+                                DropdownMenu(expanded = callMenu,
+                                    onDismissRequest = { callMenu = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Quick voice call") },
+                                        onClick = {
+                                            callMenu = false
+                                            val sv = activeServers.firstOrNull { it.usable }?.id
+                                                ?: configs.firstOrNull()?.id
+                                            if (sv != null) onCall(sv, null, "")
+                                        })
+                                    DropdownMenuItem(
+                                        text = { Text("Call agent in a folder…") },
+                                        onClick = {
+                                            callMenu = false
+                                            val sv = activeServers.firstOrNull { it.usable }?.id
+                                                ?: configs.firstOrNull()?.id
+                                            if (sv != null) onCall(sv, null, null)
+                                        })
+                                }
+                            }
+                        }
                         IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
                     }
                 }
@@ -277,6 +314,7 @@ fun SessionListScreen(onOpen: (serverId: String, id: String) -> Unit, onNew: () 
                                     } else onOpen(s.serverId, s.id)
                                 },
                                 onLongClick = { if (selected.isEmpty()) selected.add(s.id) },
+                                onCall = onCall?.let { f -> { f(s.serverId, s.id, null) } },
                             )
                         }
                     }
@@ -294,6 +332,7 @@ fun ConversationRow(s: Session, preview: String, unread: Boolean,
                     isSelected: Boolean = false,
                     serverLabel: String? = null, serverTint: Color? = null,
                     waiting: Boolean = false,
+                    onCall: (() -> Unit)? = null,
                     onClick: () -> Unit, onLongClick: () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth()
@@ -363,6 +402,18 @@ fun ConversationRow(s: Session, preview: String, unread: Boolean,
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.outline
             )
+        }
+        if (onCall != null) {
+            // Tap-to-call this conversation — the agent keeps its full
+            // context; the call prompt makes it speak like a phone agent.
+            IconButton(
+                onClick = onCall,
+                modifier = Modifier.padding(start = 2.dp).size(40.dp),
+            ) {
+                Icon(Icons.Filled.Phone, "Voice call",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp))
+            }
         }
     }
 }

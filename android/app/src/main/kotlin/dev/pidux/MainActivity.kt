@@ -23,9 +23,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
+import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
 import androidx.datastore.preferences.core.edit
 import dev.pidux.repo.PiduxRepo
 import dev.pidux.repo.ServerConfig
@@ -170,6 +172,13 @@ class MainActivity : ComponentActivity() {
                         var detail by remember { mutableStateOf<Pair<String, String>?>(null) }
                         var overlay by remember { mutableStateOf<String?>(null) }
                         var editorTarget by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+                        // Voice calls (CallScreen). Phones push a route,
+                        // tablets swap the detail pane — same state either
+                        // way. Triple = (serverId, sessionId?, cwd?); a
+                        // null sessionId creates a hosted session at cwd,
+                        // null cwd means "ask for a folder first".
+                        var callT by remember { mutableStateOf<Triple<String, String?, String?>?>(null) }
+                        var callFolderPick by remember { mutableStateOf<String?>(null) }
                         LaunchedEffect(startAt) {
                             startAt?.let {
                                 // Notification route: dedicated open_server extra + bare session id.
@@ -189,6 +198,13 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         if (wide) {
+                            val launchCall: (String, String?, String?) -> Unit = { sv, sess, dir ->
+                                when {
+                                    sess == null && dir == null -> callFolderPick = sv
+                                    sess == null && dir != null -> callT = Triple(sv, null, dir)
+                                    else -> callT = Triple(sv, sess, null)
+                                }
+                            }
                             Box(Modifier.fillMaxSize()) {
                                 Row(Modifier.fillMaxSize()) {
                                     Surface(
@@ -200,6 +216,7 @@ class MainActivity : ComponentActivity() {
                                             onNew = { overlay = "new" },
                                             onSettings = { overlay = "settings" },
                                             activeId = detail?.second,
+                                            onCall = launchCall,
                                         )
                                     }
                                     Box(Modifier.fillMaxHeight().weight(1f)) {
@@ -215,6 +232,21 @@ class MainActivity : ComponentActivity() {
                                                          style = MaterialTheme.typography.bodyMedium,
                                                          color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                 }
+                                            }
+                                        } else if (callT != null) {
+                                            // a live call takes the detail pane
+                                            val (cs, cse, cd) = callT!!
+                                            key(cse ?: cd) {
+                                                dev.pidux.ui.CallScreen(
+                                                    serverId = cs,
+                                                    sessionId = cse,
+                                                    cwd = cd,
+                                                    onBack = { callT = null },
+                                                    onOpenChat = { sid ->
+                                                        callT = null
+                                                        detail = cs to sid
+                                                    },
+                                                )
                                             }
                                         } else if (overlay == "editor" && editorTarget != null) {
                                             // REPLACE the chat pane — as a sibling overlay the
@@ -235,6 +267,7 @@ class MainActivity : ComponentActivity() {
                                             key(d.second) {
                                                 ChatScreen(serverId = d.first, sessionId = d.second,
                                                            onBack = { detail = null },
+                                                           onCall = { callT = Triple(d.first, d.second, null) },
                                                            onOpenFile = { path ->
                                                                // both halves matter on the two-pane
                                                                // layout: target selects the file, the
@@ -270,19 +303,33 @@ class MainActivity : ComponentActivity() {
                                 ) { if (overlay != null) overlay = null else detail = null }
                             }
                         } else {
+                        val launchCall: (String, String?, String?) -> Unit = { sv, sess, dir ->
+                            when {
+                                sess == null && dir == null -> callFolderPick = sv
+                                else -> nav.navigate(
+                                    "call/${Uri.encode(sv)}?sessionId=${sess ?: ""}" +
+                                        "&cwd=${Uri.encode(dir ?: "")}")
+                            }
+                        }
                         NavHost(nav, startDestination = "list") {
                             composable("list") {
                                 SessionListScreen(
                                     onOpen = { sid, id -> nav.navigate("chat/${Uri.encode(sid)}/${Uri.encode(id)}") },
                                     onNew = { nav.navigate("new") },
                                     onSettings = { nav.navigate("settings") },
+                                    onCall = launchCall,
                                 )
                             }
                             composable("chat/{sid}/{id}") { entry ->
+                                val csid = entry.arguments?.getString("sid")?.let { Uri.decode(it) } ?: ""
                                 ChatScreen(
-                                    serverId = entry.arguments?.getString("sid")?.let { Uri.decode(it) } ?: "",
+                                    serverId = csid,
                                     sessionId = entry.arguments?.getString("id") ?: "",
                                     onBack = { nav.popBackStack() },
+                                    onCall = {
+                                        nav.navigate("call/${Uri.encode(csid)}?sessionId=" +
+                                            (entry.arguments?.getString("id") ?: "") + "&cwd=")
+                                    },
                                     onOpenFile = { path ->
                                         // sid is a full URL — must be re-encoded
                                         // into the route (a raw "https://…" makes
@@ -319,6 +366,28 @@ class MainActivity : ComponentActivity() {
                             composable("voice") {
                                 VoiceScreen(onBack = { nav.popBackStack() })
                             }
+                            composable(
+                                "call/{sid}?sessionId={sessionId}&cwd={cwd}",
+                                arguments = listOf(
+                                    navArgument("sessionId") { defaultValue = "" },
+                                    navArgument("cwd") { defaultValue = "" },
+                                ),
+                            ) { entry ->
+                                val csid = entry.arguments?.getString("sid")?.let { Uri.decode(it) } ?: ""
+                                dev.pidux.ui.CallScreen(
+                                    serverId = csid,
+                                    sessionId = entry.arguments?.getString("sessionId")?.ifBlank { null },
+                                    cwd = entry.arguments?.getString("cwd")
+                                        ?.let { Uri.decode(it) }?.ifBlank { null },
+                                    onBack = { nav.popBackStack() },
+                                    onOpenChat = { id ->
+                                        // swap this route for the chat so the
+                                        // recap message lands on screen
+                                        nav.popBackStack()
+                                        nav.navigate("chat/${Uri.encode(csid)}/${Uri.encode(id)}")
+                                    },
+                                )
+                            }
                             composable("editor/{sid}/{id}/{path}") { entry ->
                                 EditorScreen(
                                     api = PiduxRepo.apiFor(
@@ -329,6 +398,21 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                         }
+                        }
+                        // "Call agent in a folder…" lands here: browse the
+                        // server's filesystem, then the call opens a hosted
+                        // session rooted at the chosen directory.
+                        callFolderPick?.let { fsrv ->
+                            dev.pidux.ui.FolderPickerDialog(
+                                api = runCatching { PiduxRepo.apiFor(fsrv) }.getOrNull(),
+                                onDismiss = { callFolderPick = null },
+                                onPick = { dir ->
+                                    callFolderPick = null
+                                    if (wide) callT = Triple(fsrv, null, dir)
+                                    else nav.navigate(
+                                        "call/${Uri.encode(fsrv)}?sessionId=&cwd=${Uri.encode(dir)}")
+                                },
+                            )
                         }
                     }
                 }

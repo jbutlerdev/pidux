@@ -41,6 +41,12 @@ type Config struct {
 	RewritePrompt string `json:"rewritePrompt"`
 	Prefetch      bool   `json:"prefetch"`   // synthesise replies as they land
 	CacheCount    int    `json:"cacheCount"` // per-session keep hint (cache pruning)
+	// Voice calls (app CallScreen) switch the session to this model for
+	// the duration of the call — a faster model keeps the conversation
+	// responsive. Empty = keep the session's current model. The app
+	// restores the previous model on hang-up.
+	VoiceProvider string `json:"voiceProvider,omitempty"`
+	VoiceModel    string `json:"voiceModel,omitempty"`
 }
 
 // DefaultConfig: prefetch on by default — the whole point of moving TTS
@@ -158,6 +164,12 @@ func (s *Service) Enqueue(text string) {
 	})
 	select {
 	case s.queue <- text:
+		// Depth visibility: a long queue ahead of the CURRENT turn's
+		// audio is what makes prefetch feel dead; log so a backlog is
+		// measurable instead of mysterious.
+		if n := len(s.queue); n > 4 {
+			log.Printf("tts: prefetch queue depth %d — falling behind", n)
+		}
 	default:
 		log.Printf("tts: prefetch queue full, dropping one")
 	}

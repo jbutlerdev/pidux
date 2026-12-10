@@ -33,6 +33,7 @@ import androidx.compose.ui.layout.ContentScale
 import android.content.Intent
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -98,7 +99,8 @@ import kotlin.math.roundToInt
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
-               onOpenFile: (String) -> Unit = {}) {
+               onOpenFile: (String) -> Unit = {},
+               onCall: (() -> Unit)? = null) {
     val api = PiduxRepo.apiFor(serverId)
     val scope = rememberCoroutineScope()
 
@@ -677,6 +679,14 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                     }
                 },
                 actions = {
+                    if (onCall != null) {
+                        // phone-call this conversation: same session, so the
+                        // agent keeps every bit of context behind the thread
+                        IconButton(onClick = onCall) {
+                            Icon(Icons.Filled.Phone, "Voice call",
+                                tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
                     if (live) {
                         IconButton(onClick = { scope.launch { runCatching { api.abort(sessionId) } } }) {
                             Icon(Icons.Filled.Stop, "Abort", tint = MaterialTheme.colorScheme.error)

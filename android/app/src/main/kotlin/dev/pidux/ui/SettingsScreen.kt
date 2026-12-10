@@ -684,6 +684,8 @@ fun VoiceScreen(onBack: () -> Unit) {
     var rewrite by remember { mutableStateOf(true) }
     var prefetch by remember { mutableStateOf(true) }
     var promptDraft by remember { mutableStateOf("") }
+    var vProvider by remember { mutableStateOf("") }
+    var vModel by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
 
     LaunchedEffect(serverId.value) {
@@ -696,6 +698,8 @@ fun VoiceScreen(onBack: () -> Unit) {
         rewrite = c?.rewrite ?: true
         prefetch = c?.prefetch ?: true
         promptDraft = c?.rewritePrompt ?: ""
+        vProvider = c?.voiceProvider ?: ""
+        vModel = c?.voiceModel ?: ""
         token = ""
         loaded = true
     }
@@ -807,6 +811,36 @@ fun VoiceScreen(onBack: () -> Unit) {
                     },
                     trailingContent = { Switch(checked = prefetch, onCheckedChange = { prefetch = it }) },
                 )
+                // Voice-call model: calls feel laggy when the session runs
+                // a big reasoning model; a snappy cheap one keeps the
+                // conversation flowing. The session's real model is
+                // restored on hang-up, so the recap is written by it.
+                ListItem(
+                    headlineContent = { Text("Voice-call model") },
+                    supportingContent = {
+                        Text("calls switch the session to this model for snappy back-and-forth " +
+                            "and restore the original on hang-up — blank keeps the current model")
+                    },
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = vProvider,
+                        onValueChange = { vProvider = it },
+                        label = { Text("Provider") },
+                        placeholder = { Text("openai") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = vModel,
+                        onValueChange = { vModel = it },
+                        label = { Text("Model id") },
+                        placeholder = { Text("gpt-5.4-mini") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1.4f),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
                 if (rewrite) {
                     OutlinedTextField(
                         value = promptDraft,
@@ -835,6 +869,8 @@ fun VoiceScreen(onBack: () -> Unit) {
                                 rewrite = rewrite,
                                 rewritePrompt = promptDraft,
                                 prefetch = prefetch,
+                                voiceProvider = vProvider.trim(),
+                                voiceModel = vModel.trim(),
                             ))
                             saving = false
                             if (ok) {
