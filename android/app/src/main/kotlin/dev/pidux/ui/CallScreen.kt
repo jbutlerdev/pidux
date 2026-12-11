@@ -201,6 +201,10 @@ fun CallScreen(
                     // spawn fail with a misleading fork/exec error.
                     runCatching { api.mkdir(dir) }
                     liveSid = api.createSession(dir, name, null, null).id
+                    // Remember who to call: the lock-screen / Assistant
+                    // "Voice call" entry point dials this server first.
+                    context.applicationContext.getSharedPreferences("pidux", 0)
+                        .edit().putString("last_call_server", serverId).apply()
                 }
                 // Optional faster model for the call; remember the current
                 // one so hang-up restores it before the recap prompt.

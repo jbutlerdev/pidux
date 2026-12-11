@@ -61,6 +61,35 @@ fun PiduxTheme(content: @Composable () -> Unit) {
 
 class MainActivity : ComponentActivity() {
 
+    // Lock-screen / launcher / Assistant entry points. PiduxService posts
+    // "pidux_action" on the notification actions; the static app shortcuts
+    // (res/xml/shortcuts.xml) come in as intent actions instead.
+    private val launchAction = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        launchAction.value = intentAction(intent)
+    }
+
+    private fun intentAction(i: Intent?): String? = when (i?.getStringExtra("pidux_action")) {
+        "call", "prompt" -> i.getStringExtra("pidux_action")
+        else -> when (i?.action) {
+            "dev.pidux.action.CALL" -> "call"
+            "dev.pidux.action.PROMPT" -> "prompt"
+            else -> null
+        }
+    }
+
+    // "Voice call" means the server you last called, so one tap lands on
+    // the daemon you actually talk to; falls back to first usable.
+    private fun preferredCallServer(): String? {
+        val cfgs = PiduxRepo.serverConfigs.value
+        val last = getSharedPreferences("pidux", MODE_PRIVATE).getString("last_call_server", null)
+        return cfgs.firstOrNull { it.id == last && it.usable }?.id
+            ?: cfgs.firstOrNull { it.usable }?.id ?: cfgs.firstOrNull()?.id
+    }
+
     private fun requestDozeExemptionOnce() {
         val prefs = getSharedPreferences("pidux", MODE_PRIVATE)
         if (prefs.getBoolean("asked_doze", false)) return
@@ -94,6 +123,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        launchAction.value = intentAction(intent)
         requestDozeExemptionOnce()
         enableEdgeToEdge()
         setContent {
@@ -101,6 +131,8 @@ class MainActivity : ComponentActivity() {
                 val scope = rememberCoroutineScope()
                 var configured by remember { mutableStateOf<Boolean?>(null) }
                 var startAt by remember { mutableStateOf<String?>(null) }
+                var actionAt by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(Unit) { launchAction.collect { actionAt = it } }
 
                 LaunchedEffect(Unit) {
                     val prefs = dataStore.data.first()
@@ -203,6 +235,17 @@ class MainActivity : ComponentActivity() {
                                     sess == null && dir == null -> callFolderPick = sv
                                     sess == null && dir != null -> callT = Triple(sv, null, dir)
                                     else -> callT = Triple(sv, sess, null)
+                                }
+                            }
+                            LaunchedEffect(actionAt) {
+                                actionAt?.let { a ->
+                                    if (a == "call") {
+                                        preferredCallServer()?.let { launchCall(it, null, "/root") }
+                                    } else if (a == "prompt") {
+                                        val s = PiduxRepo.sessions.value.firstOrNull()
+                                        if (s != null) detail = s.serverId to s.id
+                                    }
+                                    actionAt = null
                                 }
                             }
                             Box(Modifier.fillMaxSize()) {
@@ -309,6 +352,19 @@ class MainActivity : ComponentActivity() {
                                 else -> nav.navigate(
                                     "call/${Uri.encode(sv)}?sessionId=${sess ?: ""}" +
                                         "&cwd=${Uri.encode(dir ?: "")}")
+                            }
+                        }
+                        LaunchedEffect(actionAt) {
+                            actionAt?.let { a ->
+                                if (a == "call") {
+                                    preferredCallServer()?.let { launchCall(it, null, "/root") }
+                                } else if (a == "prompt") {
+                                    val s = PiduxRepo.sessions.value.firstOrNull()
+                                    if (s != null) nav.navigate(
+                                        "chat/${Uri.encode(s.serverId)}/${Uri.encode(s.id)}")
+                                    else nav.navigate("new")
+                                }
+                                actionAt = null
                             }
                         }
                         NavHost(nav, startDestination = "list") {
