@@ -780,7 +780,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                             )
                             DropdownMenuItem(
                                 text = { Text("Convert to hosted") },
-                                leadingIcon = { Icon(Icons.Filled.Sync, null) },
+                                leadingIcon = { Icon(Icons.Filled.Bolt, null) },
                                 enabled = session?.mode == "attached" && !sending,
                                 onClick = { menuOpen = false; convertConfirm = true },
                             )
