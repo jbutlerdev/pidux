@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">pidux</string>
+    <string name="sc_call">Voice call</string>
+    <string name="sc_prompt">New prompt</string>
 </resources>

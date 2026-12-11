@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Long-press launcher shortcuts. These are what Google Assistant reads, so
+  "Hey Google, open Voice call in pidux" reaches the call screen without a
+  custom Assistant intent filter (which Assistant itself would still ignore).
+-->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="voice_call"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher_foreground"
+        android:shortcutShortLabel="@string/sc_call"
+        android:shortcutLongLabel="@string/sc_call">
+        <intent
+            android:action="dev.pidux.action.CALL"
+            android:targetPackage="dev.pidux"
+            android:targetClass="dev.pidux.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="new_prompt"
+        android:enabled="true"
+        android:icon="@drawable/ic_launcher_foreground"
+        android:shortcutShortLabel="@string/sc_prompt"
+        android:shortcutLongLabel="@string/sc_prompt">
+        <intent
+            android:action="dev.pidux.action.PROMPT"
+            android:targetPackage="dev.pidux"
+            android:targetClass="dev.pidux.MainActivity" />
+    </shortcut>
+</shortcuts>

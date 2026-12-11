@@ -39,6 +39,12 @@ class PiduxService : Service() {
         return START_STICKY
     }
 
+    private fun launchFor(action: String) = PendingIntent.getActivity(
+        this, action.hashCode(),
+        Intent(this, MainActivity::class.java).putExtra("pidux_action", action),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
     private fun startForegroundCompat() {
         if (foregrounded) return
         val pi = PendingIntent.getActivity(
@@ -51,6 +57,11 @@ class PiduxService : Service() {
             .setContentText("Connected to pi sessions")
             .setOngoing(true)
             .setContentIntent(pi)
+            // Lock-screen quick access: these ride the persistent service
+            // notification, so the agent is one tap (+ PIN) away without
+            // opening the app first.
+            .addAction(0, "Voice call", launchFor("call"))
+            .addAction(0, "New prompt", launchFor("prompt"))
             .build()
         ServiceCompat.startForeground(
             this, PiduxApp.NOTIF_SERVICE, notif,
