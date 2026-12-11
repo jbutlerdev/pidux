@@ -238,6 +238,9 @@ class PiduxApi(
 
     suspend fun abort(id: String) = call { execute(req("/api/sessions/$id/abort", "{}")) ; Unit }
 
+    // Take a terminal-owned (attached) session over into daemon ownership.
+    suspend fun convertSession(id: String) = call { execute(req("/api/sessions/$id/convert", "{}")) ; Unit }
+
     // ── Server-side TTS ────────────────────────────────────────────────────
     //
     // The daemon owns the speech pipeline (upstream URL/token, chunking,

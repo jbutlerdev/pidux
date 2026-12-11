@@ -138,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/sessions/{id}/model", s.auth(s.handleSetModel))
 	mux.Handle("POST /api/sessions/{id}/ui", s.auth(s.handleUIResponse))
 	mux.Handle("POST /api/sessions/{id}/abort", s.auth(s.handleAbort))
+	mux.Handle("POST /api/sessions/{id}/convert", s.auth(s.handleConvert))
 	mux.Handle("GET /api/sessions/{id}/cron", s.auth(s.handleCronList))
 	mux.Handle("POST /api/sessions/{id}/cron", s.auth(s.handleCronCreate))
 	mux.Handle("GET /api/sessions/{id}/file", s.auth(s.handleFileRead))
@@ -986,6 +987,96 @@ func (s *Server) handleUIResponse(w http.ResponseWriter, r *http.Request) {
 	// tell everyone the blocked dialog is gone so needs-input badges clear.
 	s.hub.Broadcast(hub.NewEvent("session_ui", id, map[string]any{"method": "ui_resolved"}))
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// convertTargetName maps an attached pi session file (conventionally
+// "<ts>_<pi-uuid>.jsonl") to the name pi --session-id <id> looks for in the
+// same directory: "<ts>_<id>.jsonl". Files that already follow the convention
+// (defensive re-convert) are returned unchanged.
+func convertTargetName(file, id string) string {
+	base := filepath.Base(file)
+	if base == id+".jsonl" || strings.HasSuffix(base, "_"+id+".jsonl") {
+		return file
+	}
+	ts := time.Now().UTC().Format("2006-01-02T15-04-05-000Z")
+	if i := strings.IndexByte(base, '_'); i > 0 {
+		ts = base[:i] // keep the original creation stamp so ls order stays sane
+	}
+	return filepath.Join(filepath.Dir(file), ts+"_"+id+".jsonl")
+}
+
+// handleConvert takes over an attached (terminal-owned) session: it asks the
+// user's pi TUI to exit, renames the session jsonl to this session's id, and
+// relaunches the conversation as a hosted child the daemon owns. From then on
+// the session survives terminal death and gets auto-resume, deploy drain,
+// cron and goals like any hosted session. Only works when the attached pi
+// runs on the daemon's own machine (the file and cwd must be local).
+func (s *Server) handleConvert(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sess, _ := s.db.GetSession(id)
+	if sess == nil {
+		writeErr(w, 404, "session not found")
+		return
+	}
+	if sess.Mode != "attached" {
+		writeErr(w, 409, "only attached sessions can be converted")
+		return
+	}
+	if sess.SessionFile == nil || *sess.SessionFile == "" {
+		writeErr(w, 409, "daemon does not know this session's file yet — send it one message and retry")
+		return
+	}
+	file := *sess.SessionFile
+	if _, err := os.Stat(file); err != nil {
+		writeErr(w, 410, "session file not on this host (pi attached from another machine?): "+file)
+		return
+	}
+
+	// Take the file from the TUI's hands: graceful exit first, two writers
+	// on one jsonl is corruption. The extension acks by dying; wait it out.
+	if s.hub.HasExt(id) {
+		if err := s.hub.SendToExt(id, map[string]any{"type": "exit"}); err != nil {
+			writeErr(w, 502, "tell pi to exit: "+err.Error())
+			return
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for s.hub.HasExt(id) && time.Now().Before(deadline) {
+			time.Sleep(150 * time.Millisecond)
+		}
+		if s.hub.HasExt(id) {
+			writeErr(w, 502, "pi did not close within 5s — quit it in the terminal and retry")
+			return
+		}
+	}
+
+	target := convertTargetName(file, id)
+	if target != file {
+		if _, err := os.Stat(target); err == nil {
+			writeErr(w, 409, "target session file already exists: "+target)
+			return
+		}
+		if err := os.Rename(file, target); err != nil {
+			writeErr(w, 500, "rename session file: "+err.Error())
+			return
+		}
+	}
+	s.tails.Unwatch(id) // the attached tail points at the old path
+
+	hosted := *sess
+	hosted.Mode = "hosted"
+	hosted.SessionFile = &target
+	hosted.Pid = nil // Resume re-stamps it
+	if err := s.db.UpsertSession(&hosted); err != nil {
+		writeErr(w, 500, "flip session row: "+err.Error())
+		return
+	}
+	if err := s.hosted.Resume(id); err != nil {
+		writeErr(w, 500, "hosted relaunch failed (conversation is saved in "+target+"): "+err.Error())
+		return
+	}
+	log.Printf("converted attached %s to hosted (file %s)", id, target)
+	ingest.BroadcastSession(s.db, s.hub, id)
+	writeJSON(w, 200, map[string]any{"ok": true, "mode": "hosted", "session_file": target})
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {

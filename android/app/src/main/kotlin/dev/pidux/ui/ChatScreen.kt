@@ -135,6 +135,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
     var error by remember { mutableStateOf<String?>(null) }
     var menuOpen by remember { mutableStateOf(false) }
     var renameOpen by remember { mutableStateOf(false) }
+    var convertConfirm by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
     var generating by remember { mutableStateOf(false) }
     var renderMd by remember(sessionId) { mutableStateOf(PiduxRepo.mdRender.value) }
@@ -778,6 +779,12 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                                 onClick = { menuOpen = false; modelsOpen = true },
                             )
                             DropdownMenuItem(
+                                text = { Text("Convert to hosted") },
+                                leadingIcon = { Icon(Icons.Filled.Sync, null) },
+                                enabled = session?.mode == "attached" && !sending,
+                                onClick = { menuOpen = false; convertConfirm = true },
+                            )
+                            DropdownMenuItem(
                                 text = { Text("Rename…") },
                                 onClick = {
                                     menuOpen = false
@@ -1291,6 +1298,35 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                 }
             },
             confirmButton = { TextButton(onClick = { modelsOpen = false }) { Text("Close") } },
+        )
+    }
+
+    if (convertConfirm) {
+        AlertDialog(
+            onDismissRequest = { convertConfirm = false },
+            title = { Text("Take over as hosted?") },
+            text = {
+                Text("pi in your terminal will quit and the daemon will relaunch this " +
+                    "conversation as a hosted child it owns. History and files stay put; " +
+                    "the session then survives terminal closes and restarts with the daemon. " +
+                    "Needs the pi session files on the daemon's machine.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    convertConfirm = false
+                    scope.launch {
+                        try {
+                            api.convertSession(sessionId)
+                            session = api.session(sessionId)
+                        } catch (e: Exception) {
+                            error = e.message
+                        }
+                    }
+                }) { Text("Convert") }
+            },
+            dismissButton = {
+                TextButton(onClick = { convertConfirm = false }) { Text("Cancel") }
+            },
         )
     }
 

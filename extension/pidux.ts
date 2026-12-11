@@ -501,6 +501,16 @@ export default function (pi: ExtensionAPI) {
         }
         return;
       }
+      if (msg.type === "exit") {
+        // piduxd is converting this session to hosted: quit the TUI so the
+        // daemon's hosted child is the only writer of the session file.
+        try { ws.send(JSON.stringify({ type: "exit_ack" })); } catch {}
+        setTimeout(() => {
+          try { ctx?.shutdown?.(); } catch {}
+          setTimeout(() => process.exit(0), 250);
+        }, 50);
+        return;
+      }
       if (msg.type === "prompt") {
         const opts: any = {};
         if (msg.deliverAs === "steer" || msg.deliverAs === "followUp") {
