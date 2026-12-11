@@ -61,6 +61,8 @@ import kotlinx.coroutines.withContext
  * restored on hang-up, before the recap is requested.
  */
 
+private const val ECHO_ROW_FLOOR = 1_000_000_000_000L
+
 const val CALL_START_PROMPT =
     "The user has initiated a voice call. Keep all responses concise and " +
     "conversational — a few sentences, no lists, no code, no markdown. " +
@@ -288,9 +290,14 @@ fun CallScreen(
                         val byId = LinkedHashMap<Long, dev.pidux.api.ChatMessage>()
                         captions.forEach { byId[it.rowid] = it }
                         fresh.forEach { m ->
+                            // Local echoes are the only captions with
+                            // millis-scale rowids (sendUtterance); a server
+                            // copy of one is a dup of such an echo. (The
+                            // old c.rowid < m.rowid guard was always false
+                            // against millis rowids — the dupe came back.)
                             val dup = m.role == "user" && captions.any { c ->
-                                c.role == "user" && c.rowid < m.rowid &&
-                                tsPrefix.replace(c.text, "") == m.text
+                                c.role == "user" && c.rowid > ECHO_ROW_FLOOR &&
+                                c.text.trim() == m.text
                             }
                             if (!dup) byId[m.rowid] = m
                         }
