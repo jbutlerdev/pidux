@@ -70,6 +70,24 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         launchAction.value = intentAction(intent)
+        applyLockScreenFlags(intent)
+    }
+
+    // Over-lock-screen call: answering should not cost a PIN. The flags
+    // are applied only for a call launch and cleared otherwise, so the
+    // rest of the app still sits behind the keyguard — and the agent
+    // cannot be prompted until this activity is really visible anyway.
+    private fun applyLockScreenFlags(i: Intent?) {
+        when (intentAction(i)) {
+            "call" -> {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            }
+            else -> {
+                setShowWhenLocked(false)
+                setTurnScreenOn(false)
+            }
+        }
     }
 
     private fun intentAction(i: Intent?): String? = when (i?.getStringExtra("pidux_action")) {
@@ -124,6 +142,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         launchAction.value = intentAction(intent)
+        applyLockScreenFlags(intent)
         requestDozeExemptionOnce()
         enableEdgeToEdge()
         setContent {
