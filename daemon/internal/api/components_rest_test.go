@@ -130,3 +130,67 @@ func TestComponentPublishREST(t *testing.T) {
 		t.Fatalf("daemon card was deletable by an extension: %+v", list)
 	}
 }
+
+// The app's ✕ on a component card. Dismiss has to work for a *hosted* session
+// — it has no extension WS to forward to — so the daemon answers it itself and
+// remembers the tree that was showing: the extension may keep publishing (it
+// does, on every reconnect) without resurrecting a card the user closed.
+func TestComponentDismissFromTheApp(t *testing.T) {
+	s := compTestServer(t)
+	tree := map[string]any{"type": "thread", "title": "Subagents · recent (1)", "live": false,
+		"text": "scout: done", "children": []any{}}
+	pub := func() {
+		raw, _ := json.Marshal(map[string]any{"id": "subagent", "title": "Subagents", "tree": tree})
+		r := httptest.NewRequest("POST", "/api/sessions/sess-1/component", bytes.NewReader(raw))
+		r.SetPathValue("id", "sess-1")
+		w := httptest.NewRecorder()
+		s.handleComponentPublish(w, r)
+		if w.Code != 200 {
+			t.Fatalf("publish: got %d %s", w.Code, w.Body.String())
+		}
+	}
+	pub()
+	if got := s.comps.List("sess-1"); len(got) != 1 {
+		t.Fatalf("nothing published: %+v", got)
+	}
+
+	{
+		raw, _ := json.Marshal(map[string]any{"id": "subagent", "action": "dismiss"})
+		r := httptest.NewRequest("POST", "/api/sessions/sess-1/component_action", bytes.NewReader(raw))
+		r.SetPathValue("id", "sess-1")
+		w := httptest.NewRecorder()
+		s.handleComponentAction(w, r)
+		if w.Code != 200 {
+			t.Fatalf("dismiss: got %d %s", w.Code, w.Body.String())
+		}
+	}
+	if got := s.comps.List("sess-1"); len(got) != 0 {
+		t.Fatalf("dismissed card still listed: %+v", got)
+	}
+
+	// the extension repaints/reconnects with the same tree: stays closed
+	pub()
+	if got := s.comps.List("sess-1"); len(got) != 0 {
+		t.Fatalf("closed card came back on an identical republish: %+v", got)
+	}
+
+	// new work is something new to show: it appears again
+	tree["title"] = "Subagents (2)"
+	tree["live"] = true
+	pub()
+	if got := s.comps.List("sess-1"); len(got) != 1 {
+		t.Fatalf("changed card did not reappear: %+v", got)
+	}
+
+	// dismissing something that is not there is a no-op, not an error
+	{
+		raw, _ := json.Marshal(map[string]any{"id": "not-there", "action": "dismiss"})
+		r := httptest.NewRequest("POST", "/api/sessions/sess-1/component_action", bytes.NewReader(raw))
+		r.SetPathValue("id", "sess-1")
+		w := httptest.NewRecorder()
+		s.handleComponentAction(w, r)
+		if w.Code != 200 {
+			t.Fatalf("dismiss of absent card: got %d", w.Code)
+		}
+	}
+}

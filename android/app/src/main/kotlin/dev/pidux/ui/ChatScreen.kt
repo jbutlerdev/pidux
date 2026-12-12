@@ -2175,7 +2175,21 @@ private fun NodeView(node: JsonObject, onAction: (String, String) -> Unit, depth
                     ) {
                         Text(if (open) "▾" else "▸", style = MaterialTheme.typography.labelMedium)
                         Text(node.strField("title") ?: "thread",
-                            style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium)
+                            style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f))
+                        // Close the card. The daemon remembers this exact tree,
+                        // so a repaint or reconnect of the same content leaves
+                        // it gone; changed content earns its way back. Hidden
+                        // while a run is live ("live": true) — a progress card
+                        // you cannot see is worse than a card you wanted gone.
+                        if (node["live"]?.jsonPrimitive?.booleanOrNull != true) {
+                            Icon(
+                                Icons.Default.Close, "Close",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp).clip(RoundedCornerShape(9.dp))
+                                    .clickable { onAction("dismiss", "") },
+                            )
+                        }
                     }
                     if (open) ChildNodes(node, "children", onAction, depth)
                 }

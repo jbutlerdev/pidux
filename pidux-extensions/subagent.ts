@@ -219,10 +219,15 @@ export function cardTree(runs: Run[]): any {
       ],
     };
   });
+  const live = runs.some((r) => r.status === "running");
   return {
     type: "thread",
-    title: `Subagents (${runs.length})`,
+    title: live ? `Subagents (${runs.length})` : `Subagents \u00b7 recent (${runs.length})`,
     collapsed: false,
+    // "live" is the app's cue to hide the ✕ on this node: closing in-progress
+    // work would hide the only view of it. The report still arrives as a
+    // message either way, so nothing is lost by waiting for it to finish.
+    live,
     text: runs.map((r) => `${r.agent}: ${r.status}`).join(", "),
     children: rows,
   };

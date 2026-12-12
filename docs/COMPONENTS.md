@@ -59,7 +59,7 @@ fallback, notifications, and accessibility).
 | `status-chip` | `text`, `tone?: "ok"\|"warn"\|"error"\|"info"\|"muted"` | pill |
 | `kv-grid` | `rows: [[key, value], …]` | two-column key/value |
 | `button-row` | `buttons: [{label, action, value, tone?}]` | tappable actions |
-| `thread` | `title`, `collapsed?`, `children: Node[]` | collapsible group (nested chat / subagents) |
+| `thread` | `title`, `collapsed?`, `live?`, `children: Node[]` | collapsible group (nested chat / subagents); `live: true` means "in progress" and withholds the app's ✕ |
 | `tabs` | `tabs: [{label, children: Node[]}]` | tab strip |
 | `divider` | — | hairline |
 
@@ -72,6 +72,16 @@ renderer ships with the next app version.
 `button-row.buttons[].action` is a stable verb the publisher understands;
 `value` is an opaque payload (e.g. a job id). The app never interprets
 them — it posts `{id, action, value}` and the owner reacts.
+
+### Closing
+
+A card the app renders can be dismissed with its ✕, which posts
+`{id, action: "dismiss"}`. The **daemon** answers that, not the publisher: it
+drops the component and remembers the tree that was showing, so a later
+repaint — or an extension reconnect, which republishes everything — of the
+same tree stays dropped. Changed content counts as something new to show and
+the card comes back. That is what `live: true` is for on a `thread`: the app
+withholds the ✕ rather than let you close the only view of running work.
 
 ## Validation
 
@@ -90,7 +100,9 @@ extension WS token — same trust level as `notify`/`setStatus`.
 - **`subagent`** (extension, `pidux-extensions/subagent.ts`): a `thread` with
   one row per background subagent — status chip, task, elapsed time, turn
   count and the tool it is on right now. Republished as the child streams and
-  once more when it exits; removed when there is nothing left to show.
+  once more when it exits; removed when there is nothing left to show. The
+  finished card carries `live: false`, so the app offers a ✕ to close it; the
+  live card does not.
 
 ## Wire examples
 
