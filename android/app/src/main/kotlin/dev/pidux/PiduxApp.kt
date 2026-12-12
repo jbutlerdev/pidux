@@ -48,6 +48,13 @@ val KEY_TTS_REWRITE = booleanPreferencesKey("tts_rewrite")
 val KEY_TTS_CACHE_N = androidx.datastore.preferences.core.intPreferencesKey("tts_cache_n")
 val KEY_TTS_REWRITE_PROMPT = stringPreferencesKey("tts_rewrite_prompt")
 val KEY_TTS_CFG = stringPreferencesKey("tts_cfg_json")
+
+// Quick access targets: where the lock-screen / launcher / Assistant
+// buttons land. prompt: "new" | "recent" | "<serverId>::<sessionId>";
+// call: "auto" | "<serverId>" | "<serverId>::<sessionId>" (serverId may
+// itself contain slashes, hence the :: separator).
+val KEY_QA_PROMPT = stringPreferencesKey("qa_prompt")
+val KEY_QA_CALL = stringPreferencesKey("qa_call")
 val KEY_NOTIF_CFG = stringPreferencesKey("notif_cfg_json")
 val KEY_PALETTE_CFG = stringPreferencesKey("palette_cfg_json")
 val KEY_MDRENDER_CFG = stringPreferencesKey("mdrender_cfg")

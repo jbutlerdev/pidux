@@ -99,6 +99,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // "<serverId>::<sessionId>" → fixed-conversation quick-access target
+    // (serverIds contain slashes, so split on the :: not a /).
+    private fun qaSession(v: String): Pair<String, String>? =
+        if (v.contains("::")) v.substringBeforeLast("::") to v.substringAfterLast("::") else null
+
     // "Voice call" means the server you last called, so one tap lands on
     // the daemon you actually talk to; falls back to first usable.
     private fun preferredCallServer(): String? {
@@ -259,10 +264,22 @@ class MainActivity : ComponentActivity() {
                             LaunchedEffect(actionAt) {
                                 actionAt?.let { a ->
                                     if (a == "call") {
-                                        preferredCallServer()?.let { launchCall(it, null, "/root") }
+                                        val t = PiduxRepo.qaCall
+                                        val fixed = qaSession(t)
+                                        when {
+                                            fixed != null -> launchCall(fixed.first, fixed.second, null)
+                                            t.isNotBlank() && t != "auto" -> launchCall(t, null, "/root")
+                                            else -> preferredCallServer()?.let { launchCall(it, null, "/root") }
+                                        }
                                     } else if (a == "prompt") {
-                                        val s = PiduxRepo.sessions.value.firstOrNull()
-                                        if (s != null) detail = s.serverId to s.id
+                                        val t = PiduxRepo.qaPrompt
+                                        val fixed = qaSession(t)
+                                        when {
+                                            t == "new" -> overlay = "new"
+                                            fixed != null -> detail = fixed
+                                            else -> PiduxRepo.sessions.value.firstOrNull()
+                                                ?.let { detail = it.serverId to it.id }
+                                        }
                                     }
                                     actionAt = null
                                 }
@@ -376,12 +393,27 @@ class MainActivity : ComponentActivity() {
                         LaunchedEffect(actionAt) {
                             actionAt?.let { a ->
                                 if (a == "call") {
-                                    preferredCallServer()?.let { launchCall(it, null, "/root") }
+                                    val t = PiduxRepo.qaCall
+                                    val fixed = qaSession(t)
+                                    when {
+                                        fixed != null -> launchCall(fixed.first, fixed.second, null)
+                                        t.isNotBlank() && t != "auto" -> launchCall(t, null, "/root")
+                                        else -> preferredCallServer()?.let { launchCall(it, null, "/root") }
+                                    }
                                 } else if (a == "prompt") {
-                                    val s = PiduxRepo.sessions.value.firstOrNull()
-                                    if (s != null) nav.navigate(
-                                        "chat/${Uri.encode(s.serverId)}/${Uri.encode(s.id)}")
-                                    else nav.navigate("new")
+                                    val t = PiduxRepo.qaPrompt
+                                    val fixed = qaSession(t)
+                                    when {
+                                        t == "new" -> nav.navigate("new")
+                                        fixed != null -> nav.navigate(
+                                            "chat/${Uri.encode(fixed.first)}/${Uri.encode(fixed.second)}")
+                                        else -> {
+                                            val s = PiduxRepo.sessions.value.firstOrNull()
+                                            if (s != null) nav.navigate(
+                                                "chat/${Uri.encode(s.serverId)}/${Uri.encode(s.id)}")
+                                            else nav.navigate("new")
+                                        }
+                                    }
                                 }
                                 actionAt = null
                             }

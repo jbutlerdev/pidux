@@ -3,6 +3,8 @@ package dev.pidux.repo
 import android.content.Context
 import androidx.datastore.preferences.core.edit
 import dev.pidux.KEY_MDRENDER_CFG
+import dev.pidux.KEY_QA_CALL
+import dev.pidux.KEY_QA_PROMPT
 import dev.pidux.KEY_NOTIF_CFG
 import dev.pidux.KEY_PALETTE_CFG
 import dev.pidux.KEY_SERVERS
@@ -125,6 +127,8 @@ object PiduxRepo {
                     .getOrNull()?.let { _chatPalette.value = it }
             }
             prefs[KEY_MDRENDER_CFG]?.let { _mdRender.value = it == "1" }
+            prefs[KEY_QA_PROMPT]?.let { qaPrompt = it }
+            prefs[KEY_QA_CALL]?.let { qaCall = it }
             // One-time migration from the pre-server-side per-field TTS
             // prefs: carry the device's enable + speed across so the
             // speaker doesn't vanish under existing users.
@@ -341,6 +345,10 @@ object PiduxRepo {
 
     // --- app updates + markdown preference ---
     var updateChannel = "main"
+    // Quick access targets (Settings → Quick access): where the lock-screen /
+    // launcher-shortcut / Assistant buttons land. Format in PiduxApp keys.
+    var qaPrompt = "recent"
+    var qaCall = "auto"
     /** Daemon self-update channel ("releases" | "main"), per-server would be
      *  nicer but every lab server follows the same policy in practice. */
     var daemonChannel = "releases"
