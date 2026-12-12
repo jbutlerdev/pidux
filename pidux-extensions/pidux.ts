@@ -380,6 +380,111 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  // ── component surface, for sibling extensions ───────────────────────
+  // Public surface for OTHER pi extensions (loaded in the same process) to
+  // publish declarative UI into the pidux chat. Every node should carry a
+  // `text` fallback so older clients degrade gracefully. See docs/COMPONENTS.md.
+  //
+  // Both transports are covered: attached sessions send over the extension
+  // WS, hosted children (PIDUX_HOSTED=1, no WS) POST the same shape to the
+  // daemon — same split as goalCall / cronCall. Installed before the hosted
+  // early-return below so hosted sessions get it too.
+  let curCtx: ExtensionContext | undefined;
+  // component interactions: extensions register a handler per component id;
+  // the daemon relays button presses back as component_action.
+  const compHandlers = new Map<string, (p: { action: string; value: string }) => void>();
+  // Last tree published per id (attached mode), so a daemon restart or a WS
+  // reconnect re-publishes the cards instead of leaving the chat without them
+  // until the publisher's next state change.
+  const compLast = new Map<string, { tree: unknown; title?: string }>();
+  pi.on("session_start", async (_event, ctx) => { curCtx = ctx; });
+
+  async function componentRest(path: string, body: Record<string, unknown>): Promise<boolean> {
+    const ctx = curCtx;
+    if (!ctx) return false;
+    const f = (globalThis as any).fetch;
+    if (!f) return false;
+    const base = (process.env.PIDUX_URL || "http://127.0.0.1:8790").replace(/\/+$/, "");
+    const sid = encodeURIComponent(ctx.sessionManager.getSessionId());
+    try {
+      const r = await f(base + "/api/sessions/" + sid + path, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer " + (readToken() ?? "") },
+        body: JSON.stringify(body),
+      });
+      return r.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  // Hosted children have no extension WS, so a component write is a POST.
+  // They go through a one-slot mailbox per component id: only the newest
+  // state is ever in flight (so an older tree can never land after a newer
+  // one), a failed POST is retried with a backoff, and a daemon that stays
+  // down stops being hammered after five attempts.
+  const compMailbox = new Map<string, { path: string; body: Record<string, unknown>; fails: number }>();
+  const compBusy = new Set<string>();
+
+  function queueHostedPublish(id: string, path: string, body: Record<string, unknown>) {
+    compMailbox.set(id, { path, body, fails: 0 });
+    if (compBusy.has(id)) return;
+    compBusy.add(id);
+    void (async () => {
+      try {
+        for (;;) {
+          const p = compMailbox.get(id);
+          if (!p) return;
+          if (await componentRest(p.path, p.body)) {
+            if (compMailbox.get(id) === p) compMailbox.delete(id);
+            continue; // newest already landed; wait for the next publish
+          }
+          if (compMailbox.get(id) !== p) continue; // superseded by a newer tree
+          if (++p.fails >= 5) {
+            compMailbox.delete(id);
+            return;
+          }
+          await new Promise((res) => setTimeout(res, Math.min(30_000, 1000 * p.fails)));
+        }
+      } finally {
+        compBusy.delete(id);
+      }
+    })();
+  }
+
+  (globalThis as any).piduxComponents = {
+    setComponent(id: string, tree: unknown, title?: string): boolean {
+      const ctx = curCtx;
+      if (!ctx) return false;
+      if (process.env.PIDUX_HOSTED === "1") {
+        queueHostedPublish(id, "/component", { id, title, tree });
+        return true;
+      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      compLast.set(id, { tree, title });
+      send({ type: "component", session_id: ctx.sessionManager.getSessionId(), id, title, tree });
+      return true;
+    },
+    removeComponent(id: string): boolean {
+      const ctx = curCtx;
+      if (!ctx) return false;
+      if (process.env.PIDUX_HOSTED === "1") {
+        queueHostedPublish(id, "/component_remove", { id });
+        return true;
+      }
+      if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+      compLast.delete(id);
+      send({ type: "component_remove", session_id: ctx.sessionManager.getSessionId(), id });
+      return true;
+    },
+    onAction(id: string, fn: (p: { action: string; value: string }) => void): void {
+      compHandlers.set(id, fn);
+    },
+    offAction(id: string): void {
+      compHandlers.delete(id);
+    },
+  };
+
   if (process.env.PIDUX_HOSTED === "1") return; // daemon-owned child process
 
   let ws: WebSocket | undefined;
@@ -388,10 +493,6 @@ export default function (pi: ExtensionAPI) {
   let lastStatus: string | undefined;
   // ext→daemon request/response (cron management): resolve on matching req_id.
   const pending = new Map<string, (v: any) => void>();
-  // component interactions: extension registers a handler per component id;
-  // the daemon relays button presses back as component_action.
-  const compHandlers = new Map<string, (p: { action: string; value: string }) => void>();
-  let curCtx: ExtensionContext | undefined;
 
   const baseUrl = process.env.PIDUX_URL || "http://127.0.0.1:8790";
   const token = readToken();
@@ -429,28 +530,6 @@ export default function (pi: ExtensionAPI) {
   }
 
 
-  // Public surface for OTHER pi extensions (loaded in the same process) to
-  // publish declarative UI into the pidux chat. Every node should carry a
-  // `text` fallback so older clients degrade gracefully. See docs/COMPONENTS.md.
-  (globalThis as any).piduxComponents = {
-    setComponent(id: string, tree: unknown, title?: string): boolean {
-      if (!curCtx || !ws || ws.readyState !== WebSocket.OPEN) return false;
-      send({ type: "component", session_id: curCtx.sessionManager.getSessionId(), id, title, tree });
-      return true;
-    },
-    removeComponent(id: string): boolean {
-      if (!curCtx || !ws || ws.readyState !== WebSocket.OPEN) return false;
-      send({ type: "component_remove", session_id: curCtx.sessionManager.getSessionId(), id });
-      return true;
-    },
-    onAction(id: string, fn: (p: { action: string; value: string }) => void): void {
-      compHandlers.set(id, fn);
-    },
-    offAction(id: string): void {
-      compHandlers.delete(id);
-    },
-  };
-
   function register(ctx: ExtensionContext) {
     curCtx = ctx;
     const sm = ctx.sessionManager;
@@ -477,6 +556,17 @@ export default function (pi: ExtensionAPI) {
     ws.onopen = () => {
       lastStatus = undefined;
       register(ctx);
+      // re-publish cached component trees: the daemon lost them when it
+      // (or this socket) went away, and clients hydrate them on chat open
+      for (const [id, c] of compLast) {
+        send({
+          type: "component",
+          session_id: ctx.sessionManager.getSessionId(),
+          id,
+          title: c.title,
+          tree: c.tree,
+        });
+      }
     };
     ws.onmessage = (ev) => {
       let msg: any;
@@ -504,7 +594,7 @@ export default function (pi: ExtensionAPI) {
       if (msg.type === "exit") {
         // piduxd is converting this session to hosted: quit the TUI so the
         // daemon's hosted child is the only writer of the session file.
-        try { ws.send(JSON.stringify({ type: "exit_ack" })); } catch {}
+        try { ws?.send(JSON.stringify({ type: "exit_ack" })); } catch {}
         setTimeout(() => {
           try { ctx?.shutdown?.(); } catch {}
           setTimeout(() => process.exit(0), 250);

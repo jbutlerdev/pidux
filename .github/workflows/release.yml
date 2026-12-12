@@ -70,7 +70,11 @@ jobs:
                 go build -trimpath -ldflags "$LDFLAGS" -o ../dist/piduxd-$VERSION/bin/piduxd-$os-$arch ./cmd/piduxd )
           done
           cp -r systemd dist/piduxd-$VERSION/systemd
-          cp -r extension dist/piduxd-$VERSION/extension
+          # the extensions ship as plain files; dev node_modules symlinks and
+          # the *.test.ts files stay out of the tarball (pi would load them)
+          mkdir -p dist/piduxd-$VERSION/pidux-extensions
+          cp pidux-extensions/*.ts dist/piduxd-$VERSION/pidux-extensions/
+          rm -f dist/piduxd-$VERSION/pidux-extensions/*.test.ts
           cp README.md LICENSE dist/piduxd-$VERSION/ 2>/dev/null || true
           tar -czf piduxd-$VERSION.tar.gz -C dist piduxd-$VERSION
           ls -la piduxd-$VERSION.tar.gz

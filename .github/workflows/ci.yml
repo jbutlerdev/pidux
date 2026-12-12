@@ -78,7 +78,11 @@ jobs:
           done
           cd ..
           cp -r systemd dist/piduxd-$VERSION/systemd
-          cp -r extension dist/piduxd-$VERSION/extension
+          # the extensions ship as plain files; dev node_modules symlinks and
+          # the *.test.ts files stay out of the tarball (pi would load them)
+          mkdir -p dist/piduxd-$VERSION/pidux-extensions
+          cp pidux-extensions/*.ts dist/piduxd-$VERSION/pidux-extensions/
+          rm -f dist/piduxd-$VERSION/pidux-extensions/*.test.ts
           tar -czf piduxd-main.tar.gz -C dist piduxd-$VERSION
           ls -la piduxd-main.tar.gz
       - name: Publish rolling main build
