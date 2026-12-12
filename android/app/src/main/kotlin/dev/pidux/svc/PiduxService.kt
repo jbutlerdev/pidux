@@ -56,6 +56,7 @@ class PiduxService : Service() {
             .setContentTitle("pidux")
             .setContentText("Connected to pi sessions")
             .setOngoing(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setContentIntent(pi)
             // Lock-screen quick access: these ride the persistent service
             // notification, so the agent is one tap (+ PIN) away without
