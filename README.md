@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/pidux-mascot.jpg" width="320" alt="pidux mascot — a tuxedoed penguin in a hoodie holding a tablet"/>
+</p>
+
 # pidux
 
 [![CI](https://github.com/jbutlerdev/pidux/actions/workflows/ci.yml/badge.svg)](https://github.com/jbutlerdev/pidux/actions/workflows/ci.yml)

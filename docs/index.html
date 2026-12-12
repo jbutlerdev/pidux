@@ -113,7 +113,14 @@
     background:radial-gradient(600px 260px at 30% 30%, var(--glow), transparent 70%),
                radial-gradient(520px 240px at 70% 10%, var(--glow), transparent 70%);
   }
-  .hero .wrap{position:relative}
+  .hero .wrap{position:relative; display:flex; gap:36px; align-items:center}
+  .hero .copy{flex:1; min-width:0}
+  .hero .mascot{width:min(330px,38vw); border-radius:26px; flex:none;
+    box-shadow:0 8px 40px -12px rgba(8,60,80,.45)}
+  @media (max-width:720px){
+    .hero .wrap{flex-direction:column}
+    .hero .mascot{width:min(240px,60vw); order:-1}
+  }
   .eyebrow{display:inline-flex; align-items:center; gap:8px; font-size:.8rem; font-weight:700; letter-spacing:.09em;
     text-transform:uppercase; color:var(--fg-muted); border:1px solid var(--border); background:var(--bg-elev);
     padding:6px 12px; border-radius:999px; margin-bottom:18px}
@@ -215,6 +222,7 @@
   <!-- hero -->
   <div class="hero">
     <div class="wrap">
+      <div class="copy">
       <span class="eyebrow"><span class="dot"></span> self-hosted · single Go binary · MIT</span>
       <h1>Your <span class="grad">pi</span> agents,<br>everywhere at once.</h1>
       <p class="lead"><b>pidux</b> is a self-hosted daemon that turns <a href="https://github.com/earendil-works/pi">pi</a>
@@ -227,6 +235,8 @@
         <a class="btn btn-ghost" href="https://github.com/jbutlerdev/pidux">View on GitHub</a>
       </div>
       <div class="rel-meta" id="rel-meta">Loading latest release info…</div>
+      </div>
+      <img class="mascot" src="pidux-mascot.jpg" alt="pidux mascot — a tuxedoed penguin in a hoodie holding a tablet"/>
     </div>
   </div>
 
