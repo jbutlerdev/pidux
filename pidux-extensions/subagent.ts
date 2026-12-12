@@ -24,8 +24,10 @@
 // attached sessions publish over the extension WS, hosted children over the
 // daemon REST route (both via globalThis.piduxComponents from pidux.ts).
 //
-// Environment:
-//   PIDUX_SUBAGENT_TIMEOUT_MS  wall-clock cap per subagent (default 900000)
+// No wall-clock cap: a subagent runs as long as it needs (local models are
+// slow and a deep review is long). `action=list` shows what is still going
+// and `action=kill` stops one; children are also stopped when the session
+// they belong to goes away.
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -40,7 +42,6 @@ const KEEP_FINISHED = 4; // finished rows kept on the card
 const MAX_TASK = 4000; // chars of task text accepted
 const MAX_OUTPUT = 8000; // chars of subagent output handed back to the model
 const UPDATE_MS = 1500; // card repaint throttle
-const TIMEOUT_MS = Number(process.env.PIDUX_SUBAGENT_TIMEOUT_MS || 900000);
 
 export interface AgentDef {
   /** One line for the model and the card. */
@@ -137,7 +138,6 @@ interface Run {
   answer?: string;
   error?: string;
   proc?: ChildProcess;
-  timer?: ReturnType<typeof setTimeout>;
 }
 
 // ── pure helpers (unit-tested in subagent.test.ts) ───────────────────────
@@ -417,7 +417,6 @@ export default function (pi: ExtensionAPI) {
     r.status = status;
     r.ended = Date.now();
     if (error) r.error = error;
-    if (r.timer) clearTimeout(r.timer);
     terminate(r);
     r.proc = undefined;
     paint(true);
@@ -542,17 +541,11 @@ export default function (pi: ExtensionAPI) {
       writeOwned();
       if (buf.trim()) feedLine(r, buf);
       buf = "";
-      if (r.status !== "running") return; // kill()/timeout already named the outcome
+      if (r.status !== "running") return; // kill() already named the outcome
       if (code === 0) finish(r, "done", r.error);
       else if (signal) finish(r, "failed", `subagent terminated by signal ${signal}`);
       else finish(r, "failed", `subagent exited with code ${code}${stderr ? ":\n" + stderr : ""}`);
     });
-
-    r.timer = setTimeout(() => {
-      if (r.status !== "running") return;
-      terminate(r);
-      finish(r, "failed", `subagent timed out after ${Math.round(TIMEOUT_MS / 1000)}s`);
-    }, TIMEOUT_MS);
   }
 
   pi.registerTool({
