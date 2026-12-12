@@ -53,6 +53,79 @@ func (s *Server) handleComponents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"components": s.comps.List(id)})
 }
 
+// handleComponentPublish lets a hosted pi child publish a component tree.
+// Hosted children run with PIDUX_HOSTED=1 and never open the extension WS,
+// so they reach the same store over REST (the same split as /goal and /cron).
+// POST /api/sessions/{id}/component {id, title?, tree}
+func (s *Server) handleComponentPublish(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	if sess, _ := s.db.GetSession(sid); sess == nil {
+		writeErr(w, 404, "no such session")
+		return
+	}
+	var req struct {
+		ID    string          `json:"id"`
+		Title string          `json:"title"`
+		Tree  json.RawMessage `json:"tree"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json")
+		return
+	}
+	if req.ID == "" || len(req.Tree) == 0 {
+		writeErr(w, 400, "id and tree are required")
+		return
+	}
+	if err := s.publishComponent(sid, req.ID, req.Title, req.Tree); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handleComponentRemove drops a component a hosted child published earlier.
+// POST /api/sessions/{id}/component_remove {id}
+func (s *Server) handleComponentRemove(w http.ResponseWriter, r *http.Request) {
+	sid := r.PathValue("id")
+	var req struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
+		writeErr(w, 400, "id is required")
+		return
+	}
+	s.removeComponent(sid, req.ID)
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// publishComponent is the single funnel for extension-owned component
+// writes — the extension WS and the hosted REST route both come through
+// here: validate + cache the tree, then fan the update out to clients.
+// "pidux:" ids stay off-limits: the daemon answers button presses on those
+// itself, so an extension publishing one would own a card it cannot drive.
+func (s *Server) publishComponent(sessionID, id, title string, tree json.RawMessage) error {
+	if strings.HasPrefix(id, "pidux:") {
+		return errors.New("component id prefix \"pidux:\" is reserved for daemon cards")
+	}
+	c, err := s.comps.Set(sessionID, id, title, tree)
+	if err != nil {
+		return err
+	}
+	s.hub.Broadcast(hub.NewEvent("component", sessionID, c))
+	return nil
+}
+
+// removeComponent drops a component and tells clients about it. Daemon-owned
+// "pidux:" cards are not extensions' to delete.
+func (s *Server) removeComponent(sessionID, id string) {
+	if strings.HasPrefix(id, "pidux:") {
+		return
+	}
+	if s.comps.Remove(sessionID, id) {
+		s.hub.Broadcast(hub.NewEvent("component_remove", sessionID, map[string]string{"id": id}))
+	}
+}
+
 // handleComponentAction routes an interaction from a button-row back to its
 // owner. Daemon-owned components (the cron list) are handled here; anything
 // else is relayed over the extension WS to the publishing extension, which

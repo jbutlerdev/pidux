@@ -6,9 +6,12 @@ cd "$(dirname "$0")/.."
 echo "==> building daemon"
 (cd daemon && go build -o "$HOME/.local/bin/piduxd" ./cmd/piduxd)
 
-echo "==> installing pi extension"
+echo "==> linking pi extensions"
 mkdir -p "$HOME/.pi/agent/extensions"
-install -m 0644 extension/pidux.ts "$HOME/.pi/agent/extensions/pidux.ts"
+for f in pidux-extensions/*.ts; do
+  case "$f" in *.test.ts) continue ;; esac   # tests import node:test; pi would load them
+  ln -sfn "$PWD/$f" "$HOME/.pi/agent/extensions/$(basename "$f")"
+done
 
 echo "==> installing systemd user service"
 mkdir -p "$HOME/.config/systemd/user"

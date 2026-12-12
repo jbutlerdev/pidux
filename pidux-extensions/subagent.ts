@@ -1,0 +1,641 @@
+// pidux subagent — background specialists for a pidux session.
+//
+// What this is: one tool, `pidux_subagent`, that fires off a *separate pi
+// process* with a narrow system prompt and comes back immediately. The main
+// agent keeps working; when the subagent finishes, its report is delivered
+// as a new **user** message (`pi.sendUserMessage`), which is what wakes an
+// idle session back up to deal with it. Nothing polls, nothing blocks.
+//
+// Why a subprocess instead of the in-process SDK: the child runs
+// `pi --mode json -p --no-session`, so it never writes a session file and
+// therefore can never appear as its own chat in the pidux app (the daemon
+// builds the session list from extension registrations and jsonl files — a
+// --no-session child is invisible to both). It also inherits none of this
+// process's extensions (`--no-extensions`), so a subagent cannot spawn
+// subagents.
+//
+// The user sees it in the app as one live card (docs/COMPONENTS.md, id
+// "subagent"): one row per subagent with status chip, task, elapsed time,
+// turn count and what it is doing right now. Card updates are throttled;
+// attached sessions publish over the extension WS, hosted children over the
+// daemon REST route (both via globalThis.piduxComponents from pidux.ts).
+//
+// Environment:
+//   PIDUX_SUBAGENT_TIMEOUT_MS  wall-clock cap per subagent (default 900000)
+
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { spawn, type ChildProcess } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const COMPONENT_ID = "subagent";
+const MAX_RUNNING = 8; // runaway-model guard, not a tuning knob
+const KEEP_FINISHED = 4; // finished rows kept on the card
+const MAX_TASK = 4000; // chars of task text accepted
+const MAX_OUTPUT = 8000; // chars of subagent output handed back to the model
+const UPDATE_MS = 1500; // card repaint throttle
+const TIMEOUT_MS = Number(process.env.PIDUX_SUBAGENT_TIMEOUT_MS || 900000);
+
+interface AgentDef {
+  /** One line for the model and the card. */
+  about: string;
+  /** --tools: the child's whole tool selection. */
+  tools: string[];
+  /** "provider/modelId"; omit to inherit the dispatching session's model. */
+  model?: string;
+  thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  prompt: string;
+  /** Replace pi's system prompt (lean) instead of appending to it. */
+  replace?: boolean;
+  /** Keep AGENTS.md / CLAUDE.md in the child (on when it needs repo conventions). */
+  contextFiles?: boolean;
+}
+
+// Specialised, read-only-by-construction specialists. Keeping their tools to
+// inspection means a subagent cannot touch the repo while the main agent is
+// editing it.
+const AGENTS: Record<string, AgentDef> = {
+  scout: {
+    about: "fast read-only recon: finds code, files and call sites, reports compressed context",
+    tools: ["read", "grep", "find", "ls"],
+    thinking: "off",
+    replace: true,
+    prompt:
+      "You are a recon subagent working for another agent. You were dispatched to answer one " +
+      "question about a codebase. You are read-only: never propose refactors, never write files, " +
+      "do not run commands.\n\n" +
+      "Report compressed findings, not prose:\n" +
+      "- lead with the direct answer in 1-3 lines\n" +
+      "- then the evidence: `path/to/file.ts:120` — what is there and why it matters\n" +
+      "- name the entry points, call sites, and anything the caller would have to change\n" +
+      "- say what you did NOT check, in one line\n" +
+      "No preamble, no summary of the question, no code blocks longer than 10 lines.",
+  },
+  reviewer: {
+    about: "code review of a diff or files: correctness, safety, load, missing tests",
+    tools: ["read", "grep", "find", "ls", "bash"],
+    contextFiles: true,
+    prompt:
+      "You are a code-review subagent. Review only; never edit files and never run anything that " +
+      "mutates state (read-only commands such as git diff/log/status are fine).\n\n" +
+      "Report findings ranked by severity, each as `path:line — problem — why it breaks`. Cover " +
+      "correctness and edge cases, security and trust boundaries, behaviour under real load, and " +
+      "missing tests. Say explicitly if a change looks safe, and list what you could not verify.",
+  },
+};
+
+type Status = "running" | "done" | "failed" | "killed";
+
+interface Run {
+  id: string;
+  agent: string;
+  task: string;
+  cwd: string;
+  /** session that dispatched it; a report never crosses into another one */
+  session: string;
+  status: Status;
+  started: number;
+  ended?: number;
+  turns: number;
+  input: number;
+  output: number;
+  cost: number;
+  provider?: string;
+  model?: string;
+  /** what the subagent is doing right now, for the card */
+  last?: string;
+  /** final assistant text */
+  answer?: string;
+  error?: string;
+  proc?: ChildProcess;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+// ── pure helpers (unit-tested in subagent.test.ts) ───────────────────────
+
+function brief(s: string, n = 70): string {
+  const one = s.replace(/\s+/g, " ").trim();
+  return one.length > n ? one.slice(0, n - 1) + "\u2026" : one;
+}
+
+function elapsed(r: Run): string {
+  const secs = Math.round(((r.ended ?? Date.now()) - r.started) / 1000);
+  if (secs < 60) return secs + "s";
+  if (secs < 3600) return Math.floor(secs / 60) + "m" + String(secs % 60).padStart(2, "0") + "s";
+  return Math.floor(secs / 3600) + "h" + String(Math.floor((secs % 3600) / 60)).padStart(2, "0") + "m";
+}
+
+function tone(s: Status): string {
+  return s === "done" ? "ok" : s === "failed" ? "error" : s === "killed" ? "warn" : "info";
+}
+
+function textOf(message: any): string {
+  const c = message?.content;
+  if (typeof c === "string") return c;
+  if (!Array.isArray(c)) return "";
+  return c
+    .filter((b: any) => b && b.type === "text" && typeof b.text === "string")
+    .map((b: any) => b.text)
+    .join("\n");
+}
+
+/** Fold one JSONL event from the child's `pi --mode json` stream into a run. */
+export function applyEvent(r: Run, ev: any): void {
+  if (!ev || typeof ev !== "object") return;
+  if (ev.type === "message_update") {
+    const a = ev.assistantMessageEvent;
+    if (a?.type === "toolcall_start" && a.toolName) r.last = a.toolName;
+    return;
+  }
+  if (ev.type !== "message_end") return;
+  const m = ev.message;
+  if (!m || typeof m !== "object") return;
+  if (m.role === "assistant") {
+    r.turns++;
+    const u = m.usage || {};
+    r.input += Number(u.input) || 0;
+    r.output += Number(u.output) || 0;
+    r.cost += Number(u.cost?.total) || 0;
+    if (m.provider) r.provider = m.provider;
+    if (m.model) r.model = m.model;
+    for (const b of Array.isArray(m.content) ? m.content : []) {
+      if (b && (b.type === "toolCall" || b.type === "toolUse") && b.name) r.last = b.name;
+    }
+    const t = textOf(m).trim();
+    // Cap what the report can inject into the parent's context: a scout that
+    // dumps files must not blow up the session that dispatched it. Its prompt
+    // asks for the answer up front, so the head is the valuable part.
+    if (t) r.answer = t.length > MAX_OUTPUT ? t.slice(0, MAX_OUTPUT) + "\n\n(subagent output truncated)" : t;
+    if (m.stopReason === "error" && m.errorMessage) r.error = m.errorMessage;
+  } else if (m.role === "toolResult") {
+    r.last = "result";
+  }
+}
+
+/** The component tree for the session's subagents (docs/COMPONENTS.md). */
+export function cardTree(runs: Run[]): any {
+  const rows = runs.map((r) => {
+    const meta = [elapsed(r), r.turns ? r.turns + " turns" : "", r.status === "running" && r.last ? r.last : ""]
+      .filter(Boolean)
+      .join(" \u00b7 ");
+    const text = `${r.agent} \u2014 ${brief(r.task)} (${r.status}${meta ? ", " + meta : ""})`;
+    return {
+      type: "row",
+      text,
+      children: [
+        { type: "status-chip", text: r.status, tone: tone(r.status) },
+        { type: "text", text: r.agent },
+        { type: "text", text: brief(r.task, 60), style: "muted" },
+        { type: "text", text: meta, style: "muted" },
+      ],
+    };
+  });
+  return {
+    type: "thread",
+    title: `Subagents (${runs.length})`,
+    collapsed: false,
+    text: runs.map((r) => `${r.agent}: ${r.status}`).join(", "),
+    children: rows,
+  };
+}
+
+/**
+ * What the main agent gets back: the subagent's response, and nothing else.
+ * Context control is the reason to use a subagent at all, so the parent must
+ * not pay for a second copy of the task it wrote, the token counts, or a
+ * lecture on what to do next (the tool description already covers that, once).
+ * The bracketed tag is the minimum that stops the model — or the human
+ * scrolling the chat — from reading it as something the user typed. The
+ * human still sees task, status and timing on the Subagents card.
+ */
+export function reportText(r: Run): string {
+  const parts = [`[pidux subagent ${r.id} \u00b7 ${r.agent} \u00b7 ${r.status}]`];
+  if (r.error) parts.push(r.answer ? `(ended early: ${r.error})` : r.error);
+  parts.push(r.answer || "(no output)");
+  return parts.join("\n");
+}
+
+/**
+ * Environment for the child process. The conversation is already independent
+ * (separate process, `--no-session`), but `process.env` would still hand the
+ * child the *parent's* identity: `PI_SESSION_FILE` names the main agent's
+ * jsonl to anything the subagent shells out to, and `PIDUX_TOKEN` +
+ * `PIDUX_HOSTED` would let it act as the parent session against the daemon.
+ * A subagent gets no session, so it gets no session credentials.
+ */
+export function subagentEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const e = { ...env };
+  for (const k of [
+    "PI_SESSION_ID",
+    "PI_SESSION_FILE",
+    "PI_PROVIDER",
+    "PI_MODEL",
+    "PI_REASONING_LEVEL",
+    "PIDUX_HOSTED",
+    "PIDUX_URL",
+    "PIDUX_TOKEN",
+  ])
+    delete e[k];
+  return e;
+}
+
+/** Guard against killing a recycled pid that belongs to someone else: only
+ *  reap processes that still look like one of our subagent children. */
+export function looksLikeSubagentChild(cmdline: string): boolean {
+  const parts = cmdline.split("\0").filter(Boolean);
+  if (parts.length < 2) return false;
+  const base = path.basename(parts[0]).toLowerCase();
+  const isPi = base === "pi" || /(^|[\\/])(pi|pi\.js|cli\.js)$/.test(parts[0]) || /node|bun/.test(base);
+  return isPi && parts.includes("--mode") && parts.includes("json") && parts.includes("--no-session");
+}
+
+/** Assemble one complete line of the child's stdout into a run (buffer-safe). */
+export function feedLine(r: Run, line: string): boolean {
+  if (!line.trim()) return false;
+  let ev: any;
+  try {
+    ev = JSON.parse(line);
+  } catch {
+    return false;
+  }
+  applyEvent(r, ev);
+  return true;
+}
+
+// ── the extension ────────────────────────────────────────────────────────
+
+export default function (pi: ExtensionAPI) {
+  const runs = new Map<string, Run>();
+  let seq = 0;
+  let lastPaint = 0;
+  let lastCtx: ExtensionContext | undefined;
+  let shuttingDown = false;
+
+  // Children are owned by this pi process, not by this extension instance:
+  // /reload, /new and a crash all throw away our `runs` map while the child
+  // keeps running and burning tokens with nobody left to report to. So the
+  // live child pids live in a file keyed by the parent pid, and every fresh
+  // extension instance reaps whatever the previous one owned.
+  const pidFile = path.join(os.tmpdir(), `pidux-subagent-${process.pid}.json`);
+
+  function writeOwned() {
+    try {
+      const pids = [...runs.values()].map((r) => r.proc?.pid).filter(Boolean) as number[];
+      if (pids.length) fs.writeFileSync(pidFile, JSON.stringify(pids));
+      else fs.unlinkSync(pidFile);
+    } catch {
+      /* best effort; a missing file just means nothing to reap */
+    }
+  }
+
+  try {
+    for (const pid of JSON.parse(fs.readFileSync(pidFile, "utf8")) as number[]) {
+      let cmdline = "";
+      try {
+        cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      } catch {
+        continue; // already gone (or no /proc on this platform)
+      }
+      if (looksLikeSubagentChild(cmdline)) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          /* raced with its own exit */
+        }
+      }
+    }
+    fs.unlinkSync(pidFile);
+  } catch {
+    /* no leftovers */
+  }
+
+  /** Newest-first order for the card: everything running, then recent exits. */
+  function visible(): Run[] {
+    const all = [...runs.values()];
+    const running = all.filter((r) => r.status === "running");
+    const done = all
+      .filter((r) => r.status !== "running")
+      .sort((a, b) => (b.ended ?? 0) - (a.ended ?? 0))
+      .slice(0, KEEP_FINISHED);
+    return [...running, ...done];
+  }
+
+  function paint(force = false) {
+    const ui = (globalThis as any).piduxComponents;
+    if (!ui) return; // pidux.ts absent (plain pi terminal) — the tool still works
+    const list = visible();
+    if (!list.length) {
+      ui.removeComponent(COMPONENT_ID);
+      return;
+    }
+    const now = Date.now();
+    if (!force && now - lastPaint < UPDATE_MS) return;
+    lastPaint = now;
+    // A false return means the daemon link is not up yet (attached session
+    // still registering); the next throttled update retries on its own.
+    ui.setComponent(COMPONENT_ID, cardTree(list), "Subagents");
+  }
+
+  /** SIGTERM now, SIGKILL in 5 s if the child ignores it. Takes the proc from
+   *  the run before finish() clears the field, so escalation actually lands. */
+  function terminate(r: Run) {
+    const p = r.proc;
+    if (!p) return;
+    try {
+      p.kill("SIGTERM");
+      setTimeout(() => {
+        try {
+          p.kill("SIGKILL");
+        } catch {
+          /* already gone */
+        }
+      }, 5000);
+    } catch {
+      /* already gone */
+    }
+  }
+
+  function finish(r: Run, status: Status, error?: string) {
+    if (r.status !== "running") return;
+    r.status = status;
+    r.ended = Date.now();
+    if (error) r.error = error;
+    if (r.timer) clearTimeout(r.timer);
+    terminate(r);
+    r.proc = undefined;
+    paint(true);
+    // Cost of the subagent belongs in this session's totals even though its
+    // messages never enter the transcript (docs: pi.appendUsage).
+    if (r.model && r.provider) {
+      try {
+        pi.appendUsage({
+          kind: "subagent",
+          provider: r.provider,
+          model: r.model,
+          note: r.agent,
+          usage: {
+            input: r.input,
+            output: r.output,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: r.input + r.output,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: r.cost },
+          },
+        });
+      } catch {
+        /* accounting is best-effort */
+      }
+    }
+    wake(r);
+  }
+
+  // The callback half of the contract: deliver the response as a user
+  // message. Idle → it starts a turn (the wake-up). Mid-run → followUp queues
+  // it until the agent stops requesting tools.
+  //
+  // Delivery is bound to the dispatching session. pi tears the old session
+  // down before /new, /resume and /fork reach the new one, so without these
+  // guards a subagent started in one conversation would wake up a completely
+  // unrelated session with news it never asked for — the exact context leak
+  // the feature is meant to avoid.
+  function wake(r: Run) {
+    const ctx = lastCtx;
+    if (shuttingDown || ctx?.sessionManager.getSessionId() !== r.session) {
+      paint(true); // the card still shows how it ended, for the human
+      return;
+    }
+    try {
+      if (!ctx.isIdle()) pi.sendUserMessage(reportText(r), { deliverAs: "followUp" });
+      else pi.sendUserMessage(reportText(r));
+      ctx.ui.notify(`pidux: subagent ${r.agent} ${r.status}`, "info");
+    } catch (err: any) {
+      ctx.ui.notify(`pidux: subagent report failed: ${err?.message ?? err}`, "error");
+    }
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
+    lastCtx = ctx;
+    // A replacement session (/new, /resume, /fork) inherits nothing from the
+    // one that dispatched these; drop its runs and its card.
+    const sid = ctx.sessionManager.getSessionId();
+    for (const [id, r] of runs) {
+      if (r.session !== sid) {
+        terminate(r);
+        runs.delete(id);
+      }
+    }
+    // Fresh process: nothing is running, so this also clears a card left
+    // behind by a pi that died mid-run.
+    setTimeout(() => paint(true), 1000);
+  });
+  pi.on("session_shutdown", async () => {
+    // pi emits this before a replacement is bound and on exit; either way no
+    // report has a home any more, so silence the callbacks and stop the kids.
+    shuttingDown = true;
+    for (const r of runs.values()) terminate(r);
+  });
+
+  function pushModel(args: string[], def: AgentDef, ctx: ExtensionContext) {
+    const spec = def.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
+    if (!spec) return;
+    const i = spec.indexOf("/");
+    if (i > 0) args.push("--provider", spec.slice(0, i), "--model", spec.slice(i + 1));
+    else args.push("--model", spec);
+  }
+
+  // Which executable is "pi"? Same shape as hosted.go's piBin and pi's own
+  // subagent example: a real script path means run it with this runtime,
+  // otherwise trust `pi` on PATH (the pidux daemon puts its own piBin dir
+  // there for hosted children).
+  // shortcut: bun-compiled single-file binaries are not detected; upgrade by
+  // copying pi's own getPiInvocation() if packaged builds become the norm.
+  function piInvocation(args: string[]): { command: string; args: string[] } {
+    const argv1 = process.argv[1];
+    if (argv1 && fs.existsSync(argv1)) return { command: process.execPath, args: [argv1, ...args] };
+    return { command: "pi", args };
+  }
+
+  function start(r: Run, def: AgentDef, ctx: ExtensionContext) {
+    const args = ["--mode", "json", "-p", "--no-session", "--no-extensions", "--no-skills"];
+    pushModel(args, def, ctx);
+    if (def.thinking) args.push("--thinking", def.thinking);
+    args.push("--tools", def.tools.join(","));
+    args.push(def.replace ? "--system-prompt" : "--append-system-prompt", def.prompt);
+    if (!def.contextFiles) args.push("--no-context-files");
+    args.push(`Task: ${r.task}`);
+
+    const inv = piInvocation(args);
+    let proc: ChildProcess;
+    try {
+      proc = spawn(inv.command, inv.args, {
+        cwd: r.cwd,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: subagentEnv(),
+      });
+    } catch (err: any) {
+      finish(r, "failed", `failed to spawn subagent: ${err?.message ?? err}`);
+      return;
+    }
+    r.proc = proc;
+    writeOwned();
+
+    let buf = "";
+    let stderr = "";
+    proc.stdout?.on("data", (chunk) => {
+      const lines = chunk.toString().split("\n");
+      lines[0] = buf + lines[0];
+      buf = lines.pop() || "";
+      for (const line of lines) feedLine(r, line);
+      paint();
+    });
+    proc.stderr?.on("data", (chunk) => {
+      stderr = (stderr + chunk.toString()).slice(-4000);
+    });
+    proc.on("error", (err) => finish(r, "failed", `subagent error: ${err.message}`));
+    proc.on("close", (code, signal) => {
+      r.proc = undefined;
+      writeOwned();
+      if (buf.trim()) feedLine(r, buf);
+      buf = "";
+      if (r.status !== "running") return; // kill()/timeout already named the outcome
+      if (code === 0) finish(r, "done", r.error);
+      else if (signal) finish(r, "failed", `subagent terminated by signal ${signal}`);
+      else finish(r, "failed", `subagent exited with code ${code}${stderr ? ":\n" + stderr : ""}`);
+    });
+
+    r.timer = setTimeout(() => {
+      if (r.status !== "running") return;
+      terminate(r);
+      finish(r, "failed", `subagent timed out after ${Math.round(TIMEOUT_MS / 1000)}s`);
+    }, TIMEOUT_MS);
+  }
+
+  pi.registerTool({
+    name: "pidux_subagent",
+    label: "pidux subagent",
+    description:
+      "Dispatch a specialised subagent in the BACKGROUND and return immediately. It runs as its " +
+      "own pi process (no session file, no chat) while you keep working; when it finishes, its " +
+      "report arrives as a new user message that wakes you up. Never wait for, poll, or re-run " +
+      "the tool to check on it. Use it when the work would flood your context or take minutes. " +
+      "Agents: " +
+      Object.entries(AGENTS)
+        .map(([k, v]) => `${k} (${v.about})`)
+        .join("; ") +
+      ". action=list shows current runs, action=kill stops one by id.",
+    parameters: Type.Object({
+      action: Type.Optional(Type.String({ description: "start (default) | list | kill" })),
+      agent: Type.Optional(Type.String({ description: "agent name, e.g. scout (start)" })),
+      task: Type.Optional(Type.String({ description: "the one question/job to hand over (start)" })),
+      cwd: Type.Optional(Type.String({ description: "working directory for the subagent (start; default: this session's cwd)" })),
+      id: Type.Optional(Type.String({ description: "run id (kill)" })),
+    }),
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      lastCtx = ctx;
+      const action = String(params?.action ?? "start").toLowerCase();
+      const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: {} });
+
+      if (action === "list") {
+        const list = visible();
+        if (!list.length) return text("no subagents in this session");
+        return text(
+          list
+            .map(
+              (r) =>
+                `${r.id} ${r.agent} ${r.status} ${elapsed(r)} ${r.turns}t $${r.cost.toFixed(4)} — ${brief(r.task)}` +
+                (r.status === "running" && r.last ? ` (now: ${r.last})` : ""),
+            )
+            .join("\n"),
+        );
+      }
+
+      if (action === "kill") {
+        const r = runs.get(String(params?.id ?? ""));
+        if (!r) return text(`pidux_subagent: no run ${params?.id} (action=list shows current runs)`);
+        if (r.status !== "running") return text(`${r.id} already ${r.status}`);
+        finish(r, "killed", "killed on request");
+        return text(`killed ${r.id} (${r.agent})`);
+      }
+
+      if (action !== "start") {
+        return {
+          content: [{ type: "text", text: `pidux_subagent: unknown action "${action}" (start | list | kill)` }],
+          details: {},
+          isError: true,
+        };
+      }
+
+      const name = String(params?.agent ?? "scout");
+      const def = AGENTS[name];
+      if (!def) {
+        return {
+          content: [{ type: "text", text: `pidux_subagent: unknown agent "${name}" (available: ${Object.keys(AGENTS).join(", ")})` }],
+          details: {},
+          isError: true,
+        };
+      }
+      const task = String(params?.task ?? "").trim();
+      if (!task) {
+        return { content: [{ type: "text", text: "pidux_subagent: task is required" }], details: {}, isError: true };
+      }
+      const cwd = path.resolve(ctx.cwd, String(params?.cwd ?? "."));
+      if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+        return { content: [{ type: "text", text: `pidux_subagent: cwd is not a directory: ${cwd}` }], details: {}, isError: true };
+      }
+      if ([...runs.values()].filter((r) => r.status === "running").length >= MAX_RUNNING) {
+        return {
+          content: [{ type: "text", text: `pidux_subagent: ${MAX_RUNNING} subagents already running — action=list, then kill one` }],
+          details: {},
+          isError: true,
+        };
+      }
+
+      const r: Run = {
+        id: `sa_${++seq}`,
+        agent: name,
+        task: task.slice(0, MAX_TASK),
+        cwd,
+        session: ctx.sessionManager.getSessionId(),
+        status: "running",
+        started: Date.now(),
+        turns: 0,
+        input: 0,
+        output: 0,
+        cost: 0,
+      };
+      runs.set(r.id, r);
+      // Keep the map bounded in a long-lived hosted session: Map iteration is
+      // insertion order, so this drops the oldest exits first.
+      if (runs.size > 60) {
+        for (const [id, old] of runs) {
+          if (runs.size <= 40) break;
+          if (old.status !== "running") runs.delete(id);
+        }
+      }
+      start(r, def, ctx);
+      paint(true);
+
+      return text(
+        `${r.id}: ${name} running in the background. Its response arrives later as a user message; ` +
+          `keep working and do not poll for it.`,
+      );
+    },
+  });
+
+  pi.registerCommand("subagents", {
+    description: "List background subagents for this session",
+    handler: async (_args, ctx) => {
+      lastCtx = ctx;
+      const list = visible();
+      ctx.ui.notify(
+        list.length
+          ? list.map((r) => `${r.id} ${r.agent} ${r.status} ${elapsed(r)} ${r.turns}t — ${brief(r.task)}`).join("\n")
+          : "subagents: none in this session",
+        "info",
+      );
+    },
+  });
+}

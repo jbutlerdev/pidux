@@ -155,6 +155,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))
 	mux.Handle("GET /api/sessions/{id}/components", s.auth(s.handleComponents))
 	mux.Handle("POST /api/sessions/{id}/component_action", s.auth(s.handleComponentAction))
+	mux.Handle("POST /api/sessions/{id}/component", s.auth(s.handleComponentPublish))
+	mux.Handle("POST /api/sessions/{id}/component_remove", s.auth(s.handleComponentRemove))
 	mux.Handle("GET /api/sessions/{id}/goals", s.auth(s.handleGoals))
 	mux.Handle("POST /api/sessions/{id}/goals", s.auth(s.handleGoalAdd))
 	mux.Handle("POST /api/sessions/{id}/goals/toggle", s.auth(s.handleGoalToggle))
@@ -1448,14 +1450,12 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 		case "component":
 			// extension (or daemon subsystem) publishes/replaces a UI tree.
 			if m.SessionID != "" && m.ID != "" && len(m.Tree) > 0 {
-				if c, err := s.comps.Set(m.SessionID, m.ID, m.Title, m.Tree); err == nil {
-					s.hub.Broadcast(hub.NewEvent("component", m.SessionID, c))
-				}
+				s.publishComponent(m.SessionID, m.ID, m.Title, m.Tree)
 			}
 
 		case "component_remove":
-			if m.SessionID != "" && m.ID != "" && s.comps.Remove(m.SessionID, m.ID) {
-				s.hub.Broadcast(hub.NewEvent("component_remove", m.SessionID, map[string]string{"id": m.ID}))
+			if m.SessionID != "" && m.ID != "" {
+				s.removeComponent(m.SessionID, m.ID)
 			}
 
 		case "notify":

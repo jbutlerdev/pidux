@@ -31,7 +31,7 @@ Two kinds of sessions, unified in one database and one realtime stream:
   child process, drives it through the JSONL RPC pipe (prompts, abort, state)
   and gets token-level `delta` events.
 * **attached** — any interactive `pi` you open in a terminal. A small pi
-  extension (`extension/pidux.ts`) registers the session with the daemon,
+  extension (`pidux-extensions/pidux.ts`) registers the session with the daemon,
   forwards lifecycle events, and injects remote prompts with
   `pi.sendUserMessage()` so they appear in your TUI **immediately**.
 
@@ -44,9 +44,9 @@ including full history from before pidux existed, imported at first startup.
 | Path | What |
 |------|------|
 | `daemon/` | Go daemon (`piduxd`) — API, WS hub, tailer, RPC host manager, embedded webui |
-| `extension/pidux.ts` | pi extension for attached sessions |
+| `pidux-extensions/` | the pi extensions pidux owns (`pidux.ts` attaches sessions, `subagent.ts` runs background specialists, `timestamps.ts`); `scripts/install.sh` symlinks each one into `~/.pi/agent/extensions/` |
 | `systemd/` | user + system service units |
-| `scripts/install.sh` | installs binary, extension, and user service (from a source checkout) |
+| `scripts/install.sh` | installs binary, extensions (as symlinks), and user service (from a source checkout) |
 | `android/` | Kotlin / Jetpack Compose client (chat-app UX) |
 | `.github/workflows/` | CI (`ci.yml`) and release pipeline (`release.yml`) |
 
@@ -71,7 +71,7 @@ ships **two artifacts**:
 
 * `piduxd-<version>.tar.gz` — the daemon: `bin/piduxd-linux-amd64`,
   `bin/piduxd-linux-arm64`, the systemd units (`systemd/`), and the pi
-  extension (`extension/pidux.ts`).
+  extensions (`pidux-extensions/`).
 * `pidux-android-<version>.apk` — the Android app; sideload it on your phone
   (Settings → allow install from unknown sources).
 
@@ -79,7 +79,7 @@ ships **two artifacts**:
 tar xzf piduxd-<version>.tar.gz && cd piduxd-<version>
 mkdir -p ~/.local/bin ~/.pi/agent/extensions ~/.config/systemd/user
 install -m 0755 bin/piduxd-$(uname -m | sed 's/x86_64/linux-amd64/;s/aarch64/linux-arm64/') ~/.local/bin/piduxd
-install -m 0644 extension/pidux.ts ~/.pi/agent/extensions/pidux.ts
+install -m 0644 pidux-extensions/*.ts ~/.pi/agent/extensions/
 install -m 0644 systemd/piduxd.service ~/.config/systemd/user/piduxd.service
 systemctl --user daemon-reload && systemctl --user enable --now piduxd
 
@@ -165,10 +165,12 @@ token (nothing reaches the tunnel without it), and `piduxd` validates its
 bearer token on every route. Either secret alone is useless.
 
 
-The extension is installed to `~/.pi/agent/extensions/pidux.ts` and activates
-only in interactive TUI sessions. It finds the daemon via `PIDUX_URL` /
-`PIDUX_TOKEN` (defaults: `http://127.0.0.1:8790`, token from the config file).
-Use `/pidux` inside pi to check or refresh the connection.
+The extensions live in `pidux-extensions/` and are symlinked into
+`~/.pi/agent/extensions/` (by `scripts/install.sh`, or copied from the release
+tarball). `pidux.ts` activates only in interactive TUI sessions: it finds the
+daemon via `PIDUX_URL` / `PIDUX_TOKEN` (defaults: `http://127.0.0.1:8790`,
+token from the config file) and `/pidux` inside pi checks or refreshes the
+connection. `subagent.ts` works in attached **and** hosted sessions.
 
 Any pi you start in a terminal then shows up in the webui/Android list
 automatically; prompts you send remotely appear in your TUI as if you typed
@@ -182,6 +184,12 @@ them.
 * **Android** — same experience in a native chat-app UX (see below).
 * **Your own scripts** — everything the UI does is a plain REST call or a
   WebSocket subscription (see [API](#api)).
+* **Background subagents** — ask the agent to "have the scout find every call
+  site of X" and it dispatches `pidux_subagent`, keeps talking to you, and gets
+  the report back as a user message when the subagent finishes. The chat shows
+  one live card (`Subagents`) with each run's status, elapsed time and current
+  tool; `/subagents` lists them from the terminal. See
+  [`pidux-extensions/subagent.ts`](pidux-extensions/subagent.ts).
 
 ```bash
 # example: spawn an agent and watch it

@@ -1,0 +1,194 @@
+// Unit checks for the pure half of subagent.ts — the event folding, the card
+// tree the pidux app renders, and the report text the main agent is woken
+// with. Run from pidux-extensions/:
+//   node --experimental-strip-types --test
+// (node_modules/typebox and node_modules/@earendil-works/pi-coding-agent are
+// symlinks into the pi install so this file resolves outside pi.)
+
+import test from "node:test";
+import assert from "node:assert";
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { applyEvent, cardTree, feedLine, looksLikeSubagentChild, reportText, subagentEnv } from "./subagent.ts";
+
+function run(over: Record<string, unknown> = {}) {
+  return {
+    id: "sa_1",
+    agent: "scout",
+    task: "find every place the session store writes to disk",
+    cwd: "/tmp",
+    status: "running",
+    started: 1_700_000_000_000,
+    turns: 0,
+    input: 0,
+    output: 0,
+    cost: 0,
+    ...over,
+  } as any;
+}
+
+const assistant = (text: string, extra: Record<string, unknown> = {}) => ({
+  type: "message_end",
+  message: {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    usage: { input: 1200, output: 300, cost: { total: 0.0125 } },
+    stopReason: "stop",
+    ...extra,
+  },
+});
+
+test("applyEvent folds usage, turns, model and the final answer", () => {
+  const r = run();
+  applyEvent(r, assistant("auth lives in src/auth.ts"));
+  assert.equal(r.turns, 1);
+  assert.equal(r.input, 1200);
+  assert.equal(r.output, 300);
+  assert.equal(r.cost, 0.0125);
+  assert.equal(r.provider, "anthropic");
+  assert.equal(r.model, "claude-sonnet-4-5");
+  assert.equal(r.answer, "auth lives in src/auth.ts");
+});
+
+test("applyEvent keeps the last non-empty assistant text and ignores empty ones", () => {
+  const r = run();
+  applyEvent(r, assistant("first draft"));
+  applyEvent(r, assistant("   "));
+  assert.equal(r.answer, "first draft");
+});
+
+test("applyEvent tracks live activity from tool calls", () => {
+  const r = run();
+  applyEvent(r, { type: "message_update", assistantMessageEvent: { type: "toolcall_start", toolName: "grep" } });
+  assert.equal(r.last, "grep");
+  applyEvent(r, {
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "toolCall", name: "read", arguments: {} }] },
+  });
+  assert.equal(r.last, "read");
+  applyEvent(r, { type: "message_end", message: { role: "toolResult", content: [] } });
+  assert.equal(r.last, "result");
+});
+
+test("applyEvent surfaces a model error and ignores junk", () => {
+  const r = run();
+  applyEvent(r, assistant("", { stopReason: "error", errorMessage: "429 rate limited" }));
+  assert.match(r.error, /rate limited/);
+  const turns = r.turns; // the errored turn still counts
+  applyEvent(r, null);
+  applyEvent(r, "not an object");
+  applyEvent(r, { type: "session", id: "x" });
+  assert.equal(r.turns, turns);
+});
+
+test("feedLine parses whole lines only and swallows partial or bad JSON", () => {
+  const r = run();
+  assert.equal(feedLine(r, ""), false);
+  assert.equal(feedLine(r, "{not json"), false);
+  assert.equal(feedLine(r, JSON.stringify(assistant("done"))), true);
+  assert.equal(r.answer, "done");
+});
+
+test("cardTree gives every row a plain-text fallback the app can degrade to", () => {
+  const tree = cardTree([run(), run({ id: "sa_2", agent: "reviewer", status: "done", ended: 1_700_000_061_000, turns: 3 })]);
+  assert.equal(tree.type, "thread");
+  assert.equal(tree.children.length, 2);
+  assert.ok(tree.text.length > 0, "thread needs a text fallback");
+  for (const row of tree.children) {
+    assert.equal(row.type, "row");
+    assert.ok(row.text.includes("scout") || row.text.includes("reviewer"));
+    const chip = row.children.find((c: any) => c.type === "status-chip");
+    assert.ok(["ok", "error", "warn", "info"].includes(chip.tone), "chip tone must be a known tone");
+  }
+  // elapsed renders human-readable, not raw ms
+  assert.match(tree.children[1].text, /1m01s/);
+});
+
+test("a huge subagent answer is capped before it can flood the parent session", () => {
+  const r = run();
+  applyEvent(r, assistant("x".repeat(50_000)));
+  assert.ok((r.answer || "").length < 9000, `answer not capped: ${r.answer?.length}`);
+  assert.match(r.answer, /truncated/);
+  assert.ok(reportText(r).length < 12_000, "the wake-up message must stay bounded");
+});
+
+test("the report gives the parent only the response — never the task it sent", () => {
+  const r = run({ status: "done", ended: 1_700_000_042_000, turns: 4 });
+  applyEvent(r, assistant("Found 3 write paths: a, b, c."));
+  const msg = reportText(r);
+  // attributable to the run the parent itself created
+  assert.ok(msg.startsWith("[pidux subagent sa_1 \u00b7 scout \u00b7 done]"), msg.slice(0, 60));
+  assert.match(msg, /Found 3 write paths/);
+  // context control: the parent wrote the task, it does not get it back
+  assert.ok(!msg.includes("find every place the session store"), "task must not be echoed");
+  // usage belongs in session totals (appendUsage), not in the model's context
+  assert.ok(!msg.includes("$0.00") && !msg.includes("turns"), "no usage stats in context");
+  assert.ok(msg.length < 200, "no instruction padding around the answer");
+});
+
+test("the reaper only kills processes that really are our subagent children", () => {
+  assert.ok(looksLikeSubagentChild("/usr/local/bin/pi\0--mode\0json\0-p\0--no-session\0Task: x\0"));
+  assert.ok(!looksLikeSubagentChild("/usr/bin/node\0server.js\0"), "unrelated process");
+  assert.ok(!looksLikeSubagentChild("pi\0--mode\0rpc\0--session-id\0abc\0"), "someone else's live session");
+  assert.ok(!looksLikeSubagentChild(""), "empty cmdline");
+});
+
+test("a fresh extension instance reaps children the previous instance owned", async () => {
+  // Stand in for a child pi process: argv must look like one to the reaper.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pidux-reap-"));
+  const fakePi = path.join(dir, "pi.js");
+  fs.writeFileSync(fakePi, "setInterval(() => {}, 60000);\n");
+  const kid = spawn(process.execPath, [fakePi, "--mode", "json", "--no-session"], { stdio: "ignore" });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(kid.exitCode, null, "the fake child should still be running");
+
+  const pidFile = path.join(os.tmpdir(), `pidux-subagent-${process.pid}.json`);
+  fs.writeFileSync(pidFile, JSON.stringify([kid.pid]));
+
+  // Loading the extension is what /reload and a restart do; it must clean up
+  // after the instance it replaces instead of leaving a child burning tokens.
+  const mod = await import("./subagent.ts");
+  (mod as any).default({ on: () => {}, registerTool: () => {}, registerCommand: () => {} } as any);
+
+  await new Promise((r) => setTimeout(r, 600));
+  assert.notEqual(kid.exitCode ?? kid.signalCode, null, "orphaned subagent was not reaped");
+  assert.ok(!fs.existsSync(pidFile), "ownership file should be cleared after the reap");
+});
+
+test("the subagent child gets no trace of the parent session identity", () => {
+  const env = subagentEnv({
+    PATH: "/usr/bin",
+    HOME: "/root",
+    ANTHROPIC_API_KEY: "secret-stays",
+    PI_SESSION_ID: "parent-session",
+    PI_SESSION_FILE: "/root/.pi/agent/sessions/--repo--/parent.jsonl",
+    PI_PROVIDER: "anthropic",
+    PI_MODEL: "claude-sonnet-4-5",
+    PI_REASONING_LEVEL: "high",
+    PIDUX_HOSTED: "1",
+    PIDUX_URL: "http://127.0.0.1:8790",
+    PIDUX_TOKEN: "da-daemon-token",
+  });
+  for (const k of [
+    "PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL",
+    "PI_REASONING_LEVEL", "PIDUX_HOSTED", "PIDUX_URL", "PIDUX_TOKEN",
+  ])
+    assert.ok(!(k in env), `${k} leaked into the subagent's environment`);
+  // it still has to be able to run: find pi, read its config, authenticate
+  assert.equal(env.PATH, "/usr/bin");
+  assert.equal(env.HOME, "/root");
+  assert.equal(env.ANTHROPIC_API_KEY, "secret-stays");
+});
+
+test("reportText reports failure instead of an empty answer", () => {
+  const r = run({ status: "failed", ended: 1_700_000_010_000, error: "subagent exited with code 1" });
+  const msg = reportText(r);
+  assert.match(msg, /failed/);
+  assert.match(msg, /subagent exited with code 1/);
+  // the reason must come before the placeholder, not replace it
+  assert.ok(msg.indexOf("subagent exited with code 1") < msg.indexOf("(no output)"));
+});

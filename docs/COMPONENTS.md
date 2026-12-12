@@ -87,6 +87,10 @@ extension WS token — same trust level as `notify`/`setStatus`.
   list promised by backlog item 3.
 - **Goal checklist** (extension): `/goal` publishes a `checkbox-list` of
   session goals with progress — the reference extension-owned component.
+- **`subagent`** (extension, `pidux-extensions/subagent.ts`): a `thread` with
+  one row per background subagent — status chip, task, elapsed time, turn
+  count and the tool it is on right now. Republished as the child streams and
+  once more when it exits; removed when there is nothing left to show.
 
 ## Wire examples
 
