@@ -52,7 +52,7 @@ class PiduxService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, PiduxApp.CHANNEL_SERVICE)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_launcher_small)
             .setContentTitle("pidux")
             .setContentText("Connected to pi sessions")
             .setOngoing(true)
@@ -148,7 +148,7 @@ class PiduxService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif = NotificationCompat.Builder(this, channel)
-            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setSmallIcon(R.drawable.ic_launcher_small)
             .setContentTitle(title)
             .setContentText(body.replace('\n', ' ').take(120))
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
