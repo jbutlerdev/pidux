@@ -45,6 +45,12 @@ function readToken(): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
+  // A pidux_subagent child loads extensions on purpose (it needs the lab's
+  // skills), which means this file loads inside it too. Nothing here may run
+  // there: connecting to the daemon is exactly how a session becomes a chat in
+  // the app, and a subagent has no business owning goals, cron or components.
+  if (process.env.PIDUX_SUBAGENT_CHILD) return;
+
   // Shared turn-state for both modes: pi cannot reload while the agent is
   // running (docs, ctx.reload), so /reload fails fast with a clear hint
   // instead of silently no-opping. agent_settled (not agent_end) is the

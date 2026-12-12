@@ -11,7 +11,8 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { applyEvent, cardTree, feedLine, looksLikeSubagentChild, reportText, subagentEnv } from "./subagent.ts";
+import subagentDefault, { AGENTS, applyEvent, cardTree, childArgs, feedLine, looksLikeSubagentChild, reportText, subagentEnv } from "./subagent.ts";
+import piduxDefault from "./pidux.ts";
 
 function run(over: Record<string, unknown> = {}) {
   return {
@@ -191,4 +192,46 @@ test("reportText reports failure instead of an empty answer", () => {
   assert.match(msg, /subagent exited with code 1/);
   // the reason must come before the placeholder, not replace it
   assert.ok(msg.indexOf("subagent exited with code 1") < msg.indexOf("(no output)"));
+});
+
+// ── what a subagent is allowed to be ─────────────────────────────────────
+// The complaint that produced these: a scout with no bash and no write is
+// useless, and a child that cannot write a handoff file cannot pass back
+// anything bigger than its reply. The only thing that may be taken away is
+// the session file (that is what would make it show up as a chat).
+
+test("a subagent gets pi's full toolset; the only restriction is --no-session", () => {
+  const argv = childArgs(
+    { about: "x", prompt: "SYSTEM PROMPT", thinking: "off", replace: true },
+    "Task: go look",
+    "anthropic/claude-opus-5",
+  );
+  for (const banned of [
+    "--tools", "--no-tools", "--no-builtin-tools", "--exclude",
+    "--no-extensions", "--no-skills", "--no-context-files",
+  ])
+    assert.ok(!argv.includes(banned), `child must not be limited by ${banned}`);
+  assert.deepStrictEqual(argv.slice(0, 4), ["--mode", "json", "-p", "--no-session"]);
+  assert.ok(argv.includes("--system-prompt") && argv.includes("SYSTEM PROMPT"));
+  assert.ok(argv.includes("Task: go look"));
+  const i = argv.indexOf("--provider");
+  assert.deepStrictEqual(argv.slice(i, i + 4), ["--provider", "anthropic", "--model", "claude-opus-5"]);
+  // and no agent definition sneaks a limit back in
+  for (const [name, def] of Object.entries(AGENTS))
+    assert.ok(!("tools" in def) && !("toolList" in def), `${name} carries a tool list`);
+});
+
+test("a child is marked, and a marked child registers nothing with anything", () => {
+  const env = subagentEnv({ PATH: "/usr/bin", PIDUX_TOKEN: "t", PI_SESSION_FILE: "/x.jsonl" });
+  assert.equal(env.PIDUX_SUBAGENT_CHILD, "1", "children must be marked for their own extensions");
+  const touched: string[] = [];
+  const stub: any = new Proxy({}, { get: () => (...a: any[]) => { touched.push("call"); } });
+  process.env.PIDUX_SUBAGENT_CHILD = "1";
+  try {
+    piduxDefault(stub); // must not connect to the daemon: that is how a chat is born
+    subagentDefault(stub); // must not offer pidux_subagent: no grandchildren
+  } finally {
+    delete process.env.PIDUX_SUBAGENT_CHILD;
+  }
+  assert.deepStrictEqual(touched, [], "a subagent's extensions touched the pi API: " + touched.length);
 });

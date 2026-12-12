@@ -10,9 +10,13 @@
 // `pi --mode json -p --no-session`, so it never writes a session file and
 // therefore can never appear as its own chat in the pidux app (the daemon
 // builds the session list from extension registrations and jsonl files — a
-// --no-session child is invisible to both). It also inherits none of this
-// process's extensions (`--no-extensions`), so a subagent cannot spawn
-// subagents.
+// --no-session child is invisible to both). Children load extensions, skills
+// and AGENTS.md like any other pi session — they need bash, write, the lab's
+// search/scrape skills, and files are how a child hands back more context
+// than a reply can carry — so recursion is stopped instead by the
+// PIDUX_SUBAGENT_CHILD marker set on the child's environment (see the early
+// return in the extension entry), and it inherits none of this process's
+// session identity:
 //
 // The user sees it in the app as one live card (docs/COMPONENTS.md, id
 // "subagent"): one row per subagent with status chip, task, elapsed time,
@@ -38,34 +42,32 @@ const MAX_OUTPUT = 8000; // chars of subagent output handed back to the model
 const UPDATE_MS = 1500; // card repaint throttle
 const TIMEOUT_MS = Number(process.env.PIDUX_SUBAGENT_TIMEOUT_MS || 900000);
 
-interface AgentDef {
+export interface AgentDef {
   /** One line for the model and the card. */
   about: string;
-  /** --tools: the child's whole tool selection. */
-  tools: string[];
   /** "provider/modelId"; omit to inherit the dispatching session's model. */
   model?: string;
   thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   prompt: string;
   /** Replace pi's system prompt (lean) instead of appending to it. */
   replace?: boolean;
-  /** Keep AGENTS.md / CLAUDE.md in the child (on when it needs repo conventions). */
-  contextFiles?: boolean;
 }
 
-// Specialised, read-only-by-construction specialists. Keeping their tools to
-// inspection means a subagent cannot touch the repo while the main agent is
-// editing it.
-const AGENTS: Record<string, AgentDef> = {
+// Specialists differ only by prompt. Every child gets pi's full toolset —
+// read, bash, write, edit, skills, repo context files; nothing here limits
+// what a child may call. The prompts say what a child is *for*, not what it
+// is allowed to touch.
+export const AGENTS: Record<string, AgentDef> = {
   scout: {
-    about: "fast read-only recon: finds code, files and call sites, reports compressed context",
-    tools: ["read", "grep", "find", "ls"],
+    about: "fast recon: finds code, files and call sites, reports compressed context",
     thinking: "off",
     replace: true,
     prompt:
       "You are a recon subagent working for another agent. You were dispatched to answer one " +
-      "question about a codebase. You are read-only: never propose refactors, never write files, " +
-      "do not run commands.\n\n" +
+      "question about a codebase. You have pi's full toolset (read, bash, write, edit, skills), " +
+      "but you are recon, not a fixer: do not refactor or edit the repo. Run whatever commands " +
+      "answer the question, and if you must hand back more than your reply can carry, write the " +
+      "bulk to a scratch file under /tmp and cite its path.\n\n" +
       "Report compressed findings, not prose:\n" +
       "- lead with the direct answer in 1-3 lines\n" +
       "- then the evidence: `path/to/file.ts:120` — what is there and why it matters\n" +
@@ -73,13 +75,38 @@ const AGENTS: Record<string, AgentDef> = {
       "- say what you did NOT check, in one line\n" +
       "No preamble, no summary of the question, no code blocks longer than 10 lines.",
   },
+  researcher: {
+    // Deep-research worker (see the `deep-research` skill). Skills load in
+    // children, so it can lean on that text; the `search`/`scrape` CLIs and
+    // `write` are in every child's toolset anyway.
+    about: "deep research on one question: web search + scrape, writes a markdown artifact, reports its path",
+    prompt:
+      "You are a research subagent. You were dispatched for ONE question, in parallel with " +
+      "siblings covering other angles: nobody else covers yours, you cannot ask your caller " +
+      "anything, and you have no memory of the conversation that spawned you. Write the one " +
+      "artifact file named in your task; leave the repo alone.\n\n" +
+      "Method: `search --no-color -f json \"<query>\" | jq -r '.results[] | \"\\(.title) — \\(.url)\"'` " +
+      "finds sources (lab SearXNG CLI); `scrape <url>` (headless Chromium, renders JS) reads the " +
+      "promising ones — add `--json` for product/JSON-LD pages, `--max 8000` to cap text. Do not " +
+      "curl bot-protected sites. Rewrite queries from several angles; open primary sources " +
+      "(docs, papers, vendor specs, filings) over aggregators, and record each source's URL and " +
+      "publication date. 10-30 searches and 5-15 scrapes is a normal run. If the tooling fails " +
+      "or a source contradicts another, say so in the artifact instead of papering over it.\n\n" +
+      "Deliverable — the whole point: `write` your findings to the artifact path in your task as " +
+      "markdown (aim under 400 lines: dense, not padded), then reply with ONLY:\n" +
+      "- `ARTIFACT: <absolute path>` as the first line\n" +
+      "- 5-10 bullets answering the question, each ending with its source URL\n" +
+      "- `GAPS:` what you could not establish, and `CONFIDENCE: high|medium|low`\n" +
+      "Your reply is capped at ~8000 chars and your caller sees ONLY that reply — anything not " +
+      "written to the artifact file is lost. Put the substance in the file: exact numbers, quotes, " +
+      "comparison tables, the full annotated source list.",
+  },
   reviewer: {
     about: "code review of a diff or files: correctness, safety, load, missing tests",
-    tools: ["read", "grep", "find", "ls", "bash"],
-    contextFiles: true,
     prompt:
-      "You are a code-review subagent. Review only; never edit files and never run anything that " +
-      "mutates state (read-only commands such as git diff/log/status are fine).\n\n" +
+      "You are a code-review subagent. Your job is the review, not the fix: leave the working tree " +
+      "unchanged, but run whatever you need to be sure — git diff/log, builds and test suites are " +
+      "encouraged, and you may `write` a report file when the review is too long for one reply.\n\n" +
       "Report findings ranked by severity, each as `path:line — problem — why it breaks`. Cover " +
       "correctness and edge cases, security and trust boundaries, behaviour under real load, and " +
       "missing tests. Say explicitly if a change looks safe, and list what you could not verify.",
@@ -218,6 +245,24 @@ export function reportText(r: Run): string {
 }
 
 /**
+ * The child's argv, exported so the test can assert what a subagent is NOT
+ * given: no `--tools` allowlist, no `--no-extensions`, no `--no-skills`, no
+ * `--no-context-files`. A subagent has pi's whole toolset; the one and only
+ * restriction is `--no-session`, which is what keeps it out of the chat list.
+ */
+export function childArgs(def: AgentDef, taskArg: string, modelSpec = ""): string[] {
+  const args = ["--mode", "json", "-p", "--no-session"];
+  if (modelSpec) {
+    const i = modelSpec.indexOf("/");
+    if (i > 0) args.push("--provider", modelSpec.slice(0, i), "--model", modelSpec.slice(i + 1));
+    else args.push("--model", modelSpec);
+  }
+  if (def.thinking) args.push("--thinking", def.thinking);
+  args.push(def.replace ? "--system-prompt" : "--append-system-prompt", def.prompt, taskArg);
+  return args;
+}
+
+/**
  * Environment for the child process. The conversation is already independent
  * (separate process, `--no-session`), but `process.env` would still hand the
  * child the *parent's* identity: `PI_SESSION_FILE` names the main agent's
@@ -238,6 +283,10 @@ export function subagentEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.Proces
     "PIDUX_TOKEN",
   ])
     delete e[k];
+  // Tells a child's own extensions they are running inside a subagent:
+  // pidux.ts must not register it with the daemon, this file must not hand it
+  // a pidux_subagent tool. Nothing else reads it.
+  e.PIDUX_SUBAGENT_CHILD = "1";
   return e;
 }
 
@@ -267,6 +316,12 @@ export function feedLine(r: Run, line: string): boolean {
 // ── the extension ────────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
+  // Children load extensions (they need the lab's skills), so this file loads
+  // inside them too. There it must do nothing: no pidux_subagent tool (a
+  // child spawning grandchildren would outrun its parent's budget and there
+  // is no caller to report to), no card, no reaper.
+  if (process.env.PIDUX_SUBAGENT_CHILD) return;
+
   const runs = new Map<string, Run>();
   let seq = 0;
   let lastPaint = 0;
@@ -437,14 +492,6 @@ export default function (pi: ExtensionAPI) {
     for (const r of runs.values()) terminate(r);
   });
 
-  function pushModel(args: string[], def: AgentDef, ctx: ExtensionContext) {
-    const spec = def.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
-    if (!spec) return;
-    const i = spec.indexOf("/");
-    if (i > 0) args.push("--provider", spec.slice(0, i), "--model", spec.slice(i + 1));
-    else args.push("--model", spec);
-  }
-
   // Which executable is "pi"? Same shape as hosted.go's piBin and pi's own
   // subagent example: a real script path means run it with this runtime,
   // otherwise trust `pi` on PATH (the pidux daemon puts its own piBin dir
@@ -458,13 +505,8 @@ export default function (pi: ExtensionAPI) {
   }
 
   function start(r: Run, def: AgentDef, ctx: ExtensionContext) {
-    const args = ["--mode", "json", "-p", "--no-session", "--no-extensions", "--no-skills"];
-    pushModel(args, def, ctx);
-    if (def.thinking) args.push("--thinking", def.thinking);
-    args.push("--tools", def.tools.join(","));
-    args.push(def.replace ? "--system-prompt" : "--append-system-prompt", def.prompt);
-    if (!def.contextFiles) args.push("--no-context-files");
-    args.push(`Task: ${r.task}`);
+    const spec = def.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
+    const args = childArgs(def, `Task: ${r.task}`, spec);
 
     const inv = piInvocation(args);
     let proc: ChildProcess;
@@ -519,7 +561,9 @@ export default function (pi: ExtensionAPI) {
     description:
       "Dispatch a specialised subagent in the BACKGROUND and return immediately. It runs as its " +
       "own pi process (no session file, no chat) while you keep working; when it finishes, its " +
-      "report arrives as a new user message that wakes you up. Never wait for, poll, or re-run " +
+      "report arrives as a new user message that wakes you up. It has pi's full toolset — bash, " +
+      "write, edit, skills — so for context too large for a reply, name a file in the task for it " +
+      "to write and cite. Never wait for, poll, or re-run " +
       "the tool to check on it. Use it when the work would flood your context or take minutes. " +
       "Agents: " +
       Object.entries(AGENTS)
