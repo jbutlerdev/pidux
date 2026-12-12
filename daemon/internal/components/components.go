@@ -94,18 +94,33 @@ type CompError struct{ m string }
 
 func (e *CompError) Error() string { return e.m }
 
+// ErrDismissed comes back from Set when the user closed that exact card: the
+// tree being published is identical to the one they dismissed, so there is
+// nothing new to show. Callers treat it as a silent no-op.
+var ErrDismissed = &CompError{"dismissed by the user"}
+
 // Store holds the latest component tree per (session, id). It is the daemon's
 // cache; the source of truth is whatever published it (extension or daemon
 // subsystem), but clients read this to render on open.
 type Store struct {
 	mu     sync.Mutex
 	bySess map[string]map[string]*Component
+	// dismissed remembers, per (session, id), the tree that was showing when
+	// the user closed the card. shortcut: entries are a few hundred bytes and
+	// go away with the session; upgrade by expiring them if dismissed cards
+	// ever accumulate on long-lived installs.
+	dismissed map[string]map[string]string
 }
 
-func NewStore() *Store { return &Store{bySess: map[string]map[string]*Component{}} }
+func NewStore() *Store {
+	return &Store{bySess: map[string]map[string]*Component{}, dismissed: map[string]map[string]string{}}
+}
 
 // Set installs/replaces a component and returns the stored copy (with a fresh
-// updated_at). The caller supplies id + tree; title is optional.
+// updated_at). The caller supplies id + tree; title is optional. A publish of
+// the exact tree the user dismissed is dropped with ErrDismissed — that is
+// what keeps a closed card closed across reconnects and repaints, while any
+// change to it (a new subagent run, a cron edit) earns its way back.
 func (s *Store) Set(sessionID, id, title string, tree json.RawMessage) (*Component, error) {
 	compact, err := Validate(tree)
 	if err != nil {
@@ -114,6 +129,14 @@ func (s *Store) Set(sessionID, id, title string, tree json.RawMessage) (*Compone
 	c := &Component{ID: id, Title: title, Tree: compact, UpdatedAt: nowStamp()}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if m := s.dismissed[sessionID]; m != nil {
+		if was, ok := m[id]; ok {
+			if was == string(compact) {
+				return nil, ErrDismissed
+			}
+			delete(m, id) // different content: show it again
+		}
+	}
 	m := s.bySess[sessionID]
 	if m == nil {
 		m = map[string]*Component{}
@@ -121,6 +144,28 @@ func (s *Store) Set(sessionID, id, title string, tree json.RawMessage) (*Compone
 	}
 	m[id] = c
 	return c, nil
+}
+
+// Dismiss hides a component at the user's request (the app's ✕) and remembers
+// the tree that was showing, so a republish of the same thing stays dropped.
+// It returns false when there was nothing to hide.
+func (s *Store) Dismiss(sessionID, id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.bySess[sessionID]
+	c, ok := m[id]
+	if !ok {
+		return false
+	}
+	if s.dismissed[sessionID] == nil {
+		s.dismissed[sessionID] = map[string]string{}
+	}
+	s.dismissed[sessionID][id] = string(c.Tree)
+	delete(m, id)
+	if len(m) == 0 {
+		delete(s.bySess, sessionID)
+	}
+	return true
 }
 
 func (s *Store) Remove(sessionID, id string) bool {
@@ -160,9 +205,11 @@ func (s *Store) List(sessionID string) []*Component {
 	return out
 }
 
-// DropSession clears all components for a session (called on delete).
+// DropSession clears all components for a session (called on delete),
+// including any memory of what the user had dismissed.
 func (s *Store) DropSession(sessionID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.bySess, sessionID)
+	delete(s.dismissed, sessionID)
 }

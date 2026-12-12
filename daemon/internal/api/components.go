@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jbutlerdev/pidux/daemon/internal/components"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 )
 
@@ -108,6 +109,9 @@ func (s *Server) publishComponent(sessionID, id, title string, tree json.RawMess
 		return errors.New("component id prefix \"pidux:\" is reserved for daemon cards")
 	}
 	c, err := s.comps.Set(sessionID, id, title, tree)
+	if errors.Is(err, components.ErrDismissed) {
+		return nil // the user closed this card and nothing about it has changed
+	}
 	if err != nil {
 		return err
 	}
@@ -144,6 +148,22 @@ func (s *Server) handleComponentAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ID == "" || req.Action == "" {
 		writeErr(w, 400, "id and action are required")
+		return
+	}
+	// The app's ✕. Handled by the daemon rather than by the component's owner
+	// because a hosted pi child has no extension WS to ask, and this way it
+	// works for daemon-rendered cards too. Store.Dismiss remembers the tree
+	// that was showing, so a repaint or reconnect of the same content does not
+	// resurrect a card the user closed; changed content shows up again.
+	if req.Action == "dismiss" {
+		if s.comps.Dismiss(id, req.ID) {
+			s.hub.Broadcast(hub.NewEvent("component_remove", id, map[string]string{"id": req.ID}))
+		}
+		// Best effort: an attached extension may want to drop its own state.
+		_ = s.hub.SendToExt(id, map[string]any{
+			"type": "component_action", "component_id": req.ID, "action": "dismiss", "value": req.Value,
+		})
+		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
 	if strings.HasPrefix(req.ID, "pidux:") {

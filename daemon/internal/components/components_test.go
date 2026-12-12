@@ -2,6 +2,7 @@ package components
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -85,5 +86,40 @@ func TestTextFallback(t *testing.T) {
 	c3, _ := s.Set("s", "pidux:foo", "", json.RawMessage(`{"type":"list","items":[]}`))
 	if TextFallback(c3) != "foo" {
 		t.Fatalf("want id-derived, got %q", TextFallback(c3))
+	}
+}
+
+func TestDismissKeepsClosedCardClosed(t *testing.T) {
+	s := NewStore()
+	tree := json.RawMessage(`{"type":"thread","title":"Subagents · recent (1)","text":"scout: done"}`)
+	if _, err := s.Set("s1", "subagent", "Subagents", tree); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Dismiss("s1", "subagent") {
+		t.Fatal("Dismiss reported nothing to dismiss")
+	}
+	if got := s.List("s1"); len(got) != 0 {
+		t.Fatalf("dismissed card still listed: %+v", got)
+	}
+	if _, err := s.Set("s1", "subagent", "Subagents", tree); !errors.Is(err, ErrDismissed) {
+		t.Fatalf("identical republish: got %v, want ErrDismissed", err)
+	}
+	if got := s.List("s1"); len(got) != 0 {
+		t.Fatalf("dismissed card came back: %+v", got)
+	}
+	changed := json.RawMessage(`{"type":"thread","title":"Subagents (2)","text":"scout: running"}`)
+	if c, err := s.Set("s1", "subagent", "Subagents", changed); err != nil || c == nil {
+		t.Fatalf("changed republish: c=%v err=%v", c, err)
+	}
+	if got := s.List("s1"); len(got) != 1 {
+		t.Fatalf("changed card not listed: %+v", got)
+	}
+	if s.Dismiss("s1", "nope") {
+		t.Fatal("Dismiss reported a card that does not exist")
+	}
+	// deleting the session forgets what was closed, too
+	s.DropSession("s1")
+	if _, err := s.Set("s1", "subagent", "Subagents", changed); err != nil {
+		t.Fatalf("after DropSession: %v", err)
 	}
 }
