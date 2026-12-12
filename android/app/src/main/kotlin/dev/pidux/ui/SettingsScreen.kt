@@ -25,6 +25,8 @@ import dev.pidux.KEY_CHANNEL
 import dev.pidux.KEY_DAEMON_CHANNEL
 import dev.pidux.KEY_MD
 import dev.pidux.KEY_NOTIF_DONE
+import dev.pidux.KEY_QA_CALL
+import dev.pidux.KEY_QA_PROMPT
 import dev.pidux.KEY_NOTIF_INPUT
 import dev.pidux.KEY_NOTIF_ERROR
 import dev.pidux.KEY_URG_DONE
@@ -227,6 +229,102 @@ fun SettingsScreen(
                     Icon(Icons.Filled.Add, null)
                     Spacer(Modifier.width(6.dp))
                     Text("Add server")
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+
+            // ---------------- quick access ----------------
+            // The lock-screen notification actions, launcher long-press
+            // shortcuts and Assistant entry points all route through these
+            // two targets (MainActivity consumes them).
+            Text("Quick access", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Where “New prompt” and “Voice call” land from the lock screen, " +
+                    "launcher shortcuts and Assistant.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            var qaMenu by remember { mutableStateOf<String?>(null) }
+            val qaSessions = PiduxRepo.sessions.value
+            fun sessName(sid: String) = qaSessions.firstOrNull { it.id == sid }
+                ?.let { "${it.name ?: it.id.take(8)} · ${configs.firstOrNull { c -> c.id == it.serverId }?.shortName ?: "?"}" }
+                ?: sid.take(12)
+            fun promptLabel(v: String) = when {
+                v == "new" -> "New session"
+                v.contains("::") -> sessName(v.substringAfterLast("::"))
+                else -> "Most recent chat"
+            }
+            fun callLabel(v: String) = when {
+                v.contains("::") -> "Call into · " + sessName(v.substringAfterLast("::"))
+                v == "auto" || v.isBlank() -> "Last used server"
+                else -> "Quick call · " + (configs.firstOrNull { c -> c.id == v }?.shortName ?: v)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { qaMenu = "prompt" }, modifier = Modifier.weight(1f)) {
+                    Text("New prompt → ${promptLabel(PiduxRepo.qaPrompt)}",
+                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+                OutlinedButton(onClick = { qaMenu = "call" }, modifier = Modifier.weight(1f)) {
+                    Text("Voice call → ${callLabel(PiduxRepo.qaCall)}",
+                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                }
+            }
+            androidx.compose.material3.DropdownMenu(
+                expanded = qaMenu != null, onDismissRequest = { qaMenu = null }) {
+                val isPrompt = qaMenu == "prompt"
+                if (isPrompt) {
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text("New session (no existing chat)") },
+                        onClick = {
+                            PiduxRepo.qaPrompt = "new"
+                            scope.launch { context.dataStore.edit { it[KEY_QA_PROMPT] = "new" } }
+                            qaMenu = null
+                        })
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text("Most recent chat") },
+                        onClick = {
+                            PiduxRepo.qaPrompt = "recent"
+                            scope.launch { context.dataStore.edit { it[KEY_QA_PROMPT] = "recent" } }
+                            qaMenu = null
+                        })
+                } else {
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text("Last used server (auto)") },
+                        onClick = {
+                            PiduxRepo.qaCall = "auto"
+                            scope.launch { context.dataStore.edit { it[KEY_QA_CALL] = "auto" } }
+                            qaMenu = null
+                        })
+                    configs.filter { it.enabled }.forEach { c ->
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text("Quick call · ${c.shortName}") },
+                            onClick = {
+                                PiduxRepo.qaCall = c.id
+                                scope.launch { context.dataStore.edit { it[KEY_QA_CALL] = c.id } }
+                                qaMenu = null
+                            })
+                    }
+                }
+                HorizontalDivider()
+                qaSessions.forEach { s ->
+                    val short = configs.firstOrNull { c -> c.id == s.serverId }?.shortName ?: "?"
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text("${s.name ?: s.id.take(8)} · $short") },
+                        onClick = {
+                            val v = "${s.serverId}::${s.id}"
+                            if (isPrompt) {
+                                PiduxRepo.qaPrompt = v
+                                scope.launch { context.dataStore.edit { it[KEY_QA_PROMPT] = v } }
+                            } else {
+                                PiduxRepo.qaCall = v
+                                scope.launch { context.dataStore.edit { it[KEY_QA_CALL] = v } }
+                            }
+                            qaMenu = null
+                        })
                 }
             }
 
