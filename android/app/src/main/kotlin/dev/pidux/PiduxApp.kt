@@ -74,17 +74,25 @@ class PiduxApp : Application() {
             }
         )
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_SERVICE, "pidux connection", NotificationManager.IMPORTANCE_MIN).apply {
-                description = "Keeps the realtime connection alive"
+            // IMPORTANCE_MIN was invisible on the lock screen (min rides the
+            // shade only) — the Voice call / New prompt actions are
+            // lock-screen entry points, so this channel must at least be
+            // LOW. New id because channel settings are frozen after
+            // creation; the old channel is deleted on every start.
+            NotificationChannel(CHANNEL_SERVICE, "pidux connection", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Keeps the realtime connection alive + lock-screen quick access"
+                setLockscreenVisibility(android.app.Notification.VISIBILITY_PUBLIC)
+                setShowBadge(false)
             }
         )
+        nm.deleteNotificationChannel("service") // pre-lockscreen channel
     }
 
     companion object {
         const val CHANNEL_SESSIONS = "sessions"
         const val CHANNEL_URGENT = "urgent"
         const val CHANNEL_QUIET = "quiet"
-        const val CHANNEL_SERVICE = "service"
+        const val CHANNEL_SERVICE = "service_v2"
         const val NOTIF_SERVICE = 1
     }
 }
