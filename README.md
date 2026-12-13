@@ -186,7 +186,9 @@ them.
   WebSocket subscription (see [API](#api)).
 * **Background subagents** — ask the agent to "have the scout find every call
   site of X" and it dispatches `pidux_subagent`, keeps talking to you, and gets
-  the report back as a user message when the subagent finishes. The chat shows
+  the report back as a user message when the subagent finishes. Subagents have
+  the full toolset and can be steered mid-run (`action=steer`), or stopped with
+  what they have found so far (`action=abort`). The chat shows
   one live card (`Subagents`) with each run's status, elapsed time and current
   tool; `/subagents` lists them from the terminal. See
   [`pidux-extensions/subagent.ts`](pidux-extensions/subagent.ts).

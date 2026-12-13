@@ -11,7 +11,19 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import subagentDefault, { AGENTS, applyEvent, cardTree, childArgs, feedLine, looksLikeSubagentChild, reportText, subagentEnv } from "./subagent.ts";
+import subagentDefault, {
+  AGENTS,
+  applyEvent,
+  cardTree,
+  childArgs,
+  feedLine,
+  looksLikeSubagentChild,
+  reportText,
+  rpcLine,
+  runSettled,
+  steerVerdict,
+  subagentEnv,
+} from "./subagent.ts";
 import piduxDefault from "./pidux.ts";
 
 function run(over: Record<string, unknown> = {}) {
@@ -29,6 +41,8 @@ function run(over: Record<string, unknown> = {}) {
     ...over,
   } as any;
 }
+
+const childCmdline = (argv: string[]) => [process.execPath, ...argv].join("\0") + "\0";
 
 const assistant = (text: string, extra: Record<string, unknown> = {}) => ({
   type: "message_end",
@@ -132,9 +146,12 @@ test("the report gives the parent only the response — never the task it sent",
 });
 
 test("the reaper only kills processes that really are our subagent children", () => {
-  assert.ok(looksLikeSubagentChild("/usr/local/bin/pi\0--mode\0json\0-p\0--no-session\0Task: x\0"));
+  // the guard has to match what we actually spawn — and reject the lookalikes
+  assert.ok(looksLikeSubagentChild(childCmdline(childArgs({ about: "x", prompt: "P" }))), "our own child");
+  assert.ok(looksLikeSubagentChild(childCmdline(childArgs({ about: "x", prompt: "P", replace: true }))), "replace-prompt child");
   assert.ok(!looksLikeSubagentChild("/usr/bin/node\0server.js\0"), "unrelated process");
-  assert.ok(!looksLikeSubagentChild("pi\0--mode\0rpc\0--session-id\0abc\0"), "someone else's live session");
+  assert.ok(!looksLikeSubagentChild("pi\0--mode\0rpc\0--session\0/home/u/.jsonl\0"), "the daemon's hosted sessions");
+  assert.ok(!looksLikeSubagentChild("pi\0--mode\0rpc\0--no-session\0"), "a hand-run rpc pi (no system prompt of ours)");
   assert.ok(!looksLikeSubagentChild(""), "empty cmdline");
 });
 
@@ -143,7 +160,7 @@ test("a fresh extension instance reaps children the previous instance owned", as
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pidux-reap-"));
   const fakePi = path.join(dir, "pi.js");
   fs.writeFileSync(fakePi, "setInterval(() => {}, 60000);\n");
-  const kid = spawn(process.execPath, [fakePi, "--mode", "json", "--no-session"], { stdio: "ignore" });
+  const kid = spawn(process.execPath, [fakePi, ...childArgs({ about: "x", prompt: "P" })], { stdio: "ignore" });
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(kid.exitCode, null, "the fake child should still be running");
 
@@ -201,19 +218,16 @@ test("reportText reports failure instead of an empty answer", () => {
 // the session file (that is what would make it show up as a chat).
 
 test("a subagent gets pi's full toolset; the only restriction is --no-session", () => {
-  const argv = childArgs(
-    { about: "x", prompt: "SYSTEM PROMPT", thinking: "off", replace: true },
-    "Task: go look",
-    "anthropic/claude-opus-5",
-  );
+  const argv = childArgs({ about: "x", prompt: "SYSTEM PROMPT", thinking: "off", replace: true }, "anthropic/claude-opus-5");
   for (const banned of [
     "--tools", "--no-tools", "--no-builtin-tools", "--exclude",
     "--no-extensions", "--no-skills", "--no-context-files",
+    "-p", // print mode cannot be steered: stdin closes and the run is one-shot
   ])
     assert.ok(!argv.includes(banned), `child must not be limited by ${banned}`);
-  assert.deepStrictEqual(argv.slice(0, 4), ["--mode", "json", "-p", "--no-session"]);
+  assert.deepStrictEqual(argv.slice(0, 3), ["--mode", "rpc", "--no-session"]);
   assert.ok(argv.includes("--system-prompt") && argv.includes("SYSTEM PROMPT"));
-  assert.ok(argv.includes("Task: go look"));
+
   const i = argv.indexOf("--provider");
   assert.deepStrictEqual(argv.slice(i, i + 4), ["--provider", "anthropic", "--model", "claude-opus-5"]);
   // and no agent definition sneaks a limit back in
@@ -244,4 +258,56 @@ test("the card is closable only when nothing is running", () => {
   const idle = cardTree([run({ status: "done", ended: 1_700_000_061_000 })]);
   assert.equal(idle.live, false);
   assert.match(idle.title, /recent/, "a finished card should read as history, not as a live panel");
+});
+
+// ── steering an in-progress subagent ─────────────────────────────────────
+
+test("lifecycle events tell us whether the child is mid-run", () => {
+  const r = run();
+  assert.equal(runSettled(r), false, "nothing has started yet");
+  applyEvent(r, { type: "agent_start" });
+  assert.equal(r.active, true);
+  assert.equal(runSettled(r), false, "a running agent has not settled");
+  applyEvent(r, { type: "agent_settled" });
+  assert.equal(runSettled(r), true, "settled with an empty queue ends the run");
+});
+
+test("a settled run with a queued message is not finished", () => {
+  // pi only drains the steering queue while a run is active, so finishing on
+  // the first settle would drop work the main agent just asked for.
+  const r = run();
+  applyEvent(r, { type: "agent_start" });
+  applyEvent(r, { type: "queue_update", steering: ["steer me"], followUp: [] });
+  assert.equal(r.queued, 1);
+  applyEvent(r, { type: "agent_settled" });
+  assert.equal(runSettled(r), false, "still owes us the queued steering turn");
+  applyEvent(r, { type: "queue_update", steering: [], followUp: [] });
+  assert.equal(runSettled(r), true);
+});
+
+test("a steer that cannot land says why instead of vanishing", () => {
+  const busy = run({ status: "running", active: true, began: true });
+  assert.equal(steerVerdict(busy, "steer", "look at src/ instead"), null);
+
+  const idle = run({ status: "running", active: false, began: true });
+  assert.match(steerVerdict(idle, "steer", "too late") ?? "", /not mid-run/);
+
+  const blank = run({ status: "running", active: true });
+  assert.match(steerVerdict(blank, "steer", "   ") ?? "", /needs a message/);
+
+  const over = run({ status: "done", ended: 1_700_000_061_000 });
+  assert.match(steerVerdict(over, "steer", "hello") ?? "", /already done/);
+  // abort is allowed while it runs, and refused once it is not
+  assert.equal(steerVerdict(busy, "abort"), null);
+  assert.match(steerVerdict(over, "abort") ?? "", /already done/);
+});
+
+test("rpc commands are single newline-terminated JSON lines", () => {
+  assert.equal(rpcLine({ type: "steer", message: "a\nb" }), '{"type":"steer","message":"a\\nb"}\n');
+});
+
+test("the card shows that a run was steered", () => {
+  const tree = cardTree([run({ steers: 2 })]);
+  assert.match(tree.children[0].text, /steered \u00d72/);
+  assert.ok(!/steered/.test(cardTree([run()]).children[0].text), "an unsteered run says nothing about it");
 });

@@ -7,10 +7,12 @@
 // idle session back up to deal with it. Nothing polls, nothing blocks.
 //
 // Why a subprocess instead of the in-process SDK: the child runs
-// `pi --mode json -p --no-session`, so it never writes a session file and
+// `pi --mode rpc --no-session`, so it never writes a session file and
 // therefore can never appear as its own chat in the pidux app (the daemon
 // builds the session list from extension registrations and jsonl files — a
-// --no-session child is invisible to both). Children load extensions, skills
+// --no-session child is invisible to both). rpc rather than `-p` print mode is
+// what makes a child steerable: stdin stays open, so the main agent can queue
+// a correction while the run is going. Children load extensions, skills
 // and AGENTS.md like any other pi session — they need bash, write, the lab's
 // search/scrape skills, and files are how a child hands back more context
 // than a reply can carry — so recursion is stopped instead by the
@@ -134,6 +136,18 @@ interface Run {
   model?: string;
   /** what the subagent is doing right now, for the card */
   last?: string;
+  /** a run is in flight inside the child. In rpc mode the process outlives a
+   *  run, so "the process exited" is no longer the end of one. */
+  active?: boolean;
+  /** at least one run has started — guards against settling before the prompt
+   *  reached the child. */
+  began?: boolean;
+  /** steering/follow-up messages the child still has to consume */
+  queued?: number;
+  /** steering messages the main agent has sent into this run */
+  steers?: number;
+  /** the main agent asked pi to stop this run; its report still comes back */
+  aborted?: boolean;
   /** final assistant text */
   answer?: string;
   error?: string;
@@ -168,9 +182,28 @@ function textOf(message: any): string {
     .join("\n");
 }
 
-/** Fold one JSONL event from the child's `pi --mode json` stream into a run. */
+/**
+ * Fold one JSONL event from the child's `pi --mode rpc` stream into a run.
+ * The event vocabulary is the same as `--mode json` (docs/json.md) plus the
+ * `response` lines rpc adds, which are ignored here.
+ */
 export function applyEvent(r: Run, ev: any): void {
   if (!ev || typeof ev !== "object") return;
+  if (ev.type === "agent_start") {
+    r.active = true;
+    r.began = true;
+    return;
+  }
+  if (ev.type === "agent_settled") {
+    r.active = false;
+    return;
+  }
+  if (ev.type === "queue_update") {
+    r.queued =
+      (Array.isArray(ev.steering) ? ev.steering.length : 0) +
+      (Array.isArray(ev.followUp) ? ev.followUp.length : 0);
+    return;
+  }
   if (ev.type === "message_update") {
     const a = ev.assistantMessageEvent;
     if (a?.type === "toolcall_start" && a.toolName) r.last = a.toolName;
@@ -204,7 +237,7 @@ export function applyEvent(r: Run, ev: any): void {
 /** The component tree for the session's subagents (docs/COMPONENTS.md). */
 export function cardTree(runs: Run[]): any {
   const rows = runs.map((r) => {
-    const meta = [elapsed(r), r.turns ? r.turns + " turns" : "", r.status === "running" && r.last ? r.last : ""]
+    const meta = [elapsed(r), r.turns ? r.turns + " turns" : "", r.steers ? "steered ×" + r.steers : "", r.status === "running" && r.last ? r.last : ""]
       .filter(Boolean)
       .join(" \u00b7 ");
     const text = `${r.agent} \u2014 ${brief(r.task)} (${r.status}${meta ? ", " + meta : ""})`;
@@ -255,16 +288,45 @@ export function reportText(r: Run): string {
  * `--no-context-files`. A subagent has pi's whole toolset; the one and only
  * restriction is `--no-session`, which is what keeps it out of the chat list.
  */
-export function childArgs(def: AgentDef, taskArg: string, modelSpec = ""): string[] {
-  const args = ["--mode", "json", "-p", "--no-session"];
+export function childArgs(def: AgentDef, modelSpec = ""): string[] {
+  const args = ["--mode", "rpc", "--no-session"];
   if (modelSpec) {
     const i = modelSpec.indexOf("/");
     if (i > 0) args.push("--provider", modelSpec.slice(0, i), "--model", modelSpec.slice(i + 1));
     else args.push("--model", modelSpec);
   }
   if (def.thinking) args.push("--thinking", def.thinking);
-  args.push(def.replace ? "--system-prompt" : "--append-system-prompt", def.prompt, taskArg);
+  args.push(def.replace ? "--system-prompt" : "--append-system-prompt", def.prompt);
   return args;
+}
+
+/** One stdin command for the child (rpc mode is newline-delimited JSON). */
+export function rpcLine(cmd: Record<string, unknown>): string {
+  return JSON.stringify(cmd) + "\n";
+}
+
+/**
+ * Is this run over? In rpc mode the child stays alive waiting for commands,
+ * so the end of a run is "settled with nothing left in its queue" — the queue
+ * check matters because a steering message queued at the wrong moment is
+ * never delivered, and one queued just before a settle must still run.
+ */
+export function runSettled(r: Run): boolean {
+  return !!r.began && r.active === false && (r.queued ?? 0) === 0;
+}
+
+/**
+ * Why a steer/abort cannot be delivered, or null when it can. The rule lives
+ * here, exported, because a steering message that is silently swallowed is the
+ * worst thing this feature could do: pi only drains the steering queue while a
+ * run is active, so a late steer is acked and then never seen.
+ */
+export function steerVerdict(r: Run, action: "steer" | "abort", message = ""): string | null {
+  if (r.status !== "running") return `${r.id} is already ${r.status}; its report is on its way — dispatch a new run instead`;
+  if (action === "abort") return null;
+  if (!message.trim()) return "pidux_subagent: action=steer needs a message";
+  if (!r.active) return `${r.id} is not mid-run (it has settled and is only waiting to report); steering is delivered while a run is active — dispatch a new run with what you have learned`;
+  return null;
 }
 
 /**
@@ -302,7 +364,17 @@ export function looksLikeSubagentChild(cmdline: string): boolean {
   if (parts.length < 2) return false;
   const base = path.basename(parts[0]).toLowerCase();
   const isPi = base === "pi" || /(^|[\\/])(pi|pi\.js|cli\.js)$/.test(parts[0]) || /node|bun/.test(base);
-  return isPi && parts.includes("--mode") && parts.includes("json") && parts.includes("--no-session");
+  // rpc (steerable) children, never a session file. --no-session is what keeps
+  // this off the daemon's own hosted `pi --mode rpc` processes (they carry
+  // --session), and the system-prompt flag is ours alone, so a hand-run
+  // `pi --mode rpc --no-session` is not mistaken for a child we own.
+  return (
+    isPi &&
+    parts.includes("--mode") &&
+    (parts.includes("rpc") || parts.includes("json")) &&
+    parts.includes("--no-session") &&
+    (parts.includes("--system-prompt") || parts.includes("--append-system-prompt"))
+  );
 }
 
 /** Assemble one complete line of the child's stdout into a run (buffer-safe). */
@@ -510,15 +582,15 @@ export default function (pi: ExtensionAPI) {
 
   function start(r: Run, def: AgentDef, ctx: ExtensionContext) {
     const spec = def.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
-    const args = childArgs(def, `Task: ${r.task}`, spec);
-
-    const inv = piInvocation(args);
+    const inv = piInvocation(childArgs(def, spec));
     let proc: ChildProcess;
     try {
       proc = spawn(inv.command, inv.args, {
         cwd: r.cwd,
         shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
+        // stdin stays open: the task is delivered as an rpc prompt and it is
+        // also how the main agent steers the run while it is going.
+        stdio: ["pipe", "pipe", "pipe"],
         env: subagentEnv(),
       });
     } catch (err: any) {
@@ -527,6 +599,9 @@ export default function (pi: ExtensionAPI) {
     }
     r.proc = proc;
     writeOwned();
+    // A child that dies mid-write is the close handler's problem, not ours.
+    proc.stdin?.on("error", () => {});
+    proc.stdin?.write(rpcLine({ id: "p1", type: "prompt", message: `Task: ${r.task}` }));
 
     let buf = "";
     let stderr = "";
@@ -536,6 +611,9 @@ export default function (pi: ExtensionAPI) {
       buf = lines.pop() || "";
       for (const line of lines) feedLine(r, line);
       paint();
+      // rpc children outlive their run, so this — not the process exiting —
+      // is the normal end: settled, with no steering left for it to consume.
+      if (runSettled(r)) finish(r, r.aborted ? "killed" : "done", r.aborted ? "aborted on request" : r.error);
     });
     proc.stderr?.on("data", (chunk) => {
       stderr = (stderr + chunk.toString()).slice(-4000);
@@ -561,7 +639,9 @@ export default function (pi: ExtensionAPI) {
       "own pi process (no session file, no chat) while you keep working; when it finishes, its " +
       "report arrives as a new user message that wakes you up. It has pi's full toolset — bash, " +
       "write, edit, skills — so for context too large for a reply, name a file in the task for it " +
-      "to write and cite. Never wait for, poll, or re-run " +
+      "to write and cite. While it runs you can steer it: action=steer {id, message} queues an " +
+      "instruction that reaches it after its current tool batch, and action=abort {id} stops the " +
+      "run but still brings back what it found. Never wait for, poll, or re-run " +
       "the tool to check on it. Use it when the work would flood your context or take minutes. " +
       "Agents: " +
       Object.entries(AGENTS)
@@ -569,16 +649,18 @@ export default function (pi: ExtensionAPI) {
         .join("; ") +
       ". action=list shows current runs, action=kill stops one by id.",
     parameters: Type.Object({
-      action: Type.Optional(Type.String({ description: "start (default) | list | kill" })),
+      action: Type.Optional(Type.String({ description: "start (default) | list | steer | abort | kill" })),
       agent: Type.Optional(Type.String({ description: "agent name, e.g. scout (start)" })),
       task: Type.Optional(Type.String({ description: "the one question/job to hand over (start)" })),
       cwd: Type.Optional(Type.String({ description: "working directory for the subagent (start; default: this session's cwd)" })),
-      id: Type.Optional(Type.String({ description: "run id (kill)" })),
+      id: Type.Optional(Type.String({ description: "run id (steer | abort | kill)" })),
+      message: Type.Optional(Type.String({ description: "the instruction to inject (steer)" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       lastCtx = ctx;
       const action = String(params?.action ?? "start").toLowerCase();
       const text = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: {} });
+      const err = (t: string) => ({ content: [{ type: "text" as const, text: t }], details: {}, isError: true });
 
       if (action === "list") {
         const list = visible();
@@ -594,6 +676,22 @@ export default function (pi: ExtensionAPI) {
         );
       }
 
+      if (action === "steer" || action === "abort") {
+        const r = runs.get(String(params?.id ?? ""));
+        if (!r) return err(`pidux_subagent: no run ${params?.id} (action=list shows current runs)`);
+        const message = String(params?.message ?? "");
+        const why = steerVerdict(r, action as "steer" | "abort", message);
+        if (why) return err(why);
+        if (action === "abort") {
+          r.aborted = true;
+          r.proc?.stdin?.write(rpcLine({ id: "a1", type: "abort" }));
+          return text(`aborting ${r.id} (${r.agent}) — it reports what it has once the run stops`);
+        }
+        r.steers = (r.steers ?? 0) + 1;
+        r.proc?.stdin?.write(rpcLine({ id: "s" + r.steers, type: "steer", message }));
+        return text(`steered ${r.id} (${r.agent}); delivered after its current tool batch`);
+      }
+
       if (action === "kill") {
         const r = runs.get(String(params?.id ?? ""));
         if (!r) return text(`pidux_subagent: no run ${params?.id} (action=list shows current runs)`);
@@ -603,11 +701,7 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (action !== "start") {
-        return {
-          content: [{ type: "text", text: `pidux_subagent: unknown action "${action}" (start | list | kill)` }],
-          details: {},
-          isError: true,
-        };
+        return err(`pidux_subagent: unknown action "${action}" (start | list | steer | abort | kill)`);
       }
 
       const name = String(params?.agent ?? "scout");
