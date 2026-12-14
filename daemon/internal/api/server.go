@@ -168,6 +168,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/dirs", s.auth(s.handleMkdir))
 	mux.Handle("GET /api/fs/dirs", s.auth(s.handleListDirs))
 	mux.Handle("POST /api/v1/app-crash", s.auth(s.handleAppCrash))
+
+	// protocol-v2 surfaces (docs/protocol-v2.md). Each lives in its own
+	// routes_*.go with its own tests; server.go is the only place they meet.
+	s.registerFSRoutes(mux)
+	s.registerLSPRoutes(mux)
+	s.registerPresenceRoutes(mux)
+	s.registerChangeRoutes(mux)
+
 	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
 	mux.Handle("GET /ext/ws", s.authWS(s.handleExtWS))
 
