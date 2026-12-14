@@ -1,0 +1,230 @@
+# pidux protocol v2 — the piduxd ⇄ pidux-ide contract
+
+**This file is the contract. It is frozen for the duration of the pidux-ide
+build.** Anything a client or a server needs to agree on lives here and
+nowhere else. Changing a wire format means editing this file *first*, in the
+same commit, and it is a breaking change unless it is purely additive.
+
+v1 (already shipped, unchanged by this document) is the session hub
+`GET /ws`, the pi extension socket `GET /ext/ws`, `/api/sessions*`, cron,
+goals, components, TTS. This document adds the four surfaces an IDE needs:
+filesystem, search+watch, remote LSP, presence — plus *involved mode*
+(proposed changes) on top of sessions.
+
+Conventions inherited from v1 (do not invent new ones):
+
+| Concern | Rule | Where it comes from |
+|---|---|---|
+| Auth | `Authorization: Bearer <token>`, or `?token=` for websockets | `Server.token()` |
+| Errors | `{"error":"message"}` + a real HTTP status | `writeErr()` |
+| Success | body is the resource itself, no envelope | `writeJSON()` |
+| WS server→client frame | `{"type":..., "session_id":..., "data":{...}}` | `hub.Event` |
+| Path args | relative to a root, `/` separators, no `..`, no dotfiles, no symlinks/hardlinks out, ≤1 MiB, text only | `api/resolveEditPath()` |
+| Conflict | SHA-256 of the base buffer must be presented, else `409` + current hash | `api/files.go` |
+| Time | RFC3339Nano UTC strings | `db.now()` |
+| IDs | `NewUUID()`-style lowercase hex | `hosted.NewUUID` |
+
+A *root* is a server-side absolute directory. Two kinds are legal:
+
+1. the `cwd` of an existing session (`?session=<id>`), and
+2. an entry of `config.FSRoots` (`?root=<abs path>`), which defaults to
+   empty — an admin opts in, nothing is exposed by default.
+
+Every path a client sends is relative to its root and re-validated by
+`resolveEditPath`. Anything else is `400`.
+
+---
+
+## 1. Filesystem (`daemon/internal/fsx`, routes in `api/routes_fs.go`)
+
+| Method+path | Request | Response |
+|---|---|---|
+| `GET /api/fs/stat?root=&path=` | | `Entry` |
+| `GET /api/fs/readdir?root=&path=&includeHidden=` | | `{"entries":[Entry]}` |
+| `GET /api/fs/read?root=&path=` | | `FileBody` |
+| `POST /api/fs/write` | `WriteReq` | `{"ok":true,"sha256":...,"mtime":...}` |
+| `POST /api/fs/rm` | `{"root":...,"path":...,"recursive":true?}` | `{"ok":true}` |
+| `POST /api/fs/rename` | `{"root":...,"from":...,"to":...,"sha256":...}` | `{"ok":true}` |
+| `GET /api/fs/mkdir` (POST) | `{"root":...,"path":...}` | `{"ok":true}` |
+| `GET /api/fs/search?root=&query=&regex=&case=&include=&max=` | | `{"result":[Hit],"limitReached":bool}` |
+| `GET /api/fs/find?root=&query=&max=` | | `{"paths":[string]}` |
+| `GET /api/fs/watch?root=` | WS | `WatchFrame` |
+
+```ts
+type Entry = {
+  path: string        // root-relative, "/" separators, "." for the root
+  name: string
+  type: "file" | "dir" | "symlink" | "other"
+  size: number
+  mtime: string       // RFC3339Nano
+  sha256?: string     // files only
+};
+type FileBody = { path: string; text: string; sha256: string; mtime: string };
+type WriteReq = {
+  root: string
+  path: string
+  text: string
+  sha256?: string     // required when the file already exists; absent on create
+  mkdir?: boolean     // create parent directories
+};
+type Hit = { path: string; line: number; column: number; text: string;
+            preview?: string };  // line is 1-based, column is 0-based UTF-16 units
+type WatchFrame = { type: "fs_event"; root: string
+                   events: { op: "create"|"write"|"remove"|"rename"; path: string }[] };
+```
+
+Rules:
+
+- `write` is compare-and-swap: a missing/stale `sha256` on an existing file is
+  `409 {"error":"conflict","sha256":"<current>","mtime":"<current>"}`. Writes
+  are atomic (temp file in the same directory + `rename`), never truncated in
+  place. Re-writing byte-identical content succeeds without a sha (idempotent
+  save).
+- `search` shells out to `rg --json` (no hand-rolled matcher), capped at
+  `max` (default 500, hard cap 5000) matches and 20s. `include` is an rg
+  `--glob`. `regex=true` passes the query through, otherwise it is
+  `--fixed-strings`. `.git`, `node_modules` and dot-dirs are excluded by rg
+  defaults plus `--hidden=false`.
+- `find` is `rg --files --glob=<query>` (filename glob, not content).
+- `watch`: one `fsnotify` watcher per websocket, recursive, debounced 50 ms
+  per path, paths are root-relative. The connection sends
+  `{"type":"fs_event","root":...,"events":[...]}` frames; a `{"type":"ping"}`
+  text frame every 30s keeps nginx/Cloudflare alive (same reason as
+  `hub.writePump`). There is no cross-connection sharing: the watcher dies
+  with its socket.
+
+## 2. Remote LSP (`daemon/internal/lsp`, routes in `api/routes_lsp.go`)
+
+```
+POST /api/lsp/ensure   {"cmd":"typescript-language-server","args":["--stdio"],
+                        "cwd":"/abs","languages":["typescript"]}
+                    →  {"lsp_id":"<hex>","reused":bool,"languages":[...]}
+GET  /api/lsp/{lsp_id}     WS: raw LSP JSON-RPC frames (Content-Length framing
+                           is stripped by the daemon — clients send/receive
+                           bare JSON objects, one per websocket message)
+```
+
+- Pool key is `(abs(cmd), canonical cwd)` — `filepath.EvalSymlinks` +
+  `filepath.Abs`. `ensure` on a live process returns it (`reused:true`).
+- Every attached client may speak LSP concurrently. The daemon rewrites
+  outgoing request `id`s to `"<clientId>:<n>"` and routes each response back to
+  exactly one client. Server-initiated *requests* (id without a matching
+  client request) are sent to every client with a synthetic id; the first
+  response wins. Server *notifications* are broadcast.
+  `shortcut: first-reply-wins for server→client requests; upgrade to
+  per-client request fan-out when two clients need to answer separately.`
+- `$/cancelRequest` from a client is forwarded verbatim (ids are rewritten the
+  same way).
+- Idle reaping: when the last client detaches, a 5-minute timer starts; a new
+  attach cancels it; on expiry the daemon sends `shutdown` + `exit` and kills
+  the process group after 5s.
+- A process that dies while clients are attached closes their sockets with
+  close code 1011; the next `ensure` starts a fresh one.
+
+## 3. Presence (`daemon/internal/presence`, routes in `api/routes_presence.go`)
+
+Presence is ephemeral (memory only, never SQLite) and rides the existing hub
+fan-out on `GET /ws`.
+
+Client → server (a new frame type accepted by `hub.readPump`):
+
+```json
+{"type":"presence","session_id":"...","actor":{"id":"<client id>","name":"jacob",
+ "kind":"human","color":"#7aa2f7"},"file":"src/a.ts",
+ "cursor":{"line":10,"character":4},"selection":{"start":{...},"end":{...}},
+ "following":"<actor id>|null"}
+```
+
+Server → all clients in the session:
+
+```json
+{"type":"presence_update","session_id":"...","actor":{...},"file":"...","cursor":{...},"selection":{...}}
+{"type":"presence_state","session_id":"...","actors":[...]}   // full snapshot: on join, leave, TTL eviction
+```
+
+- An actor is evicted after 60s of silence and on socket close, each triggering
+  a `presence_state` snapshot.
+- `kind:"agent"` actors are **synthetic**, derived by the daemon from the
+  session's own tool calls: a `write`/`edit`/`bash` tool_call in the session
+  jsonl publishes an actor `{id:"agent:<session_id>", name:<session name>,
+  kind:"agent"}` on that file for 90s. Hook: `ingest.ProcessEntries` already
+  parses every entry — no new tailer.
+- The `following` field is client-side state but is echoed so a second client
+  can show "X is following Y".
+
+## 4. Involved mode (`daemon/internal/changes`, routes in `api/routes_changes.go`)
+
+Sessions gain two columns; `PUT /api/sessions/{id}/mode` sets them:
+
+```json
+{"execution_mode":"auto|involved","involved_strategy":"virtual|worktree"}
+```
+
+- `auto` — today's behaviour, tools touch the real cwd.
+- `involved` + `virtual` — `extension/pidux-approval.ts` intercepts
+  `write`/`edit` (and `read`, to serve the overlay): nothing hits disk until
+  the human accepts.
+- `involved` + `worktree` — the session's agent runs in an ephemeral `git`
+  worktree under `~/.local/share/pidux/worktrees/<session-id>`; every proposed
+  change still lands in `proposed_changes`, so review UI is identical.
+
+```
+GET  /api/sessions/{id}/changes            → {"changes":[ProposedChange]}
+POST /api/sessions/{id}/changes/propose    ProposeReq   → ProposedChange
+POST /api/sessions/{id}/changes/apply      {"id":...,"hunks":[0,2]?} → ProposedChange
+POST /api/sessions/{id}/changes/reject     {"id":...}                → ProposedChange
+POST /api/sessions/{id}/changes/steer      {"id":...,"hunks":[..],"comment":"..."}
+                                             → {"ok":true}   // prompt queued on the session
+```
+
+```ts
+type Hunk = { id: number; old_start: number; old_lines: number
+            , new_start: number; new_lines: number
+            , lines: string[] };            // unified-diff body, +/-/space
+type ProposedChange = {
+  id: string; session_id: string; tool_call_id?: string
+  path: string; op: "create"|"edit"|"delete"
+  base_sha256: string | null   // null for create
+  content: string | null       // full proposed buffer; null for delete
+  hunks: Hunk[]                // computed ONCE by the daemon — the UI never diffs
+  status: "pending"|"applied"|"rejected"|"steered"
+  created_at: string; resolved_at?: string; error?: string
+};
+type ProposeReq = { path, op, tool_call_id?, base_sha256?, content?, diff? }
+```
+
+- **Hunks are computed by the daemon only** (via `git diff --no-index
+  --unified=3`), stored with the row, and are the same numbers the UI shows
+  and `apply` consumes. A client that computes its own diff can disagree;
+  that is a bug, not a feature.
+- `apply` with no `hunks` applies the whole buffer. With `hunks` it applies
+  just those hunks, in order, to a buffer whose sha256 must equal
+  `base_sha256` — otherwise `409 {"error":"stale"}`. Applying is the same
+  code path for `virtual` and `worktree` (the target is always the *session
+  cwd*), so one implementation serves both.
+- `apply` re-checks `resolveEditPath` + the current sha256 at apply time (the
+  agent may have touched the file since the proposal) and writes atomically.
+- `steer` applies nothing; it queues a prompt on the session
+  (`hosted.Prompt`) shaped as: ``Change to `<path>` hunk #N rejected: <comment>. Please redo it.``
+  and marks the row `steered`.
+- Every transition broadcasts `hub.NewEvent("proposed_change", sessionID, change)`
+  so all clients (app + IDE) stay in sync.
+- New session with `execution_mode:"involved"` + `involved_strategy:"worktree"`:
+  `hosted.launch` uses the worktree as the child's `cwd`. `git worktree add
+  --detach` into `~/.local/share/pidux/worktrees/<id>`; on session delete,
+  `git worktree remove`.
+
+## 5. pidux-ide
+
+`pidux-ide/` is the Code-OSS fork's *content*: everything that would live in
+`extensions/pidux-hub/` and `src/vs/workbench/contrib/pidux/`. It is kept in
+this repo so the protocol and both sides of it move in one commit. Layout:
+
+```
+pidux-ide/
+  extensions/pidux-hub/src/{hubManager,remoteFsProvider,remoteLspBridge,fimCompletion}.ts
+  src/vs/workbench/contrib/pidux/{missionControl,piduxChat,diffWorkbench,presenceOverlay}/*
+  test/e2e/pidux.spec.ts
+```
+
+The fork vendors this directory; nothing in the daemon may import from it.

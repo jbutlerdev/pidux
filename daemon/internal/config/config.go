@@ -37,6 +37,10 @@ type Config struct {
 	// AttachmentsDir holds image blobs extracted from session messages
 	// (default ~/.local/share/pidux/attachments; env PIDUX_ATTACHMENTS_DIR).
 	AttachmentsDir string `json:"attachments_dir,omitempty"`
+	// FSRoots are the directories the /api/fs* surfaces may serve in addition
+	// to session cwds. Empty by default: an IDE can only see folders someone
+	// opened a session in until an admin opts a path in (protocol-v2 §roots).
+	FSRoots []string `json:"fs_roots,omitempty"`
 }
 
 func home() string {

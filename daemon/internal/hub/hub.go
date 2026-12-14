@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -30,14 +31,27 @@ func NewEvent(typ, sessionID string, data any) Event {
 // Hub tracks websocket clients and live pi extension connections.
 type Hub struct {
 	mu      sync.Mutex
-	clients map[*client]struct{}
+	clients map[*Client]struct{}
 	exts    map[string]*extConn // by session id
 	// extPending correlates RequestExt calls with the extension's reply,
 	// keyed by sessionID + "\x00" + reqID.
 	extPending map[string]chan json.RawMessage
+
+	// onMsg handles client→server frames the hub itself has no use for
+	// (protocol-v2 presence). onClosed lets those features notice a goodbye.
+	onMsg    ClientHandler
+	onClosed func(*Client)
 }
 
-type client struct {
+// ClientHandler inspects a client→server text frame. Returning false leaves
+// it unhandled (it is dropped, as it was before protocol v2).
+type ClientHandler func(c *Client, raw []byte) bool
+
+// Client is one connected browser/API websocket.
+type Client struct {
+	// ID identifies this connection for the lifetime of the daemon; presence
+	// uses it as the default actor id.
+	ID   string
 	conn *websocket.Conn
 	send chan []byte
 }
@@ -48,8 +62,19 @@ type extConn struct {
 }
 
 func New() *Hub {
-	return &Hub{clients: map[*client]struct{}{}, exts: map[string]*extConn{}, extPending: map[string]chan json.RawMessage{}}
+	return &Hub{clients: map[*Client]struct{}{}, exts: map[string]*extConn{}, extPending: map[string]chan json.RawMessage{}}
 }
+
+// SetClientHandler installs the client→server frame handler used by protocol
+// v2 (presence). Only one handler exists — the hub is deliberately dumb and
+// the feature package owns the semantics.
+func (h *Hub) SetClientHandler(on ClientHandler, onClosed func(*Client)) {
+	h.mu.Lock()
+	h.onMsg, h.onClosed = on, onClosed
+	h.mu.Unlock()
+}
+
+var clientSeq atomic.Uint64
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
@@ -62,7 +87,7 @@ func (h *Hub) AddClient(w http.ResponseWriter, r *http.Request) {
 		log.Println("ws upgrade:", err)
 		return
 	}
-	cl := &client{conn: c, send: make(chan []byte, 256)}
+	cl := &Client{ID: fmt.Sprintf("c%d", clientSeq.Add(1)), conn: c, send: make(chan []byte, 256)}
 	h.mu.Lock()
 	h.clients[cl] = struct{}{}
 	h.mu.Unlock()
@@ -70,13 +95,17 @@ func (h *Hub) AddClient(w http.ResponseWriter, r *http.Request) {
 	go h.readPump(cl)
 }
 
-func (h *Hub) readPump(cl *client) {
+func (h *Hub) readPump(cl *Client) {
 	defer func() {
 		h.mu.Lock()
 		delete(h.clients, cl)
+		onClosed := h.onClosed
 		h.mu.Unlock()
 		cl.conn.Close()
 		close(cl.send)
+		if onClosed != nil {
+			onClosed(cl)
+		}
 	}()
 	cl.conn.SetReadLimit(1 << 20)
 	cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
@@ -89,16 +118,23 @@ func (h *Hub) readPump(cl *client) {
 		_ = cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		return cl.conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(5*time.Second))
 	})
+	h.mu.Lock()
+	onMsg := h.onMsg
+	h.mu.Unlock()
 	for {
-		if _, _, err := cl.conn.ReadMessage(); err != nil {
+		_, raw, err := cl.conn.ReadMessage()
+		if err != nil {
 			return
 		}
 		// any client frame (incl. our ping's pong reply from the webui) is activity
 		_ = cl.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		if onMsg != nil {
+			_ = onMsg(cl, raw) // unknown frames stay as unhandled as they used to be
+		}
 	}
 }
 
-func (h *Hub) writePump(cl *client) {
+func (h *Hub) writePump(cl *Client) {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {

@@ -28,7 +28,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   pid            INTEGER,
   session_file   TEXT,
   created_at     TEXT NOT NULL,
-  last_active_at TEXT NOT NULL
+  last_active_at TEXT NOT NULL,
+  execution_mode   TEXT NOT NULL DEFAULT 'auto',     -- auto|involved (protocol-v2 §4)
+  involved_strategy TEXT NOT NULL DEFAULT 'virtual'  -- virtual|worktree
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -97,6 +99,10 @@ type Session struct {
 	LastActiveAt string  `json:"last_active_at"`
 	MessageCount int64   `json:"message_count"`
 	Archived     bool    `json:"archived"`
+	// ExecutionMode/InvolvedStrategy: protocol-v2 §4 involved mode. "auto" is
+	// today's behaviour; "involved" routes agent writes through review.
+	ExecutionMode     string `json:"execution_mode"`
+	InvolvedStrategy  string `json:"involved_strategy"`
 }
 
 type Message struct {
@@ -133,6 +139,21 @@ func Open(path string) (*DB, error) {
 			return nil, err
 		}
 	}
+	// migration: protocol-v2 involved mode
+	for _, col := range []struct{ name, def string }{
+		{"execution_mode", `TEXT NOT NULL DEFAULT 'auto'`},
+		{"involved_strategy", `TEXT NOT NULL DEFAULT 'virtual'`},
+	} {
+		var have int
+		if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name=?`, col.name).Scan(&have); err != nil {
+			return nil, err
+		}
+		if have == 0 {
+			if _, err := d.Exec(`ALTER TABLE sessions ADD COLUMN ` + col.name + ` ` + col.def); err != nil {
+				return nil, err
+			}
+		}
+	}
 	return &DB{d}, nil
 }
 
@@ -163,7 +184,7 @@ func (d *DB) UpsertSession(s *Session) error {
 
 func (d *DB) GetSession(id string) (*Session, error) {
 	row := d.QueryRow(`SELECT s.id,s.mode,s.name,s.cwd,s.status,s.model,s.provider,s.pid,s.session_file,s.created_at,s.last_active_at,
-		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id),s.archived FROM sessions s WHERE s.id=?`, id)
+		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id),s.archived,s.execution_mode,s.involved_strategy FROM sessions s WHERE s.id=?`, id)
 	return scanSession(row)
 }
 
@@ -175,7 +196,7 @@ func (d *DB) ListSessions(archived *bool) ([]Session, error) {
 		where = "WHERE s.archived=1"
 	}
 	rows, err := d.Query(`SELECT s.id,s.mode,s.name,s.cwd,s.status,s.model,s.provider,s.pid,s.session_file,s.created_at,s.last_active_at,
-		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id),s.archived FROM sessions s ` + where + ` ORDER BY s.last_active_at DESC`)
+		(SELECT COUNT(*) FROM messages m WHERE m.session_id=s.id),s.archived,s.execution_mode,s.involved_strategy FROM sessions s ` + where + ` ORDER BY s.last_active_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -196,8 +217,14 @@ type scanner interface{ Scan(dest ...any) error }
 func scanSession(row scanner) (*Session, error) {
 	var s Session
 	var arch int
-	err := row.Scan(&s.ID, &s.Mode, &s.Name, &s.Cwd, &s.Status, &s.Model, &s.Provider, &s.Pid, &s.SessionFile, &s.CreatedAt, &s.LastActiveAt, &s.MessageCount, &arch)
+	err := row.Scan(&s.ID, &s.Mode, &s.Name, &s.Cwd, &s.Status, &s.Model, &s.Provider, &s.Pid, &s.SessionFile, &s.CreatedAt, &s.LastActiveAt, &s.MessageCount, &arch, &s.ExecutionMode, &s.InvolvedStrategy)
 	s.Archived = arch != 0
+	if s.ExecutionMode == "" {
+		s.ExecutionMode = "auto"
+	}
+	if s.InvolvedStrategy == "" {
+		s.InvolvedStrategy = "virtual"
+	}
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -237,6 +264,19 @@ func (d *DB) SetArchived(id string, archived bool) error {
 		v = 1
 	}
 	_, err := d.Exec(`UPDATE sessions SET archived=?, last_active_at=? WHERE id=?`, v, now(), id)
+	return err
+}
+
+// SetExecutionMode sets protocol-v2 involved mode. Empty string means "leave
+// this column alone" so a client can change one field of the pair.
+func (d *DB) SetExecutionMode(id, mode, strategy string) error {
+	if mode == "" && strategy == "" {
+		return nil
+	}
+	_, err := d.Exec(`UPDATE sessions SET
+		execution_mode=CASE WHEN ?='' THEN execution_mode ELSE ? END,
+		involved_strategy=CASE WHEN ?='' THEN involved_strategy ELSE ? END,
+		last_active_at=? WHERE id=?`, mode, mode, strategy, strategy, now(), id)
 	return err
 }
 
