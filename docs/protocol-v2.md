@@ -80,11 +80,20 @@ Rules:
   are atomic (temp file in the same directory + `rename`), never truncated in
   place. Re-writing byte-identical content succeeds without a sha (idempotent
   save).
+- `rename` is compare-and-swap on the **source** (`sha256` is the base the
+  client saw in its directory listing; a stale value is the same `409` shape),
+  and it never overwrites: the destination name is reserved with `O_EXCL`
+  before the rename, so an editor tree that is one refresh out of date cannot
+  move a file somebody else just saved, nor replace one. Directories have no
+  buffer to hash, so they carry no `sha256`.
+- `search` and `find` are bounded by 20 s per `rg` run; an expired search is
+  an **error**, never a short result set — a truncated list rendered as
+  complete is worse than a failure the IDE can show.
 - `search` shells out to `rg --json` (no hand-rolled matcher), capped at
   `max` (default 500, hard cap 5000) matches and 20s. `include` is an rg
   `--glob`. `regex=true` passes the query through, otherwise it is
   `--fixed-strings`. `.git`, `node_modules` and dot-dirs are excluded by rg
-  defaults plus `--hidden=false`.
+  defaults plus `--no-hidden`.
 - `find` is `rg --files --glob=<query>` (filename glob, not content).
 - `watch`: one `fsnotify` watcher per websocket, recursive, debounced 50 ms
   per path, paths are root-relative. The connection sends
