@@ -46,6 +46,27 @@ jobs:
       # run in that repo's own workflow. The protocol contract both sides
       # implement is docs/protocol-v2.md.
 
+  integration:
+    name: Integration (protocol v2 contract)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/go.mod
+          cache-dependency-path: daemon/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'   # --experimental-strip-types needs >= 22.6
+      - name: ripgrep
+        # /api/fs/search and /api/fs/find are rg-backed by contract, so the
+        # contract suite is only honest if rg is really on PATH.
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+      - name: full-stack contract suite
+        # two real piduxd instances + a fake pi rpc child + a fake language
+        # server; prints PASS/FAIL plus the RED(agent X) surface list
+        run: VERBOSE=0 ./scripts/integration.sh
+
   android:
     name: Build Android app (assembleRelease)
     runs-on: ubuntu-latest
