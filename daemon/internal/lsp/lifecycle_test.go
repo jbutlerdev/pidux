@@ -14,6 +14,98 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+// A client that closes while a request is outstanding must not leave its
+// route behind: the entry pins the dead client (its conn, its send channel,
+// its id map) for the life of the pooled server, and an IDE that reconnects
+// all day would grow that map without bound.
+func TestDetachedClientDoesNotLeakRoutes(t *testing.T) {
+	p := NewPool()
+	defer p.Close()
+	py, args, cwd, _ := fakeLS(t)
+	es, err := p.Ensure(py, args, cwd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := servePool(t, p)
+	c := dialLSP(t, srv, es.LSPID)
+	pr := p.get(es.LSPID)
+	if pr == nil {
+		t.Fatal("pooled server vanished")
+	}
+
+	sendMsg(t, c, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "hang"})
+	waitFor(t, "the daemon to hold a route for the outstanding request", func() bool {
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return len(pr.routes) == 1
+	})
+
+	c.Close()
+	waitFor(t, "detach to reclaim the route", func() bool {
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return len(pr.routes) == 0
+	})
+	// And the child must still be usable for whoever attaches next.
+	d := dialLSP(t, srv, es.LSPID)
+	sendMsg(t, d, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "echo"})
+	if mustStr(t, readMsg(t, d, 5*time.Second)["id"]) != "2" {
+		t.Fatal("pooled server unusable after a client vanished mid-request")
+	}
+}
+
+// The other half of the same reclaim: if the window whose initialize was
+// in flight goes away, whoever was queued behind it must be told to retry —
+// not sit waiting for an answer the daemon can no longer deliver.
+func TestQueuedInitializeIsNotOrphaned(t *testing.T) {
+	p := NewPool()
+	defer p.Close()
+	py, args, cwd, _ := fakeLS(t, 400) // initialize answers slowly on purpose
+	es, err := p.Ensure(py, args, cwd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := servePool(t, p)
+	a := dialLSP(t, srv, es.LSPID)
+	b := dialLSP(t, srv, es.LSPID)
+	pr := p.get(es.LSPID)
+
+	init := map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"capabilities": map[string]any{}}}
+	// a's initialize is the one forwarded to the child (which is sleeping);
+	// b is queued behind it. Closing a before that answer lands is what would
+	// otherwise orphan b forever.
+	// Deterministic ordering, not luck: wait until a's initialize is really
+	// the one in flight, and until b is really queued behind it, before
+	// removing a. Which of two racing clients gets forwarded is not something
+	// this test may depend on.
+	sendMsg(t, a, init)
+	waitFor(t, "a's initialize to be the one in flight", func() bool {
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return pr.initInflight && len(pr.routes) == 1
+	})
+	sendMsg(t, b, init)
+	waitFor(t, "b to be queued behind it", func() bool {
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return len(pr.initPending) == 1
+	})
+	a.Close()
+
+	m := readMsg(t, b, 10*time.Second)
+	if mustStr(t, m["id"]) != "1" {
+		t.Fatalf("b got a frame for the wrong id: %v", m)
+	}
+	if _, hasError := m["error"]; !hasError {
+		t.Fatalf("b was left waiting on a request whose owner vanished; expected a retry error, got %v", m)
+	}
+	waitFor(t, "no state left behind for the vanished client", func() bool {
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return len(pr.routes) == 0 && len(pr.initPending) == 0 && !pr.initInflight
+	})
+}
+
 func TestClientShutdownCannotKillSharedServer(t *testing.T) {
 	p := NewPool()
 	defer p.Close()
