@@ -89,6 +89,44 @@ func dialWS(t *testing.T, srv *httptest.Server) *websocket.Conn {
 
 // nextFrame reads until a frame of the wanted type (and file, when wanted)
 // arrives. The hub pings every 30s with {"type":"ping"} — skipped.
+// announceUntilHeard publishes a presence frame until the given socket has
+// received the matching update. The hub registers a socket inside its upgrade
+// handler, which the dialing side cannot observe: a frame published the instant
+// after dialing can be shouted into a window where nobody is listening yet, so
+// these tests were green on a quiet laptop and red on a loaded CI runner.
+// Re-announcing is honest here — presence is level-triggered state, not an
+// event that must fire exactly once.
+func announceUntilHeard(t *testing.T, m *Manager, c *websocket.Conn, actorID string, frame []byte) map[string]any {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if !m.OnClient(&hub.Client{ID: actorID}, frame) {
+			t.Fatal("presence frame was not handled")
+		}
+		if f := heardFrame(c, "presence_update", 250*time.Millisecond); f != nil {
+			return f
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("witness never saw an update for %s", actorID)
+		}
+	}
+}
+
+// heardFrame is nextFrame without the verdict: it returns the frame of this
+// type that arrived, or nil, leaving the caller to decide what to do about it.
+func heardFrame(c *websocket.Conn, typ string, within time.Duration) map[string]any {
+	deadline := time.Now().Add(within)
+	_ = c.SetReadDeadline(deadline)
+	_, raw, err := c.ReadMessage()
+	if err != nil {
+		return nil
+	}
+	var f map[string]any
+	if json.Unmarshal(raw, &f) != nil || f["type"] != typ {
+		return nil
+	}
+	return f
+}
+
 func nextFrame(t *testing.T, c *websocket.Conn, typ, wantFile string, within time.Duration) map[string]any {
 	t.Helper()
 	deadline := time.Now().Add(within)
@@ -149,11 +187,9 @@ func TestPresenceUpdateFansOutToTwoClients(t *testing.T) {
 	a := dialWS(t, srv)
 	b := dialWS(t, srv)
 
-	if !m.OnClient(&hub.Client{ID: "c1"}, presenceFrame("s1", "src/a.ts")) {
-		t.Fatal("frame not handled")
-	}
-
-	f := nextFrame(t, b, "presence_update", "", 5*time.Second)
+	// The frame the witness heard is the one under test — reading a second time
+	// would wait for a publication nobody made.
+	f := announceUntilHeard(t, m, b, "c1", presenceFrame("s1", "src/a.ts"))
 	if f["session_id"] != "s1" {
 		t.Errorf("session_id wrong: %v", f["session_id"])
 	}
@@ -224,15 +260,10 @@ func TestTTLExpiryWithFakeClock(t *testing.T) {
 	m.SetClock(clk.now)
 	witness := dialWS(t, hubServer(t, h, m))
 
-	m.OnClient(&hub.Client{ID: "c1"}, presenceFrameAs("s1", "c1", "a.ts"))
-	m.OnClient(&hub.Client{ID: "c2"}, presenceFrameAs("s1", "c2", "b.ts"))
+	announceUntilHeard(t, m, witness, "c1", presenceFrameAs("s1", "c1", "a.ts"))
+	announceUntilHeard(t, m, witness, "c2", presenceFrameAs("s1", "c2", "b.ts"))
 	if got := len(m.Snapshot("s1")); got != 2 {
 		t.Fatalf("want 2 actors, got %d", got)
-	}
-	// drain the two join snapshots so the next one we see is the eviction
-	for range 2 {
-		nextFrame(t, witness, "presence_update", "", 5*time.Second)
-		nextFrame(t, witness, "presence_state", "", 5*time.Second)
 	}
 
 	clk.add(59 * time.Second)
@@ -246,10 +277,18 @@ func TestTTLExpiryWithFakeClock(t *testing.T) {
 	if got := len(m.Snapshot("s1")); got != 0 {
 		t.Fatalf("human actors expire after 60s of silence, got %d: %+v", got, m.Snapshot("s1"))
 	}
-	// eviction publishes a snapshot
-	f := nextFrame(t, witness, "presence_state", "", 5*time.Second)
-	if actors, _ := f["actors"].([]any); len(actors) != 0 {
-		t.Errorf("TTL eviction must broadcast the remaining snapshot, got %v", f["actors"])
+	// Eviction must be announced, not merely applied — an overlay that goes on
+	// painting a ghost cursor is the failure this guards. Join snapshots are
+	// still in flight from the announcements above, so wait for the one that
+	// says nobody is left rather than for a position in the stream.
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		f := nextFrame(t, witness, "presence_state", "", 5*time.Second)
+		if actors, _ := f["actors"].([]any); len(actors) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("TTL eviction must broadcast the remaining snapshot, got %v", f["actors"])
+		}
 	}
 }
 
