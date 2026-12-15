@@ -142,6 +142,9 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	httpSrv.Shutdown(ctx)
+	// After the drain: no websocket can re-attach to a pooled language server
+	// now, so the children and the presence sweeper can go.
+	srv.Close()
 }
 
 // tokenPrefix returns up to 8 chars of the token for the startup log —

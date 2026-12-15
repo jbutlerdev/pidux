@@ -22,3 +22,6 @@ android/app/*.aab
 .idea/
 .vscode/
 daemon/daemon.log
+# the pidux-ide vscode fork: a nested checkout of microsoft/vscode (branch pidux-ide)
+# vendored into this tree for development, never committed here.
+pidux-ide/
