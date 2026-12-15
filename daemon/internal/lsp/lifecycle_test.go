@@ -7,7 +7,10 @@ package lsp
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -265,4 +268,115 @@ func TestLSPSocketKeepalivePing(t *testing.T) {
 	if mustStr(t, readMsg(t, c, 5*time.Second)["id"]) != "5" {
 		t.Fatal("request after a keepalive was lost")
 	}
+}
+
+// The lifecycle guard matched on the *shape* of the frame — shutdown only in
+// its request form, exit only in its notification form — so the off-spec
+// spellings walked straight through to the child. The LSP spec tells servers to
+// be lenient about exactly this, so one buggy or hostile window could take the
+// shared language server down for every other window.
+func TestOffSpecLifecycleFramesDoNotReachChild(t *testing.T) {
+	p := NewPool()
+	defer p.Close()
+	py, args, cwd, markDir := fakeLS(t)
+	es, err := p.Ensure(py, args, cwd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := servePool(t, p)
+	c := dialLSP(t, srv, es.LSPID)
+	os.Remove(filepath.Join(markDir, "exit"))
+
+	// shutdown as a notification, exit as a request: both are protocol-illegal
+	// and both used to reach the child.
+	sendMsg(t, c, map[string]any{"jsonrpc": "2.0", "method": "shutdown"})
+	sendMsg(t, c, map[string]any{"jsonrpc": "2.0", "id": 77, "method": "exit"})
+	sendMsg(t, c, map[string]any{"jsonrpc": "2.0", "id": 78, "method": "echo"})
+
+	var answered, echoed map[string]json.RawMessage
+	for i := 0; i < 6; i++ {
+		m := readMsg(t, c, 5*time.Second)
+		switch mustStr(t, m["id"]) {
+		case "77":
+			answered = m
+		case "78":
+			echoed = m
+		}
+		if answered != nil && echoed != nil {
+			break
+		}
+	}
+	if answered == nil {
+		t.Fatal("nobody answered the request-form exit — the sending window waits forever")
+	}
+	if _, isError := answered["error"]; isError {
+		t.Errorf("the daemon answered exit with an error: %v", answered)
+	}
+	if echoed == nil {
+		t.Fatal("the language server never answered; it died")
+	}
+	if markerExists(markDir, "exit") {
+		t.Fatal("the child saw exit: one window killed everybody's language server")
+	}
+	for _, n := range resultOf(t, echoed).State.Notifs {
+		if n.Method == "shutdown" || n.Method == "exit" {
+			t.Errorf("lifecycle method %q reached the child as a notification", n.Method)
+		}
+	}
+	// Everything else still works after the guard swallowed them.
+	sendMsg(t, c, map[string]any{"jsonrpc": "2.0", "id": 79, "method": "echo"})
+	if mustStr(t, readMsg(t, c, 5*time.Second)["id"]) != "79" {
+		t.Error("the pooled server stopped answering")
+	}
+}
+
+// The contract promises SIGKILL after a grace period, and the code looked like
+// it did that — but reap() called died(), which cleared pr.alive, and the kill
+// timer required pr.alive. So a server that ignores exit (a wedged node
+// wrapper, the very case the grace exists for) leaked its process group, and
+// its file watches, for the life of the daemon.
+func TestStubbornServerIsKilledAfterReap(t *testing.T) {
+	p := NewPool()
+	defer p.Close()
+	p.idleTimeout = 50 * time.Millisecond
+	p.killGrace = 300 * time.Millisecond
+	py, args, cwd, _ := fakeLSOpts(t, 0, true)
+	es, err := p.Ensure(py, args, cwd, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := servePool(t, p)
+	c := dialLSP(t, srv, es.LSPID)
+	pr := p.get(es.LSPID)
+	if pr == nil || pr.cmd == nil || pr.cmd.Process == nil {
+		t.Fatal("no pooled process to inspect")
+	}
+	pid := pr.cmd.Process.Pid
+
+	c.Close() // last client out starts the reap
+	waitFor(t, "the stubborn server to be killed after ignoring exit", func() bool {
+		// Signal 0 on the process group: ESRCH means it is really gone, and
+		// checking the group (not just the pid) is what the contract promises.
+		return syscall.Kill(-pid, 0) != nil
+	})
+	if !waitForBool(2*time.Second, func() bool {
+		pr.mu.Lock()
+		defer pr.mu.Unlock()
+		return pr.waited
+	}) {
+		t.Error("cmd.Wait never returned, so the daemon still owns a zombie")
+	}
+}
+
+// waitForBool is waitFor with a short, test-chosen budget for assertions that
+// should already be true by the time the previous wait returned.
+func waitForBool(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
 }

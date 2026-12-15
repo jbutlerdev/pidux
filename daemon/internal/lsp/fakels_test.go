@@ -30,6 +30,7 @@ const fakeLSP = `import json, os, sys, time
 
 MARK = sys.argv[1] if len(sys.argv) > 1 else None
 INIT_DELAY = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+STUBBORN = len(sys.argv) > 3 and sys.argv[3] == "stubborn"
 state = {"cancels": [], "notifs": [], "srv_replies": [], "inits": [], "hangs": []}
 
 
@@ -74,7 +75,8 @@ while True:
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
         elif method == "shutdown":
             mark("shutdown")
-            send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+            if not STUBBORN:
+                send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
         elif method == "crash":
             mark("crash")
             sys.stdout.flush()
@@ -102,7 +104,8 @@ while True:
     elif method is not None:
         if method == "exit":
             mark("exit")
-            break
+            if not STUBBORN:
+                break
         elif method == "$/cancelRequest":
             state["cancels"].append((msg.get("params") or {}).get("id"))
         else:
@@ -117,6 +120,13 @@ while True:
 // deterministic way to test the window that queues behind another's
 // initialize and then loses it. Skips when python3 is unavailable.
 func fakeLS(t *testing.T, initDelayMs ...int) (cmd string, args []string, cwd, markDir string) {
+	return fakeLSOpts(t, last(initDelayMs), false)
+}
+
+// fakeLSOpts is fakeLS with the two knobs some tests need: a slow initialize
+// and a child that ignores the orderly shutdown so the SIGKILL-after-grace is
+// the only thing that can stop it.
+func fakeLSOpts(t *testing.T, initDelayMs int, stubborn bool) (cmd string, args []string, cwd, markDir string) {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -135,7 +145,11 @@ func fakeLS(t *testing.T, initDelayMs ...int) (cmd string, args []string, cwd, m
 	if err := os.MkdirAll(markDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return py, []string{script, markDir, strconv.Itoa(last(initDelayMs))}, cwd, markDir
+	args = []string{script, markDir, strconv.Itoa(initDelayMs)}
+	if stubborn {
+		args = append(args, "stubborn")
+	}
+	return py, args, cwd, markDir
 }
 
 func last(xs []int) int {

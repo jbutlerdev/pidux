@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -164,7 +165,7 @@ func (s *Store) Propose(sessionID, full string, req ProposeReq) (*Change, error)
 		return nil, fmt.Errorf("op must be create, edit or delete (got %q)", req.Op)
 	}
 
-	baseOnDisk, exists, err := readIfExists(full)
+	baseOnDisk, exists, hashed, err := readBase(full, op)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +173,6 @@ func (s *Store) Propose(sessionID, full string, req ProposeReq) (*Change, error)
 	// what the hunks are computed against. Conflating them (storing the buffer
 	// in base_sha256) makes every apply 409 "stale" — and would have let a
 	// client that sends the buffer itself bypass the CAS entirely.
-	hashed := sha256Hex(baseOnDisk)
 	var baseSHA, content *string
 	base := &baseOnDisk
 	switch op {
@@ -421,13 +421,49 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func readIfExists(full string) (string, bool, error) {
+// maxBaseBytes is the same 1 MB the editing surface uses everywhere else; a
+// base above it cannot be previewed anyway.
+const maxBaseBytes = 1 << 20
+
+// readBase returns the file's current text, whether it exists, and the sha256
+// apply will demand of it.
+//
+// A base over the cap is refused rather than slurped: the text exists only to
+// build a preview and apply re-reads it through the capped read path, so
+// reading a 2 GB artifact (a model file, a dataset, a lockfile somebody
+// committed) into memory to diff it is a memory DoS on the one box that runs
+// the daemon. Delete is exempt because it needs no text — only the hash, which
+// is streamed.
+//
+// shortcut: an oversized delete therefore carries no hunk preview (its base
+// text is empty); the UI shows the path and the delete op. Upgrade by showing
+// a "file too large to preview" state if that ever reads as broken.
+func readBase(full, op string) (string, bool, string, error) {
+	st, err := os.Stat(full)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, sha256Hex(""), nil
+	}
+	if err != nil {
+		return "", false, "", err
+	}
+	if st.Size() > maxBaseBytes {
+		if op != OpDelete {
+			return "", false, "", fmt.Errorf("file is %d bytes, over the %d byte preview cap", st.Size(), maxBaseBytes)
+		}
+		f, err := os.Open(full)
+		if err != nil {
+			return "", false, "", err
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return "", false, "", err
+		}
+		return "", true, hex.EncodeToString(h.Sum(nil)), nil
+	}
 	b, err := os.ReadFile(full)
-	if err == nil {
-		return string(b), true, nil
+	if err != nil {
+		return "", false, "", err
 	}
-	if os.IsNotExist(err) {
-		return "", false, nil
-	}
-	return "", false, err
+	return string(b), true, sha256Hex(string(b)), nil
 }
