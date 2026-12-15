@@ -105,6 +105,7 @@ func writeConflict(w http.ResponseWriter, currentSha, currentMtime string) {
 // ---------- Route registration ----------
 
 func (s *Server) registerFSRoutes(mux *http.ServeMux) {
+	mux.Handle("GET /api/fs/roots", s.auth(s.handleFSRoots))
 	mux.Handle("GET /api/fs/stat", s.auth(s.handleFSStat))
 	mux.Handle("GET /api/fs/readdir", s.auth(s.handleFSReaddir))
 	mux.Handle("GET /api/fs/read", s.auth(s.handleFSRead))
@@ -118,6 +119,33 @@ func (s *Server) registerFSRoutes(mux *http.ServeMux) {
 }
 
 // ---------- Handlers ----------
+
+// handleFSRoots answers "which absolute directories may you ask me about".
+//
+// It exists because the client URI carries ONE path (pidux://server/some/path)
+// while every other fs route needs TWO: the configured root and a path under
+// it. Without this, a client has to guess where the split is — and the first
+// guess, sending the same string as both, is rejected by resolveRoot. Listing
+// them also gives the explorer something to hang a tree on.
+//
+// An entry that no longer exists on disk is still listed: the operator
+// configured it, and silence would read as "the daemon is broken" instead of
+// "one of your roots is gone".
+func (s *Server) handleFSRoots(w http.ResponseWriter, r *http.Request) {
+	type rootEntry struct {
+		Path string `json:"path"`
+		Name string `json:"name"`
+	}
+	roots := make([]rootEntry, 0, len(s.cfg.FSRoots))
+	for _, raw := range s.cfg.FSRoots {
+		abs := filepath.Clean(raw)
+		if c, err := canonicalDir(raw); err == nil {
+			abs = c
+		}
+		roots = append(roots, rootEntry{Path: abs, Name: filepath.Base(abs)})
+	}
+	writeJSON(w, 200, map[string]any{"roots": roots})
+}
 
 func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 	root, ok := s.resolveRoot(w, r, r.URL.Query().Get("root"))

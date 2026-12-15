@@ -78,7 +78,7 @@ run "pi extension: node --test (involved-mode gate)" pidux-extensions \
 run "pidux-ide/extensions/pidux-hub: node --test (agent D)" \
     pidux-ide/extensions/pidux-hub "${NODE_TEST[@]}"
 run "pidux-ide/src/vs/workbench/contrib/pidux: node --test (agent E)" \
-    pidux-ide/src/vs/workbench/contrib/pidux "${NODE_TEST[@]}"
+    pidux-ide "${NODE_TEST[@]}" 'test/pidux/unit/*.test.ts'
 
 # --- 3. playwright e2e (skipped unless the harness deps + a build exist) ---
 if [ -d pidux-ide/test/e2e ] && [ -x pidux-ide/node_modules/.bin/playwright ]; then
