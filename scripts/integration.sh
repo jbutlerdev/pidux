@@ -91,12 +91,59 @@ run "pidux-ide/extensions/pidux-hub: node --test (agent D)" \
 run "pidux-ide/src/vs/workbench/contrib/pidux: node --test (agent E)" \
     pidux-ide node --experimental-strip-types --import "$TS_HOOK" --test 'test/pidux/unit/*.test.ts'
 
-# --- 3. playwright e2e (skipped unless the harness deps + a build exist) ---
-if [ -d pidux-ide/test/e2e ] && [ -x pidux-ide/node_modules/.bin/playwright ]; then
-  run "pidux-ide: playwright e2e" pidux-ide node_modules/.bin/playwright test test/e2e/pidux.spec.ts
+# --- 3. real-host smoke: the adapters inside a real extension host, against a
+# real daemon. This is the only surface that can say whether a save really goes
+# through the compare-and-swap or whether a language server was handed a usable
+# cwd — the node suites cannot import "vscode" — and it is what found the bugs
+# the mocks agreed with (the doubled language-server root, ENOENT treated as
+# fatal on save, a status badge that never repainted). It self-skips with the
+# reason when its four prerequisites are absent, so it stays honest on a box
+# that only has the Go tree: a "SKIP (no built workbench)" line is a fact, an
+# unrunnable check nobody remembers to run is a rumour.
+SMOKE_SKIP=""
+SMOKE_URL="${PIDUX_SMOKE_URL:-http://127.0.0.1:8899}"
+[ -f pidux-ide/test/pidux/smoke.sh ] || SMOKE_SKIP="test/pidux/smoke.sh is missing"
+[ -z "$SMOKE_SKIP" ] && [ ! -d pidux-ide/.build/electron ] && SMOKE_SKIP="no built workbench (.build/electron — run the fork's electron task first)"
+[ -z "$SMOKE_SKIP" ] && [ -z "${DISPLAY:-}" ] && SMOKE_SKIP="no DISPLAY (run under xvfb-run)"
+if [ -z "$SMOKE_SKIP" ] && ! curl -fsS -m 3 -o /dev/null "$SMOKE_URL/api/health" 2>/dev/null; then
+  SMOKE_SKIP="no piduxd answering $SMOKE_URL/api/health"
+fi
+if [ -n "$SMOKE_SKIP" ]; then
+  echo "==> pidux-ide: real-host smoke (extension host + real daemon)"
+  echo "    SKIP ($SMOKE_SKIP)"
+  record "pidux-ide: real-host smoke (extension host + real daemon)" SKIP "$SMOKE_SKIP"
 else
-  record "pidux-ide: playwright e2e" SKIP "playwright not installed (npm i -D @playwright/test in pidux-ide/)"
-  echo "==> pidux-ide: playwright e2e — SKIP (playwright not installed)"
+  run "pidux-ide: real-host smoke (extension host + real daemon)" pidux-ide bash test/pidux/smoke.sh
+fi
+
+# --- 4. playwright e2e (skipped unless the harness deps + a build exist) ---
+# Not `run`: playwright exits 0 when every test in the file skipped — and every
+# one of them skipped the first time this was wired up, so the harness printed
+# PASS for a suite that ran nothing. The specs skip themselves with a reason
+# ("e2e environment unavailable: …"), so a suite that ran zero tests is reported
+# as a SKIP carrying that reason, never as a PASS.
+PW_NAME="pidux-ide: playwright e2e"
+if [ ! -d "$ROOT/pidux-ide/test/e2e" ] || [ ! -x "$ROOT/pidux-ide/node_modules/.bin/playwright" ]; then
+  echo "==> ${PW_NAME}"
+  echo "    SKIP (playwright not installed — npm i -D @playwright/test in pidux-ide/)"
+  record "$PW_NAME" SKIP "playwright not installed (npm i -D @playwright/test in pidux-ide/)"
+else
+  pwlog="$(mktemp /tmp/pidux-pw-XXXXXX.log)"; pwrc=0
+  echo "==> ${PW_NAME}"
+  ( cd pidux-ide && node_modules/.bin/playwright test test/e2e/pidux.spec.ts ) >"$pwlog" 2>&1 || pwrc=$?
+  npass="$(grep -oE '[0-9]+ passed' "$pwlog" | tail -1 | grep -oE '[0-9]+' || true)"
+  reason="$(grep -oE 'e2e environment unavailable: [^)]*' "$pwlog" | head -1 || true)"
+  if [ $pwrc -eq 0 ] && [ "${npass:-0}" -eq 0 ]; then
+    echo "    SKIP (0 tests ran — ${reason:-the specs skipped themselves})"
+    record "$PW_NAME" SKIP "${reason:-0 tests ran}"
+  elif [ $pwrc -ne 0 ]; then
+    echo "    FAIL (exit $pwrc) — tail:"; tail -n 25 "$pwlog" | sed 's/^/      /'
+    record "$PW_NAME" FAIL "$(tail -n 5 "$pwlog" | tr '\n' ' ')"
+  else
+    echo "    PASS ($npass test(s))"
+    record "$PW_NAME" PASS "$npass passed"
+  fi
+  if [ -n "${KEEP_LOGS:-}" ]; then mv "$pwlog" /tmp/pidux-pw.log; else rm -f "$pwlog"; fi
 fi
 
 # --- summary ---
