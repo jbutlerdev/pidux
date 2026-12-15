@@ -359,7 +359,13 @@ func TestIdleReapFires(t *testing.T) {
 	p := NewPool()
 	defer p.Close()
 	p.idleTimeout = 120 * time.Millisecond // injectable: no 5-minute sleep
-	p.killGrace = 50 * time.Millisecond
+	// killGrace stays at production (5s). This test asserts the ORDERLY path —
+	// the child itself recorded shutdown+exit — and the SIGKILL fallback is
+	// real now, so shrinking the grace lets it win against a busy runner's
+	// scheduler: CI saw the child killed before it ever read stdin, so the
+	// markers never appeared and the wait timed out at 10s. The kill path has
+	// its own test, with a child that never reads
+	// (TestStubbornServerIsKilledAfterReap).
 	py, args, cwd, markDir := fakeLS(t)
 	os.Remove(filepath.Join(markDir, "shutdown"))
 	os.Remove(filepath.Join(markDir, "exit"))
