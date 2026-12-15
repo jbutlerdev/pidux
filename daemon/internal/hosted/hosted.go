@@ -459,6 +459,14 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 	if deliverAs == "" && m.IsCompacting(id) {
 		return m.enqueue(id, text, images, "compaction in flight"), nil
 	}
+	// Mark the session running BEFORE the command goes out. pi writes event
+	// frames and RPC responses on separate paths, so a fast child's
+	// agent_settled can arrive while the response is still in flight; writing
+	// "running" afterwards stamped the row back over the "idle" the settled
+	// handler had just written, and nothing set it back — a permanent spinner.
+	// (integration.TestFastTurnDoesNotStickTheRowOnRunning drives that order.)
+	m.db.SetSessionStatus(id, "running")
+	m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
 	resp, err := m.Command(id, cmd, 30*time.Second)
 	if err != nil {
 		// pi refuses prompts while compaction runs ("Cannot submit a prompt
@@ -466,15 +474,18 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 		// babysit retries for an LLM call they cannot see: hold the message
 		// here and deliver it when the session frees up.
 		if deliverAs == "" && strings.Contains(err.Error(), "compaction is in progress") {
+			// The turn never started; the row must not sit on "running".
+			m.db.SetSessionStatus(id, "idle")
+			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
 			return m.enqueue(id, text, images, "pi refused during compaction"), nil
 		}
 		return resp, err
 	}
-	// "handled" means an extension command consumed the prompt: no agent
-	// run starts, so the session must stay idle instead of flashing running.
-	if Disposition(resp) != "handled" {
-		m.db.SetSessionStatus(id, "running")
-		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+	// "handled" means an extension command consumed the prompt: no agent run
+	// ever started, so undo the running state we optimistically published.
+	if Disposition(resp) == "handled" {
+		m.db.SetSessionStatus(id, "idle")
+		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
 	}
 	return resp, nil
 }
