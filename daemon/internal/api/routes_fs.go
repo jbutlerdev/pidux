@@ -5,6 +5,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -495,6 +496,9 @@ func statusFromErr(err error) int {
 	}
 	if os.IsPermission(err) {
 		return http.StatusForbidden
+	}
+	if errors.Is(err, fsx.ErrNeedBaseSha) {
+		return http.StatusBadRequest
 	}
 	msg := err.Error()
 	if strings.Contains(msg, "not empty") || strings.Contains(msg, "already exists") {
