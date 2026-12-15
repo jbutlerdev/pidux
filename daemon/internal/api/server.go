@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/jbutlerdev/pidux/daemon/internal/changes"
 	"github.com/jbutlerdev/pidux/daemon/internal/components"
 	"github.com/jbutlerdev/pidux/daemon/internal/config"
 	"github.com/jbutlerdev/pidux/daemon/internal/cron"
@@ -59,6 +60,9 @@ type Server struct {
 
 	// per-session goal checklists (rendered as the pidux:goal component)
 	goals *goals.Store
+
+	// proposed_changes queue for involved mode (protocol-v2 §4)
+	changes *changes.Store
 
 	// ttsS is the server-side speech engine (config, cache, prefetch worker).
 	ttsS *tts.Service
@@ -101,6 +105,7 @@ func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.M
 	srv := &Server{cfg: cfg, db: d, hub: h, tails: t, hosted: hm, nameg: ng, cron: cs, web: web,
 		comps:       components.NewStore(),
 		goals:       goals.NewStore(d),
+		changes:     changes.NewStore(d),
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
 	// TTS lives here so every device gets the same voice, the same cache and
@@ -307,6 +312,10 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if s.hosted.IsHosted(id) {
 		_ = s.hosted.Stop(id)
 	}
+	// An involved+worktree session's tree is disposable and belongs to the
+	// session: deleting the row must take it with it, not wait for the next
+	// daemon start's prune sweep.
+	s.hosted.RemoveWorktree(id)
 	s.tails.Unwatch(id)
 	s.comps.DropSession(id)
 	if purge {

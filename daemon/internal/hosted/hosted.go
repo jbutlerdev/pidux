@@ -128,6 +128,7 @@ func (m *Manager) ResumeAll() {
 		log.Printf("resume-all: list: %v", err)
 		return
 	}
+	m.PruneWorktrees() // crash leftovers from deleted sessions
 	var woke, failed int
 	for _, s := range sessions {
 		if s.Mode != "hosted" || s.Archived {
@@ -208,6 +209,10 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return fmt.Errorf("cwd does not exist: %s", cwd)
 	}
+	// protocol-v2 §4 involved+worktree: the child may run in an ephemeral git
+	// worktree while the session row keeps the real cwd (apply targets it).
+	// "Where pi lives" uses childCwd; "the user's project" stays cwd.
+	childCwd := m.childCwd(id, cwd)
 
 	args := []string{"--mode", "rpc", "--session-id", id}
 	if name != "" {
@@ -228,7 +233,7 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 	}
 
 	cmd := exec.Command(m.piBin, args...)
-	cmd.Dir = cwd
+	cmd.Dir = childCwd
 	cmd.Env = append(os.Environ(), "PIDUX_HOSTED=1")
 	// Hosted children get a guard bin dir first on PATH: systemctl/pkill/killall
 	// shims that refuse to let a child stop/restart the daemon that owns it
@@ -291,7 +296,7 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 
 	go m.readLoop(p)
 	go m.waitExit(p)
-	go m.attachTail(id, cwd)
+	go m.attachTail(id, childCwd)
 
 	if prompt != "" {
 		go func() {
@@ -848,6 +853,13 @@ func (m *Manager) waitExit(p *Proc) {
 	}
 	m.db.SetSessionStatus(p.SessionID, status)
 	m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": status}))
+	// protocol-v2 §4: a worktree is disposable. server.go is frozen for this
+	// build, so session deletion is noticed here — after a delete the row is
+	// gone (purge) or "closed" (archive). A child that never ran at all is
+	// caught by the PruneWorktrees sweep in ResumeAll.
+	if s, _ := m.db.GetSession(p.SessionID); s == nil || s.Status == "closed" {
+		m.RemoveWorktree(p.SessionID)
+	}
 	if err != nil {
 		log.Printf("hosted %s exited: %v", p.SessionID, err)
 	}
