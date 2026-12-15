@@ -346,7 +346,17 @@ func TestAgentPresenceFromSessionJSONL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.OnEntries("s1", "hosted", entries)
+	m.OnEntries(d, h, "s1", "hosted", entries)
+
+	// A batch from a *different* daemon's store must be ignored even though it
+	// carries the same session id: the hook is process-wide, and two daemons
+	// in one process can each own a session called "s1".
+	other, err := db.Open(filepath.Join(t.TempDir(), "other.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	m.OnEntries(other, h, "s1", "hosted", entries)
 
 	// The writes publish the agent on their files; read/write/edit only, and
 	// bash keeps the last file rather than inventing one.
@@ -362,7 +372,7 @@ func TestAgentPresenceFromSessionJSONL(t *testing.T) {
 
 	// A history import must never publish presence: that would resurrect
 	// actors for edits made months ago.
-	m.OnEntries("s1", "history", entries)
+	m.OnEntries(d, h, "s1", "history", entries)
 	if got := m.Snapshot("s1"); len(got) == 0 {
 		t.Fatal("history must be ignored, not clear live state")
 	}
@@ -393,7 +403,7 @@ func TestAgentPresenceIgnoresGarbage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.OnEntries("s9", "live", entries)
+	m.OnEntries(d, nil, "s9", "live", entries) // the hub is not consulted here
 	if got := m.Snapshot("s9"); len(got) != 0 {
 		t.Errorf("no tool call means no agent presence, got %+v", got)
 	}

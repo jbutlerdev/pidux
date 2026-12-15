@@ -30,7 +30,9 @@ import (
 	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
+	"github.com/jbutlerdev/pidux/daemon/internal/lsp"
 	"github.com/jbutlerdev/pidux/daemon/internal/namegen"
+	"github.com/jbutlerdev/pidux/daemon/internal/presence"
 	"github.com/jbutlerdev/pidux/daemon/internal/tail"
 )
 
@@ -63,6 +65,15 @@ type Server struct {
 
 	// proposed_changes queue for involved mode (protocol-v2 §4)
 	changes *changes.Store
+
+	// Remote language-server pool and the presence table (protocol-v2 §2/§3).
+	// Daemon-scoped but NOT package-level, as they were first written: with
+	// two Servers in one process (the integration harness boots two daemons)
+	// a shared pool means one Server.Close() killed the other's language
+	// servers, and a shared presence hook meant the last daemon registered
+	// received the others' agent activity.
+	lspP     *lsp.Pool
+	presence *presence.Manager
 
 	// ttsS is the server-side speech engine (config, cache, prefetch worker).
 	ttsS *tts.Service
@@ -106,6 +117,8 @@ func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.M
 		comps:       components.NewStore(),
 		goals:       goals.NewStore(d),
 		changes:     changes.NewStore(d),
+		lspP:        lsp.NewPool(),
+		presence:    presence.NewManager(d, h),
 		extUpgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
 		lastPrompts: map[string]promptStamp{}, cmdCache: map[string]cmdCacheEntry{}}
 	// TTS lives here so every device gets the same voice, the same cache and
@@ -1510,9 +1523,9 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 // language servers (children that would otherwise outlive us) and the presence
 // sweeper. Call it after the http server has drained.
 func (s *Server) Close() {
-	LSPPool().Close()
-	if presenceMgr != nil {
-		presenceMgr.Close()
+	s.lspP.Close()
+	if s.presence != nil {
+		s.presence.Close()
 	}
 }
 

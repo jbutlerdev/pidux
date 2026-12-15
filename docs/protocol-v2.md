@@ -89,6 +89,25 @@ Rules:
 - `search` and `find` are bounded by 20 s per `rg` run; an expired search is
   an **error**, never a short result set — a truncated list rendered as
   complete is worse than a failure the IDE can show.
+- `rm` and `rename` refuse the **root itself**: `path`/`from` cleaning to the
+  root (i.e. `"."`, which is the legal sentinel for `stat`/`readdir`) is a
+  `400`. Without that rule `{"path":".","recursive":true}` is a one-call,
+  no-CAS `rm -rf` of everything the token authorizes, `.git` and dotfiles
+  included.
+- An `Entry` carries `sha256` only when the client could actually `read` the
+  file: entries above the 1 MiB read cap report `size` with **no** `sha256`,
+  and a dot-prefixed name is listed (when `includeHidden`) but never hashed —
+  a content hash of a file `read`/`stat` refuse is a verify-the-guess oracle
+  for whatever secret it holds. Names whose contents are credentials (private
+  keys, `.env`, `.ssh`, …) never appear in a listing at all, hidden or not:
+  what cannot be read must not be enumerable. Clients must therefore treat an
+  absent `sha256` as "not editable here", not as "no conflict check needed".
+- No path may leave its root **through a symlink**, including one that does
+  not exist yet: what exists of a requested path is resolved and required to
+  stay under the root, so a symlinked directory inside a workspace (a clone
+  that carries one, or a `ln -s /etc sshd` from the agent's own bash) is not an
+  arbitrary-write primitive. A leaf that is itself a symlink — live or
+  dangling — is refused.
 - `search` shells out to `rg --json` (no hand-rolled matcher), capped at
   `max` (default 500, hard cap 5000) matches and 20s. `include` is an rg
   `--glob`. `regex=true` passes the query through, otherwise it is
@@ -121,7 +140,11 @@ GET  /api/lsp/{lsp_id}     WS: raw LSP JSON-RPC frames (Content-Length framing
   different `cmd` (a wrapper script is enough).
 - **The daemon owns the server lifecycle, not the client.** A client's
   `shutdown` request is answered locally (`result: null`) and never reaches
-  the child; its `exit` notification is dropped. Without this, the ordinary
+  the child; its `exit` notification is dropped. Neither form is forwarded in
+  either *shape*: `shutdown` sent as a notification and `exit` sent as a
+  request — both off-spec, both accepted by lenient servers — are swallowed
+  the same way, because a guard against a client we do not trust cannot depend
+  on the shape of the frame it sent. Without this, the ordinary
   act of closing one editor window — every LSP client sends `shutdown`+`exit`
   on dispose — would kill the language server out from under every other
   client and defeat idle reaping. Only the reaper (or `Pool.Close`) shuts a
@@ -247,6 +270,11 @@ type ProposeReq = { path, op, tool_call_id?, base_sha256?, content?, diff? }
   `base_sha256` — otherwise `409 {"error":"stale"}`. Applying is the same
   code path for `virtual` and `worktree` (the target is always the *session
   cwd*), so one implementation serves both.
+- A base file above the 1 MiB preview cap is **refused** (`400`) for
+  `edit`/`create`: the base text exists only to build a preview, and a diff
+  nobody can render is not a review — so the daemon will not read a 2 GB
+  artifact into memory to make one. `delete` is exempt (it needs no text, only
+  the hash, which is streamed) and simply carries no hunks.
 - `apply` re-checks `resolveEditPath` + the current sha256 at apply time (the
   agent may have touched the file since the proposal) and writes atomically.
 - `steer` applies nothing; it queues a prompt on the session

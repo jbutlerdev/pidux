@@ -123,7 +123,11 @@ func (e *ConflictErr) Error() string {
 
 // ---------- Logic ----------
 
-const maxBytes = 1 << 20 // 1 MiB cap (inherited from files.go semantics)
+// MaxBytes is the one editing cap for the whole filesystem surface: read,
+// write, and every hash that implies a readable file. api and changes alias
+// it rather than restating 1<<20, so "what can the client actually read" has
+// a single answer.
+const MaxBytes = 1 << 20
 
 // SensitiveNames are off-limits even inside an authorized root: never read,
 // never written, never listed. Each spelling is listed literally rather than
@@ -191,7 +195,7 @@ func fileEntry(root, abs, rel string) (Entry, error) {
 		Size:  li.Size(),
 		Mtime: li.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
 	}
-	if e.Type == "file" && li.Size() <= maxBytes && !strings.HasPrefix(e.Name, ".") && !IsSensitiveName(e.Name) {
+	if e.Type == "file" && li.Size() <= MaxBytes && !strings.HasPrefix(e.Name, ".") && !IsSensitiveName(e.Name) {
 		// Hashed only when the client could actually read the file (§1 caps
 		// read at 1 MiB — hashing a 2 GB artifact per directory refresh, per
 		// window, is a memory DoS with no upside) and never for a dotfile:
@@ -261,7 +265,7 @@ func Read(root, abs, rel string) (FileBody, error) {
 	if st.IsDir() {
 		return FileBody{}, fmt.Errorf("path is a directory")
 	}
-	if st.Size() > maxBytes {
+	if st.Size() > MaxBytes {
 		return FileBody{}, fmt.Errorf("file exceeds the 1 MiB cap")
 	}
 	b, err := os.ReadFile(abs)
@@ -283,7 +287,7 @@ func Read(root, abs, rel string) (FileBody, error) {
 // If the file exists and caller passes empty sha256 → conflict.
 // If content is byte-identical → success without sha required.
 func Write(root, abs, rel string, text, sha256 string, mkdir bool) (newSha, newMtime string, err error) {
-	if len(text) > maxBytes {
+	if len(text) > MaxBytes {
 		return "", "", fmt.Errorf("content exceeds the 1 MiB cap")
 	}
 	curBytes, readErr := os.ReadFile(abs)

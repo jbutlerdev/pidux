@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"encoding/json"
+	"sync"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
@@ -11,11 +12,32 @@ import (
 // (live sessions only). Used for auto-naming.
 var OnNewMessage func(sessionID, role, mode string)
 
-// OnEntries, when set, is called once per ProcessEntries batch with the
-// entries as parsed. Protocol-v2 §3 presence derives synthetic agent actors
-// from tool calls here, so no second jsonl tailer is needed. It also sees
-// history imports — callers filter on mode.
-var OnEntries func(sessionID, mode string, entries []*Entry)
+// Entries hooks are called once per ProcessEntries batch with the entries as
+// parsed. Protocol-v2 §3 presence derives synthetic agent actors from tool
+// calls here, so no second jsonl tailer is needed. Hooks also see history
+// imports — callers filter on mode.
+//
+// A list, not one assignment: the integration harness boots more than one
+// Server per process, and a single slot meant the last daemon to register
+// silently took the others' presence. Guarded because a Server can be
+// constructed while another daemon is already tailing.
+//
+// Each hook is handed the store the batch was written to, because a hook that
+// serves one daemon must be able to tell that the batch belongs to another —
+// session ids are not unique across daemons, so the id alone cannot decide.
+type EntriesHook func(d *db.DB, h *hub.Hub, sessionID, mode string, entries []*Entry)
+
+var (
+	entriesMu    sync.Mutex
+	entriesHooks []EntriesHook
+)
+
+// AddEntriesHook installs a ProcessEntries observer.
+func AddEntriesHook(fn EntriesHook) {
+	entriesMu.Lock()
+	entriesHooks = append(entriesHooks, fn)
+	entriesMu.Unlock()
+}
 
 // ProcessEntries stores parsed entries and broadcasts realtime events.
 // The session row is created on the fly from the header entry if missing.
@@ -81,8 +103,14 @@ func ProcessEntries(d *db.DB, h *hub.Hub, sessionID, path, mode string, entries 
 			}
 		}
 	}
-	if OnEntries != nil && len(entries) > 0 {
-		OnEntries(sessionID, mode, entries)
+	if len(entries) > 0 {
+		entriesMu.Lock()
+		fs := make([]EntriesHook, len(entriesHooks))
+		copy(fs, entriesHooks)
+		entriesMu.Unlock()
+		for _, fn := range fs {
+			fn(d, h, sessionID, mode, entries)
+		}
 	}
 	return stored
 }

@@ -30,6 +30,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/fsx"
 )
 
 // Status values, exactly as they cross the wire.
@@ -421,9 +422,9 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// maxBaseBytes is the same 1 MB the editing surface uses everywhere else; a
-// base above it cannot be previewed anyway.
-const maxBaseBytes = 1 << 20
+// maxBaseBytes is the editing cap itself (fsx owns the number); a base above
+// it cannot be previewed anyway.
+const maxBaseBytes = fsx.MaxBytes
 
 // readBase returns the file's current text, whether it exists, and the sha256
 // apply will demand of it.
