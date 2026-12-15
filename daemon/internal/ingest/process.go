@@ -11,6 +11,12 @@ import (
 // (live sessions only). Used for auto-naming.
 var OnNewMessage func(sessionID, role, mode string)
 
+// OnEntries, when set, is called once per ProcessEntries batch with the
+// entries as parsed. Protocol-v2 §3 presence derives synthetic agent actors
+// from tool calls here, so no second jsonl tailer is needed. It also sees
+// history imports — callers filter on mode.
+var OnEntries func(sessionID, mode string, entries []*Entry)
+
 // ProcessEntries stores parsed entries and broadcasts realtime events.
 // The session row is created on the fly from the header entry if missing.
 // Returns the number of new messages stored.
@@ -74,6 +80,9 @@ func ProcessEntries(d *db.DB, h *hub.Hub, sessionID, path, mode string, entries 
 				broadcastSession(d, h, sessionID)
 			}
 		}
+	}
+	if OnEntries != nil && len(entries) > 0 {
+		OnEntries(sessionID, mode, entries)
 	}
 	return stored
 }
