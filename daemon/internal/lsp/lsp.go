@@ -414,21 +414,29 @@ func (pr *proc) routeClientFrame(cl *client, raw []byte) (toChild, toClient []by
 	if !pr.alive {
 		return nil, nil
 	}
-	switch {
-	case hasID && hasMethod: // client request → rewrite the id
-		var meth string
-		_ = json.Unmarshal(m["method"], &meth)
-		isInit := false
-		switch meth {
-		case "shutdown":
-			// The daemon owns this server's lifecycle (§2 idle reap). Every LSP
-			// client sends shutdown+exit when its window closes, and forwarding
-			// that would pull the language server out from under every other
-			// client — so answer it here and let only the reaper shut down.
+	// The daemon owns this server's lifecycle (§2: only the idle reaper or
+	// Pool.Close may shut it down). Every LSP client sends shutdown+exit when
+	// its window closes, and forwarding either would pull the language server
+	// out from under every other client. Match on the method name ALONE: a
+	// client that sends shutdown as a notification, or exit as a request, is
+	// off-spec — and a guard against a client we do not trust must not depend
+	// on the shape of the frame it sent.
+	var meth string
+	_ = json.Unmarshal(m["method"], &meth)
+	switch meth {
+	case "shutdown", "exit":
+		if hasID {
+			// Answer it, so a closing window is not left waiting on a reply.
 			if b, err := localReply(idRaw, map[string]json.RawMessage{"result": json.RawMessage(`null`)}); err == nil {
 				return nil, b
 			}
-			return nil, nil
+		}
+		return nil, nil
+	}
+	switch {
+	case hasID && hasMethod: // client request → rewrite the id
+		isInit := false
+		switch meth {
 		case "initialize":
 			if pr.initResult != nil {
 				if b, err := localReply(idRaw, map[string]json.RawMessage{"result": pr.initResult}); err == nil {
@@ -463,12 +471,6 @@ func (pr *proc) routeClientFrame(cl *client, raw []byte) (toChild, toClient []by
 		return b, nil
 
 	default: // notification, forwarded verbatim…
-		var meth string
-		_ = json.Unmarshal(m["method"], &meth)
-		if meth == "exit" {
-			// Same rule as shutdown: exit is the reaper's, not a client's.
-			return nil, nil
-		}
 		if meth == "$/cancelRequest" {
 			// …except the id inside params, which is rewritten identically to
 			// a request id, or the child would cancel another client's work.
@@ -624,7 +626,12 @@ func (pr *proc) reap() {
 	go func() {
 		time.Sleep(pr.pool.killGrace)
 		pr.mu.Lock()
-		stillRunning := pr.alive && !pr.waited
+		// Deliberately not pr.alive: died() at the bottom of reap() clears that
+		// flag the instant we ask the child to leave, so requiring it made this
+		// timer dead code and a server that ignores exit leaked its process
+		// group (and its file watches) for the life of the daemon. `waited` is
+		// the only truth — the watchdog sets it when cmd.Wait() returns.
+		stillRunning := !pr.waited
 		pr.mu.Unlock()
 		if stillRunning {
 			log.Printf("lsp: %s ignored exit, killing its process group", pr.id)

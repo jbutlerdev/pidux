@@ -29,14 +29,14 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/jbutlerdev/pidux/daemon/internal/fsx"
 )
 
 const editMaxBytes = 1 << 20 // 1 MB, read and write alike
 
-// sensitiveNames are never readable or writable even inside the cwd —
-// dot-component rule covers most of them; these guard against a
-// non-dotted slip (and are cheap).
-var sensitiveNames = []string{"id_rsa", "id_ed25519", ".env", "shadow", "passwd"}
+// The never-readable/writable/listable names live in fsx, shared with the
+// explorer listing, so the read rule and the listing rule cannot drift.
 
 func hashBytes(b []byte) string {
 	h := sha256.Sum256(b)
@@ -75,36 +75,52 @@ func resolveEditPath(cwd, rel string) (string, error) {
 		if strings.HasPrefix(comp, ".") {
 			return "", fmt.Errorf("dotfiles and dot-directories are off-limits (%s)", comp)
 		}
-		lower := strings.ToLower(comp)
-		for _, s := range sensitiveNames {
-			if lower == strings.TrimPrefix(s, ".") {
-				return "", fmt.Errorf("%s is off-limits", s)
-			}
+		if fsx.IsSensitiveName(comp) {
+			return "", fmt.Errorf("%s is off-limits", comp)
 		}
 	}
 	full := filepath.Join(cwd, strings.TrimPrefix(clean, "/"))
 
-	// No symlink hop: neither an existing component may be a link, nor may
-	// the resolved target escape the cwd.
-	if real, err := filepath.EvalSymlinks(full); err == nil {
-		rcwd, rerr := filepath.EvalSymlinks(cwd)
-		if rerr != nil {
-			return "", errors.New("session directory unavailable")
-		}
-		if real != rcwd && !strings.HasPrefix(real, rcwd+string(filepath.Separator)) {
-			return "", errors.New("path escapes the session directory via symlink")
-		}
-		if st, serr := os.Lstat(full); serr == nil && st.Mode()&os.ModeSymlink != 0 {
+	rcwd, rerr := filepath.EvalSymlinks(cwd)
+	if rerr != nil {
+		return "", errors.New("session directory unavailable")
+	}
+	if st, serr := os.Lstat(full); serr == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
 			return "", errors.New("symlinks cannot be edited")
 		}
-	}
-	// A HARD link is not a symlink: it is a real file whose inode also
-	// lives outside the session. Same escape, same refusal — but only for
-	// existing files (a fresh multi-link file is still ours).
-	if st, serr := os.Lstat(full); serr == nil && st.Mode().IsRegular() {
-		if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Nlink > 1 {
-			return "", errors.New("hard-linked files cannot be edited")
+		// A HARD link is not a symlink: it is a real file whose inode also
+		// lives outside the session. Same escape, same refusal — but only for
+		// existing files (a fresh multi-link file is still ours).
+		if st.Mode().IsRegular() {
+			if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Nlink > 1 {
+				return "", errors.New("hard-linked files cannot be edited")
+			}
 		}
+	}
+
+	// Gate the longest *existing* ancestor rather than only the fully
+	// resolved path: EvalSymlinks fails as soon as the leaf is missing, which
+	// is the normal case when a client creates a file — so resolving only
+	// `full` let writes, mkdirs and rename destinations go *through* a
+	// symlinked parent directory. One symlinked dir inside a root (a git clone
+	// that carries one, or the hosted agent's own `ln -s /etc sshd`) would
+	// otherwise be an arbitrary-write primitive outside that root. Whatever
+	// exists of the path must stay under the root; what does not exist yet can
+	// hop nowhere.
+	for cur := full; ; {
+		real, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			if real != rcwd && !strings.HasPrefix(real, rcwd+string(filepath.Separator)) {
+				return "", errors.New("path escapes the session directory via symlink")
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break // nothing of the path exists yet
+		}
+		cur = parent
 	}
 	return full, nil
 }
@@ -177,14 +193,7 @@ func (s *Server) handleFileList(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(name, ".") {
 			continue // dotfiles and .git, .pi, .ssh alike
 		}
-		lower := strings.ToLower(name)
-		skip := false
-		for _, sn := range sensitiveNames {
-			if lower == strings.TrimPrefix(sn, ".") {
-				skip = true
-			}
-		}
-		if skip {
+		if fsx.IsSensitiveName(name) {
 			continue
 		}
 		if de.IsDir() {

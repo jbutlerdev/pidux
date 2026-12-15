@@ -98,6 +98,17 @@ type WatchFrame struct {
 	Events []WatchEvent `json:"events"`
 }
 
+// refuseRoot guards the destructive operations. "." is a legal path for the
+// listing and stat routes (it means the root), so without this, rm
+// {"path":".","recursive":true} was a one-call, no-CAS rm -rf of the entire
+// authorized root — .git and the dotfiles included.
+func refuseRoot(root, abs string) error {
+	if filepath.Clean(abs) == filepath.Clean(root) {
+		return fmt.Errorf("the root itself cannot be removed or renamed")
+	}
+	return nil
+}
+
 // ---------- Errors ----------
 
 // ConflictErr signals a CAS mismatch; routes_fs.go translates it to 409.
@@ -113,6 +124,28 @@ func (e *ConflictErr) Error() string {
 // ---------- Logic ----------
 
 const maxBytes = 1 << 20 // 1 MiB cap (inherited from files.go semantics)
+
+// SensitiveNames are off-limits even inside an authorized root: never read,
+// never written, never listed. Each spelling is listed literally rather than
+// derived, so hiding ".env" does not silently hide "env" (or ".ssh" hide
+// "ssh") at the other end of the shared rule — api's path resolver matches
+// components against this same list, and the two must not drift.
+var SensitiveNames = []string{
+	"id_rsa", "id_ed25519", "id_dsa", "id_ecdsa",
+	"env", ".env", "shadow", "passwd", "credentials", "netrc", ".git-credentials",
+	".ssh", ".aws", ".gnupg",
+}
+
+// IsSensitiveName is exported for api, which refuses these in resolveEditPath.
+func IsSensitiveName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, s := range SensitiveNames {
+		if lower == s {
+			return true
+		}
+	}
+	return false
+}
 
 func hashBytes(b []byte) string {
 	h := sha256.Sum256(b)
@@ -158,7 +191,12 @@ func fileEntry(root, abs, rel string) (Entry, error) {
 		Size:  li.Size(),
 		Mtime: li.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
 	}
-	if e.Type == "file" {
+	if e.Type == "file" && li.Size() <= maxBytes && !strings.HasPrefix(e.Name, ".") && !IsSensitiveName(e.Name) {
+		// Hashed only when the client could actually read the file (§1 caps
+		// read at 1 MiB — hashing a 2 GB artifact per directory refresh, per
+		// window, is a memory DoS with no upside) and never for a dotfile:
+		// the explorer needs the name and mtime of a .env, but a content hash
+		// of a file read/stat refuses is a verify-the-guess oracle.
 		if b, err := os.ReadFile(abs); err == nil {
 			e.Sha256 = hashBytes(b)
 		}
@@ -179,6 +217,11 @@ func Readdir(root, abs, rel string, includeHidden bool) ([]Entry, error) {
 	for _, de := range des {
 		name := de.Name()
 		if !includeHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		if IsSensitiveName(name) {
+			// read and stat refuse these, so listing them would leak which
+			// secrets sit here and whether one changed.
 			continue
 		}
 		childAbs := filepath.Join(abs, name)
@@ -307,6 +350,9 @@ func Write(root, abs, rel string, text, sha256 string, mkdir bool) (newSha, newM
 }
 
 func Rm(root, abs string, recursive bool) error {
+	if err := refuseRoot(root, abs); err != nil {
+		return err
+	}
 	if recursive {
 		return os.RemoveAll(abs)
 	}
@@ -339,6 +385,12 @@ func Rm(root, abs string, recursive bool) error {
 // Directories carry no sha (there is no buffer to hash), so CAS applies to
 // regular files only.
 func Rename(root, fromAbs, toAbs, baseSha string) error {
+	if err := refuseRoot(root, fromAbs); err != nil {
+		return err
+	}
+	if err := refuseRoot(root, toAbs); err != nil {
+		return err
+	}
 	st, err := os.Lstat(fromAbs)
 	if err != nil {
 		return fmt.Errorf("source does not exist")
