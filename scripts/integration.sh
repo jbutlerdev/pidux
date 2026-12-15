@@ -70,7 +70,14 @@ run "daemon: go test -race ./internal/integration (contract suite)" \
     daemon go test "${GOTEST_ARGS[@]}" ./internal/integration/
 
 # --- 2. pi extension suites (node's own test runner, no build step) ---
-NODE_TEST=(node --experimental-strip-types --test '**/*.test.ts' '*.test.ts')
+# --import registers the ".js" -> ".ts" resolver (pidux-ide/test/pidux/tsJsResolver.mjs):
+# the client's value imports use .js specifiers because that is what the compiler
+# and the extension host understand, and plain node has no idea a .js name may
+# exist only as TypeScript. Without the hook, src/remoteFsProvider.ts — the file
+# holding the rename-CAS and path-splitting guards — does not load, and its whole
+# suite is silently absent from the run.
+TS_HOOK="$PWD/pidux-ide/test/pidux/registerTsHooks.mjs"
+NODE_TEST=(node --experimental-strip-types --import "$TS_HOOK" --test '**/*.test.ts' '*.test.ts')
 # Scoped to the involved-mode gate this branch adds; the rest of the directory
 # is main's extensions and their tests are main's job.
 run "pi extension: node --test (involved-mode gate)" pidux-extensions \

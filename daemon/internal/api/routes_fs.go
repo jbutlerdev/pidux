@@ -138,7 +138,17 @@ func (s *Server) handleFSRoots(w http.ResponseWriter, r *http.Request) {
 	}
 	roots := make([]rootEntry, 0, len(s.cfg.FSRoots))
 	for _, raw := range s.cfg.FSRoots {
-		abs := filepath.Clean(raw)
+		// The path a client gets back must be one the client can hand back to us:
+		// §1 defines a root as absolute, and resolveRoot happily accepts a
+		// relative fs_roots entry (canonicalDir resolves it against the daemon's
+		// cwd). Reporting it raw would mean a client can never split a pidux://
+		// path under that root — the explorer cannot mount it, and the error
+		// blames the user's path. Abs works even when the directory is missing or
+		// a symlink we cannot evaluate, which is exactly when canonicalDir fails.
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			abs = filepath.Clean(raw)
+		}
 		if c, err := canonicalDir(raw); err == nil {
 			abs = c
 		}
