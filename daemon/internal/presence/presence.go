@@ -6,6 +6,7 @@ package presence
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -209,7 +210,7 @@ func (m *Manager) upsert(c *hub.Client, f frame) {
 	if m.byClient[c] == nil {
 		m.byClient[c] = map[string][]string{}
 	}
-	if !contains(m.byClient[c][f.SessionID], f.Actor.ID) {
+	if !slices.Contains(m.byClient[c][f.SessionID], f.Actor.ID) {
 		m.byClient[c][f.SessionID] = append(m.byClient[c][f.SessionID], f.Actor.ID)
 	}
 	m.mu.Unlock()
@@ -232,7 +233,7 @@ func (m *Manager) Sweep() {
 				delete(table, id)
 				touched[session] = true
 				for c, owned := range m.byClient {
-					if i := indexOf(owned[session], id); i >= 0 {
+					if i := slices.Index(owned[session], id); i >= 0 {
 						owned[session] = append(owned[session][:i], owned[session][i+1:]...)
 					}
 					if len(owned[session]) == 0 {
@@ -434,22 +435,4 @@ func argPath(args json.RawMessage) string {
 		}
 	}
 	return ""
-}
-
-func contains(s []string, v string) bool {
-	for _, x := range s {
-		if x == v {
-			return true
-		}
-	}
-	return false
-}
-
-func indexOf(s []string, v string) int {
-	for i, x := range s {
-		if x == v {
-			return i
-		}
-	}
-	return -1
 }

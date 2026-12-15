@@ -2,8 +2,12 @@ package hosted
 
 import (
 	"io"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 )
 
 // A hosted child that dies while a command is in flight used to nil-panic
@@ -46,5 +50,39 @@ func TestCommandSurvivesDeathMidFlight(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Command did not return")
+	}
+}
+
+// The stamp-"running"-before-the-command fix (96b26ff) closed the success path
+// and left the error path wide open: a Command that fails — dead child, 30s
+// timeout — returned with the row pinned on "running", and nothing ever set it
+// back. That is the same permanent spinner, now reachable through the branch
+// that actually breaks in production.
+func TestPromptErrorDoesNotStickTheRowOnRunning(t *testing.T) {
+	dir := t.TempDir()
+	d, err := db.Open(filepath.Join(dir, "d.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.UpsertSession(&db.Session{ID: "s1", Mode: "hosted", Cwd: dir,
+		Status: "idle", CreatedAt: "2026-12-15T00:00:00Z", LastActiveAt: "2026-12-15T00:00:00Z"}); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{procs: map[string]*Proc{"s1": nil}, db: d, hub: hub.New()}
+
+	pr, pw := io.Pipe()
+	pr.Close() // the child's stdin reader is gone: every write fails at once
+	m.procs["s1"] = &Proc{SessionID: "s1", stdin: pw, pending: map[string]chan *Response{}, alive: true}
+
+	if _, err := m.Prompt("s1", "hello", ""); err == nil {
+		t.Fatal("the dead child should have failed the prompt")
+	}
+	s, err := d.GetSession("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Status == "running" {
+		t.Fatalf("a prompt that never reached pi left the session spinning on %q forever", s.Status)
 	}
 }

@@ -132,7 +132,7 @@ func (s *Server) handleFSStat(w http.ResponseWriter, r *http.Request) {
 		writeFSErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	e, err := fsx.Stat(root, abs, rel)
+	e, err := fsx.Stat(abs, rel)
 	if err != nil {
 		writeFSErr(w, statusFromErr(err), err.Error())
 		return
@@ -155,7 +155,7 @@ func (s *Server) handleFSReaddir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	includeHidden := r.URL.Query().Get("includeHidden") == "true"
-	entries, err := fsx.Readdir(root, abs, rel, includeHidden)
+	entries, err := fsx.Readdir(abs, rel, includeHidden)
 	if err != nil {
 		writeFSErr(w, statusFromErr(err), err.Error())
 		return
@@ -181,7 +181,7 @@ func (s *Server) handleFSRead(w http.ResponseWriter, r *http.Request) {
 		writeFSErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	fb, err := fsx.Read(root, abs, rel)
+	fb, err := fsx.Read(abs, rel)
 	if err != nil {
 		writeFSErr(w, statusFromErr(err), err.Error())
 		return
@@ -204,7 +204,7 @@ func (s *Server) handleFSWrite(w http.ResponseWriter, r *http.Request) {
 		writeFSErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	newSha, newMtime, err := fsx.Write(root, abs, req.Path, req.Text, req.Sha256, req.Mkdir)
+	newSha, newMtime, err := fsx.Write(abs, req.Path, req.Text, req.Sha256, req.Mkdir)
 	if err != nil {
 		if ce, ok := err.(*fsx.ConflictErr); ok {
 			writeConflict(w, ce.CurrentSha, ce.CurrentMtime)
@@ -296,7 +296,7 @@ func (s *Server) handleFSMkdir(w http.ResponseWriter, r *http.Request) {
 		writeFSErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := fsx.Mkdir(root, abs); err != nil {
+	if err := fsx.Mkdir(abs); err != nil {
 		writeFSErr(w, statusFromErr(err), err.Error())
 		return
 	}

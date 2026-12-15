@@ -71,11 +71,10 @@ type WriteReq struct {
 }
 
 type Hit struct {
-	Path    string `json:"path"`
-	Line    int    `json:"line"`
-	Column  int    `json:"column"`
-	Text    string `json:"text"`
-	Preview string `json:"preview,omitempty"`
+	Path   string `json:"path"`
+	Line   int    `json:"line"`
+	Column int    `json:"column"`
+	Text   string `json:"text"`
 }
 
 type SearchRes struct {
@@ -151,12 +150,21 @@ func IsSensitiveName(name string) bool {
 	return false
 }
 
-func hashBytes(b []byte) string {
+// HashBytes is the sha256 the CAS works in, exported because api's v1 file
+// editor and the proposed-change store must answer with exactly this hash and
+// not a near-copy of it.
+func HashBytes(b []byte) string {
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
 
-func binarySniff(b []byte) bool {
+func hashBytes(b []byte) string { return HashBytes(b) }
+
+// FmtMtime is how an mtime crosses the wire: nanosecond UTC RFC 3339. It was
+// copy-pasted six times, and a change to it is a change to the contract.
+func FmtMtime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z") }
+
+func BinarySniff(b []byte) bool {
 	head := b
 	if len(head) > 8192 {
 		head = head[:8192]
@@ -182,7 +190,7 @@ func entryType(mode os.FileMode) string {
 	}
 }
 
-func fileEntry(root, abs, rel string) (Entry, error) {
+func fileEntry(abs, rel string) (Entry, error) {
 	// Use Lstat so we can classify symlinks; stat for the rest.
 	li, err := os.Lstat(abs)
 	if err != nil {
@@ -193,7 +201,7 @@ func fileEntry(root, abs, rel string) (Entry, error) {
 		Name:  filepath.Base(abs),
 		Type:  entryType(li.Mode()),
 		Size:  li.Size(),
-		Mtime: li.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		Mtime: FmtMtime(li.ModTime()),
 	}
 	if e.Type == "file" && li.Size() <= MaxBytes && !strings.HasPrefix(e.Name, ".") && !IsSensitiveName(e.Name) {
 		// Hashed only when the client could actually read the file (§1 caps
@@ -208,11 +216,11 @@ func fileEntry(root, abs, rel string) (Entry, error) {
 	return e, nil
 }
 
-func Stat(root, abs, rel string) (Entry, error) {
-	return fileEntry(root, abs, rel)
+func Stat(abs, rel string) (Entry, error) {
+	return fileEntry(abs, rel)
 }
 
-func Readdir(root, abs, rel string, includeHidden bool) ([]Entry, error) {
+func Readdir(abs, rel string, includeHidden bool) ([]Entry, error) {
 	des, err := os.ReadDir(abs)
 	if err != nil {
 		return nil, err
@@ -235,7 +243,7 @@ func Readdir(root, abs, rel string, includeHidden bool) ([]Entry, error) {
 		} else {
 			childRel = childRel + "/" + name
 		}
-		e, err := fileEntry(root, childAbs, childRel)
+		e, err := fileEntry(childAbs, childRel)
 		if err != nil {
 			continue
 		}
@@ -257,7 +265,7 @@ func Readdir(root, abs, rel string, includeHidden bool) ([]Entry, error) {
 	return entries, nil
 }
 
-func Read(root, abs, rel string) (FileBody, error) {
+func Read(abs, rel string) (FileBody, error) {
 	st, err := os.Stat(abs)
 	if err != nil {
 		return FileBody{}, err
@@ -272,21 +280,51 @@ func Read(root, abs, rel string) (FileBody, error) {
 	if err != nil {
 		return FileBody{}, err
 	}
-	if binarySniff(b) {
+	if BinarySniff(b) {
 		return FileBody{}, fmt.Errorf("file is not editable text")
 	}
 	return FileBody{
 		Path:   rel,
 		Text:   string(b),
 		Sha256: hashBytes(b),
-		Mtime:  st.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z"),
+		Mtime:  FmtMtime(st.ModTime()),
 	}, nil
 }
 
 // Write performs atomic CAS write. Returns ConflictErr on mismatch.
 // If the file exists and caller passes empty sha256 → conflict.
 // If content is byte-identical → success without sha required.
-func Write(root, abs, rel string, text, sha256 string, mkdir bool) (newSha, newMtime string, err error) {
+// WriteFileAtomic writes content to full through a temp file in the same
+// directory plus a rename, keeping an existing file's mode. It is the only way
+// a daemon write reaches disk: api's v1 editor carried a near-copy of this
+// block, which meant a fix to one had to be remembered for the other.
+func WriteFileAtomic(full, content string) error {
+	dir := filepath.Dir(full)
+	tmp, err := os.CreateTemp(dir, ".pidux-write-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+	mode := os.FileMode(0o644)
+	if st, serr := os.Stat(full); serr == nil {
+		mode = st.Mode().Perm()
+	}
+	if _, err := tmp.Write([]byte(content)); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, full)
+}
+
+func Write(abs, rel, text, sha256 string, mkdir bool) (newSha, newMtime string, err error) {
 	if len(text) > MaxBytes {
 		return "", "", fmt.Errorf("content exceeds the 1 MiB cap")
 	}
@@ -304,14 +342,14 @@ func Write(root, abs, rel string, text, sha256 string, mkdir bool) (newSha, newM
 			st, _ := os.Stat(abs)
 			mt := ""
 			if st != nil {
-				mt = st.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
+				mt = FmtMtime(st.ModTime())
 			}
 			return curSha, mt, nil
 		}
 		st, _ := os.Stat(abs)
 		mt := ""
 		if st != nil {
-			mt = st.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
+			mt = FmtMtime(st.ModTime())
 		}
 		return "", "", &ConflictErr{CurrentSha: curSha, CurrentMtime: mt}
 	}
@@ -321,34 +359,13 @@ func Write(root, abs, rel string, text, sha256 string, mkdir bool) (newSha, newM
 			return "", "", err
 		}
 	}
-	tmp, err := os.CreateTemp(dir, ".pidux-fs-*")
-	if err != nil {
-		return "", "", err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	mode := os.FileMode(0o644)
-	if st, serr := os.Stat(abs); serr == nil {
-		mode = st.Mode().Perm()
-	}
-	if _, err := tmp.Write([]byte(text)); err != nil {
-		tmp.Close()
-		return "", "", err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return "", "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", "", err
-	}
-	if err := os.Rename(tmpName, abs); err != nil {
+	if err := WriteFileAtomic(abs, text); err != nil {
 		return "", "", err
 	}
 	st, _ := os.Stat(abs)
 	mt := ""
 	if st != nil {
-		mt = st.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
+		mt = FmtMtime(st.ModTime())
 	}
 	return hashBytes([]byte(text)), mt, nil
 }
@@ -407,7 +424,7 @@ func Rename(root, fromAbs, toAbs, baseSha string) error {
 		if cur := hashBytes(buf); baseSha != "" && baseSha != cur {
 			mt := ""
 			if cst, cerr := os.Stat(fromAbs); cerr == nil {
-				mt = cst.ModTime().UTC().Format("2006-01-02T15:04:05.000000000Z")
+				mt = FmtMtime(cst.ModTime())
 			}
 			return &ConflictErr{CurrentSha: cur, CurrentMtime: mt}
 		}
@@ -432,7 +449,7 @@ func Rename(root, fromAbs, toAbs, baseSha string) error {
 	return os.Rename(fromAbs, toAbs)
 }
 
-func Mkdir(root, abs string) error {
+func Mkdir(abs string) error {
 	return os.MkdirAll(abs, 0o755)
 }
 

@@ -16,8 +16,6 @@ package api
 //     symlinks in, no symlinks out, no absolute paths, no traversal.
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,7 +26,6 @@ import (
 	"sort"
 	"strings"
 	"syscall"
-	"unicode/utf8"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/fsx"
 )
@@ -38,10 +35,13 @@ const editMaxBytes = fsx.MaxBytes // 1 MB, read and write alike (fsx owns the nu
 // The never-readable/writable/listable names live in fsx, shared with the
 // explorer listing, so the read rule and the listing rule cannot drift.
 
-func hashBytes(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
-}
+// hashBytes / binarySniff / writeFileAtomic are fsx's — aliased rather than
+// copied so the v1 editor and the v2 fs surface cannot drift apart.
+var (
+	hashBytes       = fsx.HashBytes
+	binarySniff     = fsx.BinarySniff
+	writeFileAtomic = fsx.WriteFileAtomic
+)
 
 // resolveEditPath maps a client-relative path onto a safe absolute path
 // under the session cwd. Every rejection is a distinct, learnable message.
@@ -123,19 +123,6 @@ func resolveEditPath(cwd, rel string) (string, error) {
 		cur = parent
 	}
 	return full, nil
-}
-
-func binarySniff(b []byte) bool {
-	head := b
-	if len(head) > 8192 {
-		head = head[:8192]
-	}
-	for _, c := range head {
-		if c == 0 {
-			return true
-		}
-	}
-	return !utf8.Valid(b)
 }
 
 // sessionCwd looks the session up and hands back its working directory.
@@ -308,35 +295,4 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"path": req.Path, "hash": hashBytes([]byte(req.Content))})
-}
-
-// writeFileAtomic puts content at full by writing a temp file in the same
-// directory and renaming over it — a reader never sees a half-written file,
-// and a failed write leaves the old bytes intact. Permissions of an existing
-// file are preserved. Shared with the proposed-changes apply path (protocol-v2
-// §4) so there is exactly one way a daemon write reaches disk.
-func writeFileAtomic(full, content string) error {
-	dir := filepath.Dir(full)
-	tmp, err := os.CreateTemp(dir, ".pidux-edit-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName) // no-op after a successful rename
-	mode := os.FileMode(0o644)
-	if st, serr := os.Stat(full); serr == nil {
-		mode = st.Mode().Perm()
-	}
-	if _, err := tmp.Write([]byte(content)); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, full)
 }

@@ -78,7 +78,9 @@ type ProposeReq struct {
 	ToolCallID string  `json:"tool_call_id,omitempty"`
 	BaseSHA256 *string `json:"base_sha256,omitempty"`
 	Content    *string `json:"content,omitempty"`
-	Diff       string  `json:"diff,omitempty"`
+	// Diff is accepted and ignored: §4 has the daemon compute every hunk, so a
+	// client-computed diff is not trusted (and is not stored anywhere).
+	Diff string `json:"diff,omitempty"`
 }
 
 const ddl = `
@@ -399,28 +401,7 @@ func SteerPrompt(c *Change, hunkIDs []int, comment string) string {
 	return strings.Join(parts, " ")
 }
 
-// Remove drops a session's rows. Not called by the api today: the FK's
-// ON DELETE CASCADE covers purge-deletes, so this only serves callers that
-// clear the queue without deleting the session.
-func (s *Store) Remove(sessionID string) (int, error) {
-	if s.ddlErr != nil {
-		return 0, s.ddlErr
-	}
-	res, err := s.d.Exec(`DELETE FROM proposed_changes WHERE session_id=?`, sessionID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return int(n), nil
-}
-
-// sha256Hex is api.hashBytes (files.go) — the api layer enforces the CAS with
-// it at apply time; this is the same function, kept local because importing
-// internal/api from here would be a cycle.
-func sha256Hex(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:])
-}
+func sha256Hex(s string) string { return fsx.HashBytes([]byte(s)) }
 
 // maxBaseBytes is the editing cap itself (fsx owns the number); a base above
 // it cannot be previewed anyway.
