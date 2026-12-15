@@ -48,6 +48,7 @@ Every path a client sends is relative to its root and re-validated by
 | `GET /api/fs/mkdir` (POST) | `{"root":...,"path":...}` | `{"ok":true}` |
 | `GET /api/fs/search?root=&query=&regex=&case=&include=&max=` | | `{"result":[Hit],"limitReached":bool}` |
 | `GET /api/fs/find?root=&query=&max=` | | `{"paths":[string]}` |
+| `GET /api/fs/roots` | GET | `{"roots":[{"path":"/abs/canonical","name":"repo"}]}` |
 | `GET /api/fs/watch?root=` | WS | `WatchFrame` |
 
 ```ts
@@ -75,6 +76,16 @@ type WatchFrame = { type: "fs_event"; root: string
 
 Rules:
 
+- **The client URI carries one path; every request needs two.** `pidux-ide`
+  addresses a file as `pidux://<server-id>/<server-side absolute path, leading
+  slash stripped>`. To call any route above it must split that into the
+  configured `root` and the `path` under it, and only the daemon knows which
+  roots exist: ask `GET /api/fs/roots` and take the **longest** configured root
+  that prefixes the path (matching on a path-segment boundary — `/repo` must
+  not claim `/repo-evil/x`). Guessing is not a fallback: a client that sends
+  the whole path as both fields gets `403 root or session required`, and a
+  client that invents a root is browsing a directory nobody exported. A path no
+  root contains is an error, not a search.
 - `write` is compare-and-swap: a missing/stale `sha256` on an existing file is
   `409 {"error":"conflict","sha256":"<current>","mtime":"<current>"}`. Writes
   are atomic (temp file in the same directory + `rename`), never truncated in
