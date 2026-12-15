@@ -84,8 +84,12 @@ run "pi extension: node --test (involved-mode gate)" pidux-extensions \
     node --experimental-strip-types --test pidux-approval.test.ts
 run "pidux-ide/extensions/pidux-hub: node --test (agent D)" \
     pidux-ide/extensions/pidux-hub "${NODE_TEST[@]}"
+# No '**' here. The workbench read-models live at test/pidux/unit, but the cwd
+# for this run is the fork's root, where '**/*.test.ts' matches vscode's own
+# 3,600-odd test files — which need the AMD loader, not node's runner, so the
+# job either mass-fails or runs for hours. Name the directory instead.
 run "pidux-ide/src/vs/workbench/contrib/pidux: node --test (agent E)" \
-    pidux-ide "${NODE_TEST[@]}" 'test/pidux/unit/*.test.ts'
+    pidux-ide node --experimental-strip-types --import "$TS_HOOK" --test 'test/pidux/unit/*.test.ts'
 
 # --- 3. playwright e2e (skipped unless the harness deps + a build exist) ---
 if [ -d pidux-ide/test/e2e ] && [ -x pidux-ide/node_modules/.bin/playwright ]; then
