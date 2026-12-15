@@ -101,8 +101,8 @@ type Session struct {
 	Archived     bool    `json:"archived"`
 	// ExecutionMode/InvolvedStrategy: protocol-v2 §4 involved mode. "auto" is
 	// today's behaviour; "involved" routes agent writes through review.
-	ExecutionMode     string `json:"execution_mode"`
-	InvolvedStrategy  string `json:"involved_strategy"`
+	ExecutionMode    string `json:"execution_mode"`
+	InvolvedStrategy string `json:"involved_strategy"`
 }
 
 type Message struct {
