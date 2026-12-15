@@ -1,0 +1,279 @@
+/**
+ * Tests for the involved-mode gate (protocol-v2 §4). Pure logic + the injectable
+ * core: no pi, no network, no daemon. Run with
+ *
+ *   node --experimental-strip-types --test extension/
+ *
+ * pi's types resolve from extension/node_modules/@earendil-works/pi-coding-agent
+ * (a symlink to the installed 1.8.0 release) and are `import type` only, so
+ * nothing from pi is loaded at runtime.
+ */
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import {
+	applyEdits,
+	baseUrl,
+	createCore,
+	decide,
+	fetchSessionMode,
+	Overlay,
+	proposeChange,
+	proposePayload,
+	type FetchLike,
+} from "./pidux-approval.ts";
+
+const HOSTED = { PIDUX_HOSTED: "1", PIDUX_URL: "http://127.0.0.1:9", PIDUX_TOKEN: "t" };
+
+// ── propose payload ───────────────────────────────────────────────────────
+
+test("propose payload carries path/op/content/tool_call_id and no base hash", () => {
+	const p = proposePayload({ path: "src/a.ts", content: "x\n", exists: true, toolCallId: "tc-1" });
+	assert.deepEqual(p, { path: "src/a.ts", op: "edit", content: "x\n", tool_call_id: "tc-1" });
+	assert.equal("base_sha256" in p, false, "the daemon owns the base hash and the hunks");
+
+	const c = proposePayload({ path: "new.txt", content: "y\n", exists: false });
+	assert.equal(c.op, "create");
+	assert.equal("tool_call_id" in c, false, "no tool call id → no key at all");
+});
+
+test("edit proposals are rebuilt into a full buffer", () => {
+	assert.equal(applyEdits("a\nb\nc\n", [{ oldText: "b", newText: "B" }]), "a\nB\nc\n");
+	// sequential, in order
+	assert.equal(
+		applyEdits("a\nb\nc\n", [
+			{ oldText: "a", newText: "A" },
+			{ oldText: "b", newText: "B" },
+		]),
+		"A\nB\nc\n",
+	);
+	// a missing oldText must surface (the real tool errors; we must not invent
+	// a buffer that silently drops the edit)
+	assert.throws(() => applyEdits("a\n", [{ oldText: "nope", newText: "x" }]));
+	assert.throws(() => applyEdits("a\n", [{ oldText: "a" } as any]));
+});
+
+// ── overlay ───────────────────────────────────────────────────────────────
+
+test("overlay stores and serves proposed content", () => {
+	const o = new Overlay();
+	assert.equal(o.get("/abs/a.ts"), undefined);
+	o.put("/abs/a.ts", "proposed\n");
+	assert.equal(o.get("/abs/a.ts"), "proposed\n");
+	assert.equal(o.size, 1);
+	o.delete("/abs/a.ts");
+	assert.equal(o.get("/abs/a.ts"), undefined);
+});
+
+test("overlay entries expire", () => {
+	const o = new Overlay();
+	o.put("/abs/a.ts", "stale?", 1_000);
+	assert.equal(o.get("/abs/a.ts", 1_000 + 1000), "stale?");
+	assert.equal(o.get("/abs/a.ts", 1_000 + 61_000), undefined, "pending content must not live forever");
+});
+
+// ── decisions ─────────────────────────────────────────────────────────────
+
+const base = { hosted: true, executionMode: "involved", daemonDown: false };
+
+test("auto mode and non-hosted sessions are untouched", () => {
+	assert.deepEqual(
+		decide({ ...base, executionMode: "auto", strategy: "virtual", toolName: "write" }),
+		{ propose: false, block: false, overlay: false },
+	);
+	assert.deepEqual(
+		decide({ ...base, hosted: false, strategy: "virtual", toolName: "write" }),
+		{ propose: false, block: false, overlay: false },
+	);
+});
+
+test("virtual strategy proposes, blocks the write and overlays reads", () => {
+	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "write" }), {
+		propose: true,
+		block: true,
+		overlay: true,
+	});
+	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "edit" }), {
+		propose: true,
+		block: true,
+		overlay: true,
+	});
+	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "read" }), {
+		propose: false,
+		block: false,
+		overlay: true,
+	});
+});
+
+test("worktree strategy proposes but never blocks (the agent is already isolated)", () => {
+	assert.deepEqual(decide({ ...base, strategy: "worktree", toolName: "write" }), {
+		propose: true,
+		block: false,
+		overlay: false,
+	});
+	assert.deepEqual(decide({ ...base, strategy: "worktree", toolName: "read" }), {
+		propose: false,
+		block: false,
+		overlay: false,
+	});
+});
+
+test("bash is not intercepted, and an unreachable daemon never blocks", () => {
+	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "bash" }), {
+		propose: false,
+		block: false,
+		overlay: false,
+	});
+	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "write", daemonDown: true }), {
+		propose: false,
+		block: false,
+		overlay: false,
+	});
+});
+
+// ── transport ─────────────────────────────────────────────────────────────
+
+test("baseUrl and session mode come from the environment", async () => {
+	assert.equal(baseUrl({ PIDUX_URL: "http://h:1//" }), "http://h:1");
+	const seen: string[] = [];
+	const f: FetchLike = async (url) => {
+		seen.push(url);
+		return { ok: true, status: 200, json: async () => ({ execution_mode: "involved", involved_strategy: "worktree" }) };
+	};
+	const m = await fetchSessionMode(f, "http://d", "tok", "s 1");
+	assert.deepEqual(m, { execution_mode: "involved", involved_strategy: "worktree" });
+	assert.deepEqual(seen, ["http://d/api/sessions/s%201"]);
+	await assert.rejects(fetchSessionMode(async () => ({ ok: false, status: 500, json: async () => ({}) }), "http://d", "t", "s"));
+});
+
+test("proposeChange reports failure instead of throwing", async () => {
+	assert.equal(await proposeChange(async () => { throw new Error("down"); }, "http://d", "t", "s", { path: "a", op: "create", content: "" }), false);
+	assert.equal(await proposeChange(async () => ({ ok: false, status: 400, json: async () => ({ error: "nope" }) }), "http://d", "t", "s", { path: "a", op: "create", content: "" }), false);
+	assert.equal(await proposeChange(async () => ({ ok: true, status: 200, json: async () => ({ id: "c1" }) }), "http://d", "t", "s", { path: "a", op: "create", content: "" }), true);
+});
+
+// ── the core, end to end ──────────────────────────────────────────────────
+
+type Sent = { url: string; body?: any; init?: any };
+
+function coreFor(opts: {
+	mode: { execution_mode: string; involved_strategy: string };
+	files?: Record<string, string>;
+	failing?: boolean;
+}) {
+	const sent: Sent[] = [];
+	const cwd = "/project";
+	const f: FetchLike = async (url, init) => {
+		sent.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined, init });
+		if (opts.failing || url.includes("/changes/propose")) {
+			if (opts.failing) throw new Error("daemon down");
+			return { ok: true, status: 200, json: async () => ({ id: "chg" }) };
+		}
+		return { ok: true, status: 200, json: async () => opts.mode };
+	};
+	const core = createCore({
+		env: { ...HOSTED },
+		fetchImpl: f,
+		cwd,
+		sessionId: "s1",
+		exists: (abs) => Object.prototype.hasOwnProperty.call(opts.files ?? {}, abs),
+		readFile: (abs) => (opts.files ?? {})[abs] ?? "",
+	});
+	return { core, sent, cwd };
+}
+
+test("virtual: write is blocked, proposed, and read from the overlay", async () => {
+	const { core, sent } = coreFor({ mode: { execution_mode: "involved", involved_strategy: "virtual" } });
+	const res = await core.handleToolCall("write", { path: "src/a.ts", content: "new\n" }, "tc-9");
+	assert.equal(res?.block, true, "the real write must not run");
+	const propose = sent.find((s) => s.url.includes("/changes/propose"));
+	assert.ok(propose, "the proposal was POSTed");
+	assert.equal(propose!.body.path, "src/a.ts");
+	assert.equal(propose!.body.op, "create", "the file does not exist yet");
+	assert.equal(propose!.body.content, "new\n");
+	assert.equal(propose!.body.tool_call_id, "tc-9");
+
+	const read = await core.handleToolResult("read", { path: "src/a.ts" });
+	assert.ok(read?.content[0].text.includes("PROPOSED"), "reads say where the text came from");
+	assert.ok(read!.content[0].text.includes("new\n"));
+	// a path with nothing pending is left for the real read tool
+	assert.equal(await core.handleToolResult("read", { path: "other.ts" }), undefined);
+});
+
+test("virtual: editing an existing file proposes an edit built from the real buffer", async () => {
+	const { core, sent } = coreFor({
+		mode: { execution_mode: "involved", involved_strategy: "virtual" },
+		files: { "/project/keep.ts": "a\nb\n" },
+	});
+	const res = await core.handleToolCall("edit", { path: "keep.ts", edits: [{ oldText: "b", newText: "B" }] });
+	assert.equal(res?.block, true);
+	const body = sent.find((s) => s.url.includes("/changes/propose"))!.body;
+	assert.equal(body.op, "edit");
+	assert.equal(body.content, "a\nB\n");
+});
+
+test("worktree: write is proposed and allowed through", async () => {
+	const { core, sent } = coreFor({ mode: { execution_mode: "involved", involved_strategy: "worktree" } });
+	const res = await core.handleToolCall("write", { path: "a.ts", content: "x\n" });
+	assert.equal(res, undefined, "the agent is already isolated — let the write happen");
+	assert.ok(sent.some((s) => s.url.includes("/changes/propose")));
+	// no overlay in worktree mode: the disk is the truth
+	assert.equal(await core.handleToolResult("read", { path: "a.ts" }), undefined);
+});
+
+test("auto: nothing is proposed, nothing is blocked", async () => {
+	const { core, sent } = coreFor({ mode: { execution_mode: "auto", involved_strategy: "virtual" } });
+	assert.equal(await core.handleToolCall("write", { path: "a.ts", content: "x\n" }), undefined);
+	assert.equal(sent.filter((s) => s.url.includes("/changes/propose")).length, 0);
+});
+
+test("daemon down: the gate fails open and never blocks the agent", async () => {
+	const { core } = coreFor({
+		mode: { execution_mode: "involved", involved_strategy: "virtual" },
+		failing: true,
+	});
+	// the session-mode lookup itself fails → unknown mode → no interception
+	assert.equal(await core.handleToolCall("write", { path: "a.ts", content: "x\n" }), undefined);
+	assert.equal(await core.handleToolResult("read", { path: "a.ts" }), undefined);
+});
+
+test("daemon dies mid-session: a failed propose unblocks the next writes", async () => {
+	let proposeShouldFail = false;
+	const cwd = "/project";
+	const f: FetchLike = async (url) => {
+		if (url.includes("/changes/propose")) {
+			if (proposeShouldFail) throw new Error("daemon went away");
+			return { ok: true, status: 200, json: async () => ({ id: "c" }) };
+		}
+		return { ok: true, status: 200, json: async () => ({ execution_mode: "involved", involved_strategy: "virtual" }) };
+	};
+	const core = createCore({
+		env: { ...HOSTED },
+		fetchImpl: f,
+		cwd,
+		sessionId: "s1",
+		exists: () => false,
+		readFile: () => "",
+	});
+	assert.equal((await core.handleToolCall("write", { path: "a.ts", content: "x\n" }))?.block, true);
+	proposeShouldFail = true;
+	assert.equal(await core.handleToolCall("write", { path: "b.ts", content: "y\n" }), undefined, "must not lose the agent's write");
+});
+
+test("a broken edit proposal is left to the real tool", async () => {
+	const { core, sent } = coreFor({
+		mode: { execution_mode: "involved", involved_strategy: "virtual" },
+		files: { "/project/x.ts": "a\n" },
+	});
+	// oldText not found: pi's edit tool reports that itself — we stay out of it
+	assert.equal(await core.handleToolCall("edit", { path: "x.ts", edits: [{ oldText: "zzz", newText: "q" }] }), undefined);
+	assert.equal(sent.filter((s) => s.url.includes("/changes/propose")).length, 0);
+});
+
+test("paths are resolved against the session cwd and sent daemon-relative", async () => {
+	const { core, sent } = coreFor({ mode: { execution_mode: "involved", involved_strategy: "virtual" } });
+	await core.handleToolCall("write", { path: "sub/../a.ts", content: "x\n" });
+	const body = sent.find((s) => s.url.includes("/changes/propose"))!.body;
+	assert.equal(body.path, "a.ts", "must be a clean root-relative path (resolveEditPath's rules)");
+	assert.equal(body.op, "create");
+});

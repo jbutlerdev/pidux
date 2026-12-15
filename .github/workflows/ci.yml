@@ -41,9 +41,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: pi extensions
-        working-directory: extension
-        run: node --experimental-strip-types --test
+      - name: pi extension (involved-mode proposal gate)
+        working-directory: pidux-extensions
+        # A file, not the '**/*.test.ts' glob the other steps use: the rest of
+        # this directory is main's extensions, and subagent.test.ts fails
+        # against the locally installed pi package even on a pristine
+        # origin/main checkout. This PR must not gate on a test it did not
+        # touch; main's own workflow covers those.
+        run: node --experimental-strip-types --test pidux-approval.test.ts
       # NB: the pidux-ide side (extensions/pidux-hub, workbench contrib) is
       # NOT tested here — it lives in the vscode fork (github.com/jbutlerdev/
       # pidux-ide, nested at pidux-ide/ during development) and its unit tests
