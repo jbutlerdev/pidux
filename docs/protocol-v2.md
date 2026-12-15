@@ -226,7 +226,7 @@ Sessions gain two columns; `PUT /api/sessions/{id}/mode` sets them:
 ```
 
 - `auto` — today's behaviour, tools touch the real cwd.
-- `involved` + `virtual` — `extension/pidux-approval.ts` intercepts
+- `involved` + `virtual` — `pidux-extensions/pidux-approval.ts` intercepts
   `write`/`edit` (and `read`, to serve the overlay): nothing hits disk until
   the human accepts.
 - `involved` + `worktree` — the session's agent runs in an ephemeral `git`

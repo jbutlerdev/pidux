@@ -71,7 +71,10 @@ run "daemon: go test -race ./internal/integration (contract suite)" \
 
 # --- 2. pi extension suites (node's own test runner, no build step) ---
 NODE_TEST=(node --experimental-strip-types --test '**/*.test.ts' '*.test.ts')
-run "extension: node --test (pi extension)" extension "${NODE_TEST[@]}"
+# Scoped to the involved-mode gate this branch adds; the rest of the directory
+# is main's extensions and their tests are main's job.
+run "pi extension: node --test (involved-mode gate)" pidux-extensions \
+    node --experimental-strip-types --test pidux-approval.test.ts
 run "pidux-ide/extensions/pidux-hub: node --test (agent D)" \
     pidux-ide/extensions/pidux-hub "${NODE_TEST[@]}"
 run "pidux-ide/src/vs/workbench/contrib/pidux: node --test (agent E)" \
