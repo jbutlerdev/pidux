@@ -53,6 +53,9 @@ type EnsureReq struct {
 	Languages []string `json:"languages"`
 }
 
+// EnsureResp echoes `languages` back rather than dropping them: §2's ensure
+// response carries them, and it is the client's copy of what it asked the
+// pooled server to serve — do not delete it as unused.
 type EnsureResp struct {
 	LSPID     string   `json:"lsp_id"`
 	Reused    bool     `json:"reused"`

@@ -33,7 +33,7 @@ import (
 	"github.com/jbutlerdev/pidux/daemon/internal/fsx"
 )
 
-const editMaxBytes = 1 << 20 // 1 MB, read and write alike
+const editMaxBytes = fsx.MaxBytes // 1 MB, read and write alike (fsx owns the number)
 
 // The never-readable/writable/listable names live in fsx, shared with the
 // explorer listing, so the read rule and the listing rule cannot drift.

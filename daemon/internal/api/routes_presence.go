@@ -11,19 +11,15 @@ import (
 	"net/http"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
-	"github.com/jbutlerdev/pidux/daemon/internal/presence"
 )
 
-// presenceMgr is daemon-scoped state (one sweeper goroutine per daemon), kept
-// here so Server.Close can stop it — the Server struct itself is frozen.
-var presenceMgr *presence.Manager
-
 func (s *Server) registerPresenceRoutes(mux *http.ServeMux) {
-	mgr := presence.NewManager(s.db, s.hub)
-	presenceMgr = mgr
+	mgr := s.presence
 	// Client→server presence frames + eviction on socket close.
 	s.hub.SetClientHandler(mgr.OnClient, mgr.OnClosed)
-	// Tool calls in the session jsonl publish synthetic agent presence.
-	ingest.OnEntries = mgr.OnEntries
+	// Tool calls in the session jsonl publish synthetic agent presence. The
+	// hook is a list and the manager ignores sessions it does not own, so
+	// several daemons in one process each see only their own activity.
+	ingest.AddEntriesHook(mgr.OnEntries)
 	mux.Handle("GET /api/presence", s.auth(mgr.HandleSnapshot))
 }

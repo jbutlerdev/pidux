@@ -68,8 +68,7 @@ func v2Do(t *testing.T, hs *httptest.Server, method, path, token string, body []
 }
 
 func TestLSPRoutesAuthAndEnsure(t *testing.T) {
-	hs, _ := newTestServer(t)
-	t.Cleanup(LSPPool().Close) // kill the pooled children this test started
+	hs, _ := newDaemon(t) // newDaemon closes its own pool, so no child outlives the test
 	cwd := t.TempDir()
 	body, _ := json.Marshal(map[string]any{
 		"cmd": "/bin/sleep", "args": []string{"30"}, "cwd": cwd, "languages": []string{"typescript"},

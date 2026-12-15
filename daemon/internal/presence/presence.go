@@ -82,6 +82,9 @@ type Manager struct {
 	nowFunc func() time.Time
 	stop    chan struct{}
 	stopOn  sync.Once
+	// stopped is read separately from the channel because the entries hook can
+	// arrive after Close: a closed daemon must keep its presence table still.
+	stopped bool
 }
 
 func NewManager(d *db.DB, h *hub.Hub) *Manager {
@@ -107,7 +110,14 @@ func (m *Manager) clock() time.Time {
 }
 
 // Close stops the background sweeper.
-func (m *Manager) Close() { m.stopOn.Do(func() { close(m.stop) }) }
+func (m *Manager) Close() {
+	m.stopOn.Do(func() {
+		m.mu.Lock()
+		m.stopped = true
+		m.mu.Unlock()
+		close(m.stop)
+	})
+}
 
 func (m *Manager) loop() {
 	t := time.NewTicker(sweepEvery)
@@ -301,12 +311,22 @@ func (m *Manager) broadcastState(sessionID string) {
 // not "being in" it), and bash keeps the current file because it has none.
 var agentTools = map[string]bool{"write": true, "edit": true, "bash": true}
 
-// OnEntries is wired to ingest.OnEntries: every freshly parsed session jsonl
-// batch is scanned for write/edit/bash tool calls, each of which publishes the
-// session's synthetic agent actor on that file for agentTTL.
-func (m *Manager) OnEntries(sessionID, mode string, entries []*ingest.Entry) {
-	if mode == "history" || len(entries) == 0 {
+// OnEntries is wired to the ingest entries hook: every freshly parsed session
+// jsonl batch is scanned for write/edit/bash tool calls, each of which
+// publishes the session's synthetic agent actor on that file for agentTTL.
+func (m *Manager) OnEntries(d *db.DB, _ *hub.Hub, sessionID, mode string, entries []*ingest.Entry) {
+	m.mu.Lock()
+	stopped := m.stopped
+	m.mu.Unlock()
+	if stopped || mode == "history" || len(entries) == 0 {
 		return // importing old sessions must not resurrect ancient cursors
+	}
+	// The hook is process-wide, so this batch may belong to another daemon in
+	// the same process (the integration harness boots two). Their session ids
+	// can collide, so the only sound test is the store the batch was written
+	// to — not the id inside it.
+	if d != m.db {
+		return
 	}
 	var last *State
 	for _, e := range entries {
