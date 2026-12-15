@@ -98,6 +98,7 @@ func TestFSRenameHonoursItsSha256(t *testing.T) {
 // tree, a glob that walks into /proc) pins a request goroutine and a child
 // process for as long as the daemon lives.
 func TestFSSearchIsBounded(t *testing.T) {
+	requireRg(t)
 	dir := t.TempDir()
 	hs, _ := newFSTestServer(t, []string{dir})
 	if err := os.WriteFile(filepath.Join(dir, "hay.go"), []byte("needle\n"), 0o644); err != nil {
