@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -16,6 +17,8 @@ import (
 //	                         let exactly one through per pooled server)
 //	exit (notification)    → marker + orderly exit
 //	crash (request)        → os._exit(7) with no response
+//	hang (request)         → recorded, NEVER answered (a client that goes away
+//	                         mid-request is the only way to leave a route behind)
 //	echo (request)         → result {got_id, params, state} — got_id is the id
 //	                         AS THE CHILD SAW IT, which is how the tests prove
 //	                         the daemon rewrote it and un-rewrote the reply.
@@ -23,10 +26,11 @@ import (
 //	srvreq (request)       → a server→client request (workspace/applyEdit,
 //	                         child-side id "srv-orig-1")
 //	$/cancelRequest, any other notification → recorded in state
-const fakeLSP = `import json, os, sys
+const fakeLSP = `import json, os, sys, time
 
 MARK = sys.argv[1] if len(sys.argv) > 1 else None
-state = {"cancels": [], "notifs": [], "srv_replies": [], "inits": []}
+INIT_DELAY = float(sys.argv[2]) if len(sys.argv) > 2 else 0.0
+state = {"cancels": [], "notifs": [], "srv_replies": [], "inits": [], "hangs": []}
 
 
 def mark(name):
@@ -65,6 +69,8 @@ while True:
     if "id" in msg and method is not None:
         if method == "initialize":
             state["inits"].append(msg["id"])
+            if INIT_DELAY:
+                time.sleep(INIT_DELAY / 1000.0)
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
         elif method == "shutdown":
             mark("shutdown")
@@ -73,6 +79,10 @@ while True:
             mark("crash")
             sys.stdout.flush()
             os._exit(7)
+        elif method == "hang":
+            state["hangs"].append(msg["id"])
+            # deliberately no response: the daemon must forget the route when
+            # the client disappears, not when the answer eventually comes
         elif method == "echo":
             send({"jsonrpc": "2.0", "id": msg["id"],
                   "result": {"got_id": msg["id"], "state": state,
@@ -103,8 +113,10 @@ while True:
 
 // fakeLS writes the fake language server under t.TempDir() and returns the
 // absolute python3 binary, its args (script + marker dir) and a workspace cwd.
-// Skips the test when python3 is unavailable.
-func fakeLS(t *testing.T) (cmd string, args []string, cwd, markDir string) {
+// An optional initDelayMs makes initialize answer slowly, which is the only
+// deterministic way to test the window that queues behind another's
+// initialize and then loses it. Skips when python3 is unavailable.
+func fakeLS(t *testing.T, initDelayMs ...int) (cmd string, args []string, cwd, markDir string) {
 	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
@@ -123,7 +135,14 @@ func fakeLS(t *testing.T) (cmd string, args []string, cwd, markDir string) {
 	if err := os.MkdirAll(markDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return py, []string{script, markDir}, cwd, markDir
+	return py, []string{script, markDir, strconv.Itoa(last(initDelayMs))}, cwd, markDir
+}
+
+func last(xs []int) int {
+	if len(xs) == 0 {
+		return 0
+	}
+	return xs[len(xs)-1]
 }
 
 func markerExists(markDir, name string) bool {

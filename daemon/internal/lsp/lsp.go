@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -346,6 +347,30 @@ func (pr *proc) detach(cl *client) {
 		return
 	}
 	delete(pr.clients, cl)
+	// Reclaim everything keyed to this client. Its outstanding requests will
+	// never be answered, so a route left behind pins the dead client — conn,
+	// send channel, id map — for the life of the pooled server, and an IDE
+	// that reconnects all day grows the map without bound. (The reply, if it
+	// ever arrives, finds no route and is dropped.)
+	for k, r := range pr.routes {
+		if r.cl == cl {
+			delete(pr.routes, k)
+			if r.isInit {
+				pr.initInflight = false // a later window may legitimately initialize
+				// Anyone queued behind that request would otherwise wait for an
+				// answer the daemon can no longer deliver: the route is gone, so
+				// the child's reply (if any) is dropped and nobody caches it.
+				// Answer them with a retry error instead of hanging their window.
+				for _, pi := range pr.initPending {
+					if b, err := localReply(pi.origID, map[string]json.RawMessage{"error": json.RawMessage(`{"code":-32000,"message":"pidux: initialize abandoned, retry"}`)}); err == nil {
+						pi.cl.emit(b) // non-blocking: a dead socket just drops it
+					}
+				}
+				pr.initPending = nil
+			}
+		}
+	}
+	pr.initPending = slices.DeleteFunc(pr.initPending, func(pi pendingInit) bool { return pi.cl == cl })
 	if pr.alive && len(pr.clients) == 0 {
 		pr.idle = time.AfterFunc(pr.pool.idleTimeout, pr.reap)
 	}
