@@ -465,8 +465,7 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 	// "running" afterwards stamped the row back over the "idle" the settled
 	// handler had just written, and nothing set it back — a permanent spinner.
 	// (integration.TestFastTurnDoesNotStickTheRowOnRunning drives that order.)
-	m.db.SetSessionStatus(id, "running")
-	m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+	m.setStatus(id, "running")
 	resp, err := m.Command(id, cmd, 30*time.Second)
 	if err != nil {
 		// pi refuses prompts while compaction runs ("Cannot submit a prompt
@@ -475,19 +474,34 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 		// here and deliver it when the session frees up.
 		if deliverAs == "" && strings.Contains(err.Error(), "compaction is in progress") {
 			// The turn never started; the row must not sit on "running".
-			m.db.SetSessionStatus(id, "idle")
-			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+			m.setStatus(id, "idle")
 			return m.enqueue(id, text, images, "pi refused during compaction"), nil
 		}
+		// Nothing is waiting on this command any more, so the optimistic
+		// "running" has to come off: a dead child or a 30s timeout would
+		// otherwise pin the row there forever, which is the exact failure the
+		// stamp-before-send removed from the success path. It is
+		// self-correcting in the other direction — a response timeout does not
+		// mean the turn did not start, and pi's own agent_start event stamps
+		// "running" straight back on if it did.
+		m.setStatus(id, "idle")
 		return resp, err
 	}
 	// "handled" means an extension command consumed the prompt: no agent run
 	// ever started, so undo the running state we optimistically published.
 	if Disposition(resp) == "handled" {
-		m.db.SetSessionStatus(id, "idle")
-		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+		m.setStatus(id, "idle")
 	}
 	return resp, nil
+}
+
+// setStatus is the only way a hosted session's status leaves this package: the
+// row and the hub stream change together, so a client can never see the two
+// disagree. Callers used to write the pair by hand, which is how the Prompt
+// error path ended up publishing "running" with nothing to undo it.
+func (m *Manager) setStatus(id, status string) {
+	m.db.SetSessionStatus(id, status)
+	m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": status}))
 }
 
 // Disposition reports what pi did with an accepted prompt: "started",
@@ -634,8 +648,7 @@ func (m *Manager) flushQueued(id string) {
 			return
 		}
 		if Disposition(resp) != "handled" {
-			m.db.SetSessionStatus(id, "running")
-			m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+			m.setStatus(id, "running")
 		}
 		log.Printf("hosted %s: flushed queued prompt (%d chars)", id, len(p.text))
 	}
@@ -681,8 +694,7 @@ func (m *Manager) RunBuiltin(id, name, args string) (*Response, error) {
 	// both can run for minutes. Mark the session running (and show it in the
 	// clients' working bubble) instead of silently blocking the HTTP call.
 	if name == "compact" || name == "clone" {
-		m.db.SetSessionStatus(id, "running")
-		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "running"}))
+		m.setStatus(id, "running")
 		if name == "compact" {
 			m.setCompacting(id, true)
 		}
@@ -736,8 +748,7 @@ func (m *Manager) UiResponse(id string, resp map[string]any) error {
 func (m *Manager) Abort(id string) (*Response, error) {
 	resp, err := m.Command(id, map[string]any{"type": "abort"}, 15*time.Second)
 	if err == nil {
-		m.db.SetSessionStatus(id, "idle")
-		m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": "idle"}))
+		m.setStatus(id, "idle")
 	}
 	return resp, err
 }
@@ -810,11 +821,9 @@ func (m *Manager) readLoop(p *Proc) {
 					map[string]string{"text": upd.AssistantMessageEvent.Delta}))
 			}
 		case "agent_start":
-			m.db.SetSessionStatus(p.SessionID, "running")
-			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "running"}))
+			m.setStatus(p.SessionID, "running")
 		case "agent_settled":
-			m.db.SetSessionStatus(p.SessionID, "idle")
-			m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": "idle"}))
+			m.setStatus(p.SessionID, "idle")
 			m.hub.Broadcast(hub.NewEvent("agent_settled", p.SessionID, nil))
 			if m.OnTurnSettled != nil {
 				id := p.SessionID
@@ -862,8 +871,7 @@ func (m *Manager) waitExit(p *Proc) {
 			status = "idle"
 		}
 	}
-	m.db.SetSessionStatus(p.SessionID, status)
-	m.hub.Broadcast(hub.NewEvent("status", p.SessionID, map[string]string{"status": status}))
+	m.setStatus(p.SessionID, status)
 	// protocol-v2 §4: a worktree is disposable. server.go is frozen for this
 	// build, so session deletion is noticed here — after a delete the row is
 	// gone (purge) or "closed" (archive). A child that never ran at all is

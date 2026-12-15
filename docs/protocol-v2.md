@@ -67,8 +67,8 @@ type WriteReq = {
   sha256?: string     // required when the file already exists; absent on create
   mkdir?: boolean     // create parent directories
 };
-type Hit = { path: string; line: number; column: number; text: string;
-            preview?: string };  // line is 1-based, column is 0-based UTF-16 units
+type Hit = { path: string; line: number; column: number; text: string };
+                    // line is 1-based, column is 0-based UTF-16 units
 type WatchFrame = { type: "fs_event"; root: string
                    events: { op: "create"|"write"|"remove"|"rename"; path: string }[] };
 ```

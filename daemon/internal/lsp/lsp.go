@@ -86,7 +86,10 @@ func resolveCmd(cmd string) (string, error) {
 }
 
 // canonicalDir makes cwd absolute and symlink-free so /a/b and /a/link/b
-// share one language server.
+// share one language server. Deliberately NOT the shared fsx/api resolver: it
+// tolerates an unresolvable path because it is choosing a pool key, where
+// api's version fails closed because it is a security gate. Unifying them
+// would put the tolerant behaviour on the security path.
 func canonicalDir(cwd string) (string, error) {
 	if strings.TrimSpace(cwd) == "" {
 		return "", fmt.Errorf("%w: cwd required", ErrBadReq)
