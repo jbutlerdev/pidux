@@ -22,6 +22,29 @@ jobs:
       - name: build
         working-directory: daemon
         run: go build ./...
+      - name: test
+        working-directory: daemon
+        # protocol v2 is protocol code — the race detector is not optional
+        # here (fsnotify watchers, LSP multiplexing and presence all fan out
+        # from goroutines the daemon has never had before).
+        run: go test -race ./...
+
+  ide:
+    name: pidux-ide + pi extension unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: pi extensions
+        working-directory: extension
+        run: node --experimental-strip-types --test
+      # NB: the pidux-ide side (extensions/pidux-hub, workbench contrib) is
+      # NOT tested here — it lives in the vscode fork (github.com/jbutlerdev/
+      # pidux-ide, nested at pidux-ide/ during development) and its unit tests
+      # run in that repo's own workflow. The protocol contract both sides
+      # implement is docs/protocol-v2.md.
 
   android:
     name: Build Android app (assembleRelease)

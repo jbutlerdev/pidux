@@ -1497,6 +1497,16 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 
 // --- background sweeper: pick up jsonl growth even without extensions ---
 
+// Close releases the protocol-v2 resources that outlive a request: the pooled
+// language servers (children that would otherwise outlive us) and the presence
+// sweeper. Call it after the http server has drained.
+func (s *Server) Close() {
+	LSPPool().Close()
+	if presenceMgr != nil {
+		presenceMgr.Close()
+	}
+}
+
 func (s *Server) SweepLoop(interval time.Duration) {
 	go func() {
 		for {

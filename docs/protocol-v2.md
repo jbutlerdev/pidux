@@ -105,16 +105,38 @@ GET  /api/lsp/{lsp_id}     WS: raw LSP JSON-RPC frames (Content-Length framing
 ```
 
 - Pool key is `(abs(cmd), canonical cwd)` — `filepath.EvalSymlinks` +
-  `filepath.Abs`. `ensure` on a live process returns it (`reused:true`).
+  `filepath.Abs`. `ensure` on a live process returns it (`reused:true`). The
+  key deliberately **excludes `args`**: two `ensure`s with the same command
+  and cwd but different args share one process and the first args win. A
+  client that needs a differently-configured server must launch it under a
+  different `cmd` (a wrapper script is enough).
+- **The daemon owns the server lifecycle, not the client.** A client's
+  `shutdown` request is answered locally (`result: null`) and never reaches
+  the child; its `exit` notification is dropped. Without this, the ordinary
+  act of closing one editor window — every LSP client sends `shutdown`+`exit`
+  on dispose — would kill the language server out from under every other
+  client and defeat idle reaping. Only the reaper (or `Pool.Close`) shuts a
+  server down.
+- **Exactly one `initialize` reaches the child.** The first client's request
+  passes through and its answer is cached; every later client — including one
+  that races it in while the first is still in flight — is answered locally
+  with that cached result. LSP defines one `initialize` per server session, so
+  forwarding a second would be a protocol violation the multiplexer caused.
+  The daemon never injects `initialize`/`didOpen` itself, and `languages` in
+  `ensure` is advisory metadata that is echoed back, nothing more.
 - Every attached client may speak LSP concurrently. The daemon rewrites
   outgoing request `id`s to `"<clientId>:<n>"` and routes each response back to
   exactly one client. Server-initiated *requests* (id without a matching
   client request) are sent to every client with a synthetic id; the first
-  response wins. Server *notifications* are broadcast.
+  response wins.
+  Server *notifications* are broadcast.
   `shortcut: first-reply-wins for server→client requests; upgrade to
   per-client request fan-out when two clients need to answer separately.`
 - `$/cancelRequest` from a client is forwarded verbatim (ids are rewritten the
   same way).
+- An idle `/api/lsp/{lsp_id}` socket gets a `{"type":"ping"}` **text** frame
+  every 30s (control pings do not count as activity to nginx/Cloudflare — see
+  `hub.writePump`). Clients must ignore any frame without a `jsonrpc` member.
 - Idle reaping: when the last client detaches, a 5-minute timer starts; a new
   attach cancels it; on expiry the daemon sends `shutdown` + `exit` and kills
   the process group after 5s.
@@ -144,11 +166,20 @@ Server → all clients in the session:
 
 - An actor is evicted after 60s of silence and on socket close, each triggering
   a `presence_state` snapshot.
+- Delivery follows the v1 hub's semantics: like every other hub event,
+  `presence_update`/`presence_state` go to **all** connected clients and
+  `session_id` is the discriminator (the hub has no per-session subscription,
+  and inventing one for presence alone would be a second fan-out to keep in
+  sync). Clients filter on `session_id`.
 - `kind:"agent"` actors are **synthetic**, derived by the daemon from the
   session's own tool calls: a `write`/`edit`/`bash` tool_call in the session
   jsonl publishes an actor `{id:"agent:<session_id>", name:<session name>,
   kind:"agent"}` on that file for 90s. Hook: `ingest.ProcessEntries` already
-  parses every entry — no new tailer.
+  parses every entry (`ingest.OnEntries`) — no new tailer. History imports are
+  filtered out by the presence package, and a `bash` call carries no path, so
+  it keeps the agent's previous file rather than inventing one. Because these
+  actors belong to no socket, only the TTL evicts them — a socket close must
+  never clear an agent's presence.
 - The `following` field is client-side state but is echoed so a second client
   can show "X is following Y".
 
