@@ -85,7 +85,9 @@ Rules:
   and it never overwrites: the destination name is reserved with `O_EXCL`
   before the rename, so an editor tree that is one refresh out of date cannot
   move a file somebody else just saved, nor replace one. Directories have no
-  buffer to hash, so they carry no `sha256`.
+  buffer to hash, so they carry no `sha256` — which is why the flag matters:
+  omitting the hash for a **regular file** is a `400`, not a silent opt-out of
+  the CAS. "I did not look the file up" must not be a legal move.
 - `search` and `find` are bounded by 20 s per `rg` run; an expired search is
   an **error**, never a short result set — a truncated list rendered as
   complete is worse than a failure the IDE can show.

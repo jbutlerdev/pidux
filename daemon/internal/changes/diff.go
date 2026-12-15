@@ -127,6 +127,17 @@ type oneOp struct {
 	noNL bool
 }
 
+// pureInsertion reports a hunk that adds lines and consumes none — "@@ -N,0",
+// which is positioned after line N.
+func pureInsertion(ops []oneOp) bool {
+	for _, o := range ops {
+		if o.kind == ' ' || o.kind == '-' {
+			return false
+		}
+	}
+	return len(ops) > 0
+}
+
 func hunkOps(h Hunk) ([]oneOp, error) {
 	var ops []oneOp
 	for _, l := range h.Lines {
@@ -189,16 +200,25 @@ func ApplyHunks(hunks []Hunk, base string, hunkIDs []int) (string, error) {
 	var sb strings.Builder
 	cursor := 0
 	for _, h := range sel {
+		ops, err := hunkOps(h)
+		if err != nil {
+			return "", fmt.Errorf("hunk %d: %w", h.ID, err)
+		}
 		start := h.OldStart - 1
+		if h.OldStart > 0 && pureInsertion(ops) {
+			// "@@ -N,0 @@" is a pure insertion AFTER line N (git/patch
+			// convention, which the IDE's applyHunks implements and §4
+			// documents). Inserting at N-1 silently put the added line one
+			// early: the preview the user accepted was not the bytes that
+			// landed. Decided from the ops, not the header count, so a hunk
+			// lying about old_lines cannot move the insertion point.
+			start = h.OldStart
+		}
 		if start < 0 {
 			start = 0 // "@@ -0,0" (pure insertion at the top)
 		}
 		if start < cursor {
 			return "", fmt.Errorf("hunk %d overlaps the previous hunk", h.ID)
-		}
-		ops, err := hunkOps(h)
-		if err != nil {
-			return "", fmt.Errorf("hunk %d: %w", h.ID, err)
 		}
 		consumed := 0
 		for _, o := range ops {

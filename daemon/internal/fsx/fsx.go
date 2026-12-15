@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -109,6 +110,11 @@ func refuseRoot(root, abs string) error {
 }
 
 // ---------- Errors ----------
+
+// ErrNeedBaseSha is returned when a regular file is moved without the hash
+// that makes the move a compare-and-swap. It is a typed error so the route can
+// answer 400 — the client omitted something it was given — rather than 500.
+var ErrNeedBaseSha = errors.New("sha256 of the source is required to move a file")
 
 // ConflictErr signals a CAS mismatch; routes_fs.go translates it to 409.
 type ConflictErr struct {
@@ -415,6 +421,14 @@ func Rename(root, fromAbs, toAbs, baseSha string) error {
 	st, err := os.Lstat(fromAbs)
 	if err != nil {
 		return fmt.Errorf("source does not exist")
+	}
+	if st.Mode().IsRegular() && baseSha == "" {
+		// An absent sha has to mean "not checked", and for a move that is not
+		// an option: a stale explorer tree (or a client that simply never
+		// looked) would move a file somebody has open. Directories have no
+		// buffer to hash and are exempt — that is what the flag on the client
+		// helper exists for, rather than passing "".
+		return ErrNeedBaseSha
 	}
 	if st.Mode().IsRegular() {
 		buf, rerr := os.ReadFile(fromAbs)

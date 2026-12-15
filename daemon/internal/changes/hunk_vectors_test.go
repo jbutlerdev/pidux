@@ -60,6 +60,24 @@ func TestApplyHunksMatchesTheIDERows(t *testing.T) {
 			sel:  []int{1},
 			want: "a\nb\nc\nD\n",
 		},
+		// agent E's hunks.test.ts:72 and :78 — the two insertion shapes. The
+		// -N,0 case is the one git itself rarely emits (it pads context), so
+		// nothing but the UI's own vectors exercises it, and the daemon had it
+		// wrong: "old_lines: 0" inserts AFTER old_start, not before it.
+		{
+			name:  "insertion after line 8 (-8,0)",
+			base:  "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n",
+			hunks: []Hunk{{ID: 3, OldStart: 8, OldLines: 0, NewStart: 9, NewLines: 1, Lines: []string{"+extra"}}},
+			sel:   []int{3},
+			want:  "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nextra\nnine\nten\n",
+		},
+		{
+			name:  "insertion before the first line of a non-empty file (-0,1)",
+			base:  "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n",
+			hunks: []Hunk{{ID: 9, OldStart: 0, OldLines: 0, NewStart: 1, NewLines: 1, Lines: []string{"+zero"}}},
+			sel:   []int{9},
+			want:  "zero\none\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n",
+		},
 		// git emits "@@ -1 +1 @@" — the count is omitted when it is 1, and a
 		// parser that assumes it is always present silently drops every
 		// single-line hunk.

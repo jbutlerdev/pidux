@@ -144,6 +144,40 @@ func TestRmAndRenameCannotTakeTheRootItself(t *testing.T) {
 	}
 }
 
+// rename's sha256 is a compare-and-swap on the source, and an empty one meant
+// "skip the check" — so a client that simply did not look the file up could
+// move it out from under whoever was editing it, which is the same data loss
+// the write CAS exists to prevent. Directories legitimately carry no hash, so
+// the refusal is for regular files only.
+func TestRenameOfAFileRequiresItsHash(t *testing.T) {
+	root := t.TempDir()
+	writeFiles(t, root, map[string]string{"a.txt": "mine\n", "dir/inner.txt": "x\n"})
+	hs, _ := newFSTestServer(t, []string{root})
+
+	code, raw := fsDo(t, hs, "POST", "/api/fs/rename", mustJSON(t, map[string]any{"root": root, "from": "a.txt", "to": "b.txt"}))
+	if code < 400 {
+		t.Fatalf("renaming a file with no base sha returned %d (%s); that is a CAS opt-out", code, raw)
+	}
+	if _, err := os.Stat(filepath.Join(root, "b.txt")); err == nil {
+		t.Error("the file moved even though nobody claimed a base version")
+	}
+
+	// The legitimate path still works: present the hash, and move a directory.
+	_, body := fsDo(t, hs, "GET", "/api/fs/stat?root="+url.QueryEscape(root)+"&path=a.txt", nil)
+	var e struct {
+		Sha256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(body, &e); err != nil || e.Sha256 == "" {
+		t.Fatalf("stat gave no hash to rename with: %s", body)
+	}
+	if code, raw := fsDo(t, hs, "POST", "/api/fs/rename", mustJSON(t, map[string]any{"root": root, "from": "a.txt", "to": "b.txt", "sha256": e.Sha256})); code != 200 {
+		t.Fatalf("rename with the hash: %d %s", code, raw)
+	}
+	if code, raw := fsDo(t, hs, "POST", "/api/fs/rename", mustJSON(t, map[string]any{"root": root, "from": "dir", "to": "dir2"})); code != 200 {
+		t.Fatalf("a directory has no buffer to hash and must still move: %d %s", code, raw)
+	}
+}
+
 // includeHidden=true is the explorer asking for dotfiles. It must not become
 // a metadata oracle for the names read/stat refuse: the listing gave their
 // size, mtime and a content hash, which answers "which secrets live here and

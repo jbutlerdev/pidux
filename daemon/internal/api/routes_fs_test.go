@@ -423,7 +423,9 @@ func TestFSMkdirRmRename(t *testing.T) {
 	}
 
 	os.WriteFile(filepath.Join(root, "old.txt"), []byte("x"), 0o644)
-	code, resp = fsDo(t, hs, "POST", "/api/fs/rename", mustJSON(t, map[string]string{"root": root, "from": "old.txt", "to": "new.txt"}))
+	// A file move carries the source hash (§1 CAS); the dir rename above
+	// legitimately does not.
+	code, resp = fsDo(t, hs, "POST", "/api/fs/rename", mustJSON(t, map[string]string{"root": root, "from": "old.txt", "to": "new.txt", "sha256": sha256Hex([]byte("x"))}))
 	if code != 200 {
 		t.Fatalf("rename: %d %s", code, resp)
 	}
