@@ -67,7 +67,7 @@ func TestComponentPublishREST(t *testing.T) {
 	// re-publishing the same id replaces the tree, it does not add a card
 	{
 		raw, _ := json.Marshal(map[string]any{
-			"id": "subagent",
+			"id":   "subagent",
 			"tree": map[string]any{"type": "thread", "title": "Subagents (0)", "text": "none"},
 		})
 		r := httptest.NewRequest("POST", "/api/sessions/sess-1/component", bytes.NewReader(raw))

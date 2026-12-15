@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -325,86 +326,23 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// extract this platform's binary + the extension into the executable's
+	// extract this platform's binary + the pi extensions into the executable's
 	// directory (same filesystem → atomic rename install)
 	exe, _ := os.Executable()
 	dir := filepath.Dir(exe)
 	binName := fmt.Sprintf("piduxd-linux-%s", runtime.GOARCH)
-	extName := "extension/pidux.ts"
-	tmpBin := filepath.Join(dir, ".piduxd.update-"+strconv.Itoa(os.Getpid()))
-	tmpExt := filepath.Join(dir, ".piduxd.ext-"+strconv.Itoa(os.Getpid()))
-	defer func() { os.Remove(tmpBin); os.Remove(tmpExt) }()
-
-	gz, err := gzip.NewReader(bytes.NewReader(tgz))
+	su, err := stageTar(bytes.NewReader(tgz), dir, binName)
 	if err != nil {
-		writeErr(w, 502, "tarball unreadable: "+err.Error())
+		writeErr(w, 502, err.Error())
 		return
 	}
-	defer gz.Close()
-	gotBin, gotExt := false, false
-	tr := tar.NewReader(gz)
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			writeErr(w, 502, "tar unreadable: "+err.Error())
-			return
-		}
-		if h.Typeflag != tar.TypeReg {
-			continue
-		}
-		name := filepath.Clean(h.Name)
-		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
-			continue
-		}
-		switch {
-		case strings.HasSuffix(name, "/"+binName) || name == "bin/"+binName || name == binName:
-			if gotBin {
-				continue
-			}
-			f, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-			if err != nil {
-				writeErr(w, 500, "stage binary: "+err.Error())
-				return
-			}
-			if _, err := io.Copy(f, io.LimitReader(tr, 64<<20)); err != nil {
-				f.Close()
-				writeErr(w, 502, "extract binary: "+err.Error())
-				return
-			}
-			f.Close()
-			gotBin = true
-		case strings.HasSuffix(name, "/"+extName) || name == extName:
-			if gotExt {
-				continue
-			}
-			f, err := os.OpenFile(tmpExt, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
-			if err == nil {
-				if _, err := io.Copy(f, io.LimitReader(tr, 4<<20)); err == nil {
-					gotExt = true
-				}
-				f.Close()
-			}
-		}
-		if gotBin {
-			// keep reading a bit for the extension, but stop once both are in
-			if gotExt {
-				break
-			}
-		}
-	}
-	if !gotBin {
-		writeErr(w, 502, "tarball missing "+binName)
-		return
-	}
+	defer su.Cleanup()
 
 	// validate the fresh binary actually runs and reports the expected
 	// version — compare the numeric triple with/without the v prefix
 	// (main-channel tags are "main", CI stamps versions unprefixed).
 	wantVer := strings.TrimPrefix(st.Latest, "v")
-	out, err := exec.Command(tmpBin, "version").CombinedOutput()
+	out, err := exec.Command(su.bin, "version").CombinedOutput()
 	verOut := strings.TrimSpace(string(out))
 	if err != nil || (!strings.Contains(verOut, "piduxd "+wantVer) && !strings.Contains(verOut, "piduxd v"+wantVer)) {
 		writeErr(w, 502, fmt.Sprintf("new binary failed validation: %s (%v)", verOut, err))
@@ -412,23 +350,23 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// install: atomic in-place replace; the running process keeps its inode
-	if err := os.Rename(tmpBin, exe); err != nil {
+	if err := os.Rename(su.bin, exe); err != nil {
 		writeErr(w, 500, "install: "+err.Error())
 		return
 	}
+	// The extensions go in only once the new binary is installed: a daemon that
+	// failed validation must not leave the device half-updated.
 	extNote := ""
-	if gotExt {
-		home, _ := os.UserHomeDir()
-		if home != "" {
-			dst := filepath.Join(home, ".pi", "agent", "extensions")
-			if err := os.MkdirAll(dst, 0o755); err == nil {
-				if err := copyFile(tmpExt, filepath.Join(dst, "pidux.ts"), 0o644); err == nil {
-					extNote = "extension updated"
-				}
-			}
+	if home, _ := os.UserHomeDir(); home != "" {
+		if n, err := installExtensions(su, home); err != nil {
+			// The daemon itself updated, so the device is usable; say plainly
+			// that the extensions did not, rather than reporting success.
+			log.Printf("self-update: binary installed, extensions NOT: %v", err)
+			extNote = fmt.Sprintf("extension update failed: %v", err)
+		} else if n > 0 {
+			extNote = fmt.Sprintf("%d extensions updated", n)
 		}
 	}
-	os.Remove(tmpExt)
 
 	log.Printf("self-update: %s -> %s installed; restarting", config.Version, tag)
 	writeJSON(w, 200, map[string]any{"ok": true, "from": config.Version, "to": tag, "extension": extNote})
@@ -448,10 +386,151 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-func copyFile(src, dst string, mode os.FileMode) error {
-	b, err := os.ReadFile(src)
+// stagedUpdate is a release tarball unpacked into staging files: this
+// platform's binary, plus every pi extension the release ships, keyed by the
+// file name pi will load it under.
+type stagedUpdate struct {
+	bin  string
+	exts map[string]string
+}
+
+func (s *stagedUpdate) Cleanup() {
+	if s == nil {
+		return
+	}
+	os.Remove(s.bin)
+	for _, p := range s.exts {
+		os.Remove(p)
+	}
+}
+
+// stageTar unpacks the platform binary and the pi extensions.
+//
+// Split out of the handler because the entry matching is the part that was
+// wrong: it looked for "extension/pidux.ts", a path release.yml has never
+// produced (it packages pidux-extensions/*.ts), so the extension branch could
+// not fire, and every in-app update installed a new daemon over the extensions
+// the device already had while answering "extension updated". A device that
+// self-updated therefore never received a NEW extension file at all — which is
+// exactly how pidux-extensions/pidux-approval.ts (the involved-mode gate) would
+// have shipped: to fresh installs only. Names are pinned by a test now.
+func stageTar(r io.Reader, dir, binName string) (*stagedUpdate, error) {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, fmt.Errorf("tarball unreadable: %w", err)
+	}
+	defer gz.Close()
+
+	su := &stagedUpdate{exts: map[string]string{}}
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("tar unreadable: %w", err)
+		}
+		if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		// Clean first: it collapses any "../" the entry tries to smuggle in,
+		// and the parent-directory test below then cannot be fooled.
+		slash := filepath.ToSlash(filepath.Clean(h.Name))
+		if strings.HasPrefix(slash, "../") || slash == ".." || strings.HasPrefix(slash, "/") {
+			continue
+		}
+		base := path.Base(slash)
+		parent := path.Base(strings.TrimSuffix(slash, "/"+base))
+
+		switch {
+		case base == binName:
+			if su.bin != "" {
+				continue // first entry wins, as before
+			}
+			if err := stageTo(tr, dir, ".piduxd.update-", 64<<20, &su.bin, 0o755); err != nil {
+				return nil, fmt.Errorf("stage binary: %w", err)
+			}
+		case parent == "pidux-extensions" && strings.HasSuffix(base, ".ts"):
+			// pi loads every .ts in the extensions dir, so a stray test file in
+			// a hand-built tarball would be executed by the agent.
+			if strings.HasSuffix(base, ".test.ts") {
+				continue
+			}
+			if _, dup := su.exts[base]; dup {
+				continue
+			}
+			var staged string
+			if err := stageTo(tr, dir, ".piduxd.ext-", 4<<20, &staged, 0o644); err != nil {
+				return nil, fmt.Errorf("stage extension %s: %w", base, err)
+			}
+			su.exts[base] = staged
+		}
+	}
+	if su.bin == "" {
+		su.Cleanup()
+		return nil, fmt.Errorf("tarball missing %s", binName)
+	}
+	return su, nil
+}
+
+// stageTo copies one tar entry into a fresh file in dir (same filesystem as
+// the eventual install target) with a hard byte cap.
+func stageTo(tr io.Reader, dir, prefix string, cap int64, out *string, mode os.FileMode) error {
+	f, err := os.CreateTemp(dir, prefix+"*")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(dst, b, mode)
+	defer f.Close()
+	n, err := io.Copy(f, io.LimitReader(tr, cap+1))
+	if err != nil {
+		os.Remove(f.Name())
+		return err
+	}
+	if n > cap {
+		os.Remove(f.Name())
+		return fmt.Errorf("entry exceeds %d bytes", cap)
+	}
+	if err := f.Chmod(mode); err != nil {
+		os.Remove(f.Name())
+		return err
+	}
+	*out = f.Name()
+	return nil
+}
+
+// installExtensions drops the release's extensions into the user's extension
+// dir. Each write is staged beside the target and renamed over it: os.WriteFile
+// would follow a symlink, and install.sh symlinks these files out of the repo
+// on dev boxes — writing through one would overwrite source with the packaged
+// copy, which is how a self-update could eat someone's working tree.
+func installExtensions(su *stagedUpdate, home string) (int, error) {
+	if su == nil || home == "" || len(su.exts) == 0 {
+		return 0, nil
+	}
+	dst := filepath.Join(home, ".pi", "agent", "extensions")
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return 0, err
+	}
+	n := 0
+	for name, staged := range su.exts {
+		// names came from a tarball; only a plain .ts file name is trustworthy
+		if name != path.Base(name) || !strings.HasSuffix(name, ".ts") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		b, err := os.ReadFile(staged)
+		if err != nil {
+			return n, err
+		}
+		tmp := filepath.Join(dst, "."+name+".new")
+		if err := os.WriteFile(tmp, b, 0o644); err != nil {
+			return n, err
+		}
+		if err := os.Rename(tmp, filepath.Join(dst, name)); err != nil {
+			os.Remove(tmp)
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
