@@ -294,11 +294,23 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if err := writeFileAtomic(full, req.Content); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"path": req.Path, "hash": hashBytes([]byte(req.Content))})
+}
+
+// writeFileAtomic puts content at full by writing a temp file in the same
+// directory and renaming over it — a reader never sees a half-written file,
+// and a failed write leaves the old bytes intact. Permissions of an existing
+// file are preserved. Shared with the proposed-changes apply path (protocol-v2
+// §4) so there is exactly one way a daemon write reaches disk.
+func writeFileAtomic(full, content string) error {
 	dir := filepath.Dir(full)
 	tmp, err := os.CreateTemp(dir, ".pidux-edit-*")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName) // no-op after a successful rename
@@ -306,23 +318,16 @@ func (s *Server) handleFileWrite(w http.ResponseWriter, r *http.Request) {
 	if st, serr := os.Stat(full); serr == nil {
 		mode = st.Mode().Perm()
 	}
-	if _, err := tmp.Write([]byte(req.Content)); err != nil {
+	if _, err := tmp.Write([]byte(content)); err != nil {
 		tmp.Close()
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
 	if err := tmp.Close(); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
-	if err := os.Rename(tmpName, full); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"path": req.Path, "hash": hashBytes([]byte(req.Content))})
+	return os.Rename(tmpName, full)
 }

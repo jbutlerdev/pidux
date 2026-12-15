@@ -236,7 +236,12 @@ type ProposeReq = { path, op, tool_call_id?, base_sha256?, content?, diff? }
 - **Hunks are computed by the daemon only** (via `git diff --no-index
   --unified=3`), stored with the row, and are the same numbers the UI shows
   and `apply` consumes. A client that computes its own diff can disagree;
-  that is a bug, not a feature.
+  that is a bug, not a feature. `git` omits `,count` from an `@@` header when
+  the count is 1 — parsing that assumes it is always present is wrong.
+- **`op:"create"` over an existing file is not a blank check.** It records
+  `base_sha256` (the hash of what is there now), so apply CAS-checks instead
+  of clobbering a file the agent never read; `create` of a genuinely new file
+  keeps `base_sha256: null`.
 - `apply` with no `hunks` applies the whole buffer. With `hunks` it applies
   just those hunks, in order, to a buffer whose sha256 must equal
   `base_sha256` — otherwise `409 {"error":"stale"}`. Applying is the same
@@ -246,19 +251,28 @@ type ProposeReq = { path, op, tool_call_id?, base_sha256?, content?, diff? }
   agent may have touched the file since the proposal) and writes atomically.
 - `steer` applies nothing; it queues a prompt on the session
   (`hosted.Prompt`) shaped as: ``Change to `<path>` hunk #N rejected: <comment>. Please redo it.``
-  and marks the row `steered`.
+  and marks the row `steered`. Delivery is best-effort: the reply is
+  `{"ok":true,"delivered":bool,"prompt":"…"}`, so a dead child tells the UI the
+  comment never landed instead of wedging the review pane.
 - Every transition broadcasts `hub.NewEvent("proposed_change", sessionID, change)`
   so all clients (app + IDE) stay in sync.
 - New session with `execution_mode:"involved"` + `involved_strategy:"worktree"`:
-  `hosted.launch` uses the worktree as the child's `cwd`. `git worktree add
-  --detach` into `~/.local/share/pidux/worktrees/<id>`; on session delete,
-  `git worktree remove`.
+  `hosted.launch` runs the child in a worktree created by
+  `git -C <session cwd> worktree add --detach
+  ~/.local/share/pidux/worktrees/<session-id>` (that is git's argument order;
+  `--detach <main-cwd> <path>` is not). The **session row keeps the real cwd**
+  — "where pi works" and "the user's project" are different values, and apply
+  always targets the latter. The worktree is disposable and belongs to the
+  session: deleting the row removes it, and `hosted.ResumeAll` prunes
+  leftovers from a daemon crash.
 
 ## 5. pidux-ide
 
-`pidux-ide/` is the Code-OSS fork's *content*: everything that would live in
-`extensions/pidux-hub/` and `src/vs/workbench/contrib/pidux/`. It is kept in
-this repo so the protocol and both sides of it move in one commit. Layout:
+The IDE lives in its **own repository**: `github.com/jbutlerdev/pidux-ide`, a
+fork of `microsoft/vscode` (branch `pidux-ide`, gallery pointed at Open VSX).
+During development it is mounted here at `pidux-ide/` as a nested checkout —
+gitignored, never committed into this repo. Its code lives at the fork's real
+paths:
 
 ```
 pidux-ide/
