@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -83,6 +84,17 @@ func sha256Hex(b []byte) string {
 }
 
 // ---------- Root authorization tests ----------
+
+// requireRg skips the rg-backed routes where ripgrep is not installed. The
+// daemon's own answer in that case — 500 "executable file not found" — is
+// correct behaviour under contract §1, not a test failure, so a dev box
+// without rg must not see red.
+func requireRg(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed — /api/fs/search and /find shell out to it")
+	}
+}
 
 func TestFSRootAuth(t *testing.T) {
 	allowed := t.TempDir()
@@ -281,6 +293,7 @@ func TestFSReaddir(t *testing.T) {
 // ---------- search with real rg ----------
 
 func TestFSSearch(t *testing.T) {
+	requireRg(t)
 	root := t.TempDir()
 	hs, _ := newFSTestServer(t, []string{root})
 	os.WriteFile(filepath.Join(root, "code.ts"), []byte("line1\nhello world foo\nline3\nhello again\n"), 0o644)
@@ -311,6 +324,7 @@ func TestFSSearch(t *testing.T) {
 }
 
 func TestFSSearchColumnUTF16(t *testing.T) {
+	requireRg(t)
 	root := t.TempDir()
 	hs, _ := newFSTestServer(t, []string{root})
 	// "😀" is 2 UTF-16 code units; "needle" starts after "prefix 😀"
@@ -335,6 +349,7 @@ func TestFSSearchColumnUTF16(t *testing.T) {
 // ---------- find ----------
 
 func TestFSFind(t *testing.T) {
+	requireRg(t)
 	root := t.TempDir()
 	hs, _ := newFSTestServer(t, []string{root})
 	os.MkdirAll(filepath.Join(root, "src"), 0o755)

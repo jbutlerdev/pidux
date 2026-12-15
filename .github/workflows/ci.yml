@@ -22,6 +22,10 @@ jobs:
       - name: build
         working-directory: daemon
         run: go build ./...
+      - name: ripgrep
+        # /api/fs/search and /find shell out to rg (contract §1), so the
+        # daemon's own suite needs it — not just the integration job.
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
       - name: test
         working-directory: daemon
         # protocol v2 is protocol code — the race detector is not optional
