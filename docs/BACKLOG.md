@@ -328,6 +328,33 @@ worth copying?); whether the flag should also unlock a voice/quick-
 capture entry point later; whether the endpoint config should be
 per-server or global (per-server matches the multi-daemon model).
 
+## 8. Session list must hold its scroll when rows re-sort
+
+**Bug (reported 12/16/26).** The conversation list re-sorts by recent
+activity, so a background session receiving a new message jumps to the
+row 0 — which is exactly the behavior the user likes, but it drags the
+viewport with it: reading rows further down the list, the content under
+the thumb suddenly shuffles when any other session gets traffic.
+
+**Desired behavior:**
+
+- Re-sorting itself stays as-is (most recent activity to the top).
+- If the user is scrolled **at the top**, they stay at the top — the new
+  activity appears above them as it always has.
+- If the user is scrolled **anywhere else**, the visible rows must not
+  move: the list re-sorts around them (rows may enter/leave from under
+  the viewport edge) but the row currently under the thumb stays under
+  the thumb. A plain `LazyColumn` keyed by session id does this partly
+  by accident; what breaks it today is any re-scroll-to-top / index-anchored
+  restore on refresh.
+- Tapping a row (selection) must not scroll the list either way.
+
+**Implementation sketch:** in `SessionListScreen`, don't force
+`animateScrollToItem(0)` (or restore an index) when the session flow
+re-emits; only snap to top when `firstVisibleItemIndex == 0` and
+`firstVisibleItemScrollOffset == 0` at re-sort time. Key on session id so
+`LazyListState` keeps the viewport anchored on content moves.
+
 ## Shipped drive-bys (not numbered backlog items)
 
 - **Dead keep-alives no longer brick the app after a daemon restart
