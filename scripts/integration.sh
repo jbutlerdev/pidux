@@ -125,8 +125,8 @@ fi
 PW_NAME="pidux-ide: playwright e2e"
 if [ ! -d "$ROOT/pidux-ide/test/e2e" ] || [ ! -x "$ROOT/pidux-ide/node_modules/.bin/playwright" ]; then
   echo "==> ${PW_NAME}"
-  echo "    SKIP (playwright not installed — npm i -D @playwright/test in pidux-ide/)"
-  record "$PW_NAME" SKIP "playwright not installed (npm i -D @playwright/test in pidux-ide/)"
+  echo "    SKIP (playwright not installed — pnpm install in pidux-ide/; the dep is in its lockfile, so do NOT npm i it)"
+  record "$PW_NAME" SKIP "playwright not installed (pnpm install in pidux-ide/ — @playwright/test is already a devDependency there)"
 else
   pwlog="$(mktemp /tmp/pidux-pw-XXXXXX.log)"; pwrc=0
   echo "==> ${PW_NAME}"
