@@ -36,6 +36,13 @@ type Manager struct {
 	selfURL   string
 	selfToken string
 
+	// childTokens maps session id → the scoped bearer value its child was
+	// launched with, so the HTTP layer can tell a child credential from the real
+	// one (api.ChildGuard). Keyed by session and scanned rather than keyed by
+	// token: a daemon hosts tens of children, and this way a relaunched session
+	// overwrites its predecessor's credential instead of leaking it.
+	childTokens map[string]string
+
 	mu    sync.Mutex
 	procs map[string]*Proc
 
@@ -80,7 +87,8 @@ func NewManager(d *db.DB, h *hub.Hub, t *tail.Manager, sessionsDir, piBin string
 		piBin = "pi"
 	}
 	return &Manager{db: d, hub: h, tails: t, sessionsDir: sessionsDir, piBin: piBin,
-		procs: map[string]*Proc{}, queued: map[string][]*queuedPrompt{}, compacting: map[string]bool{}}
+		procs: map[string]*Proc{}, queued: map[string][]*queuedPrompt{}, compacting: map[string]bool{},
+		childTokens: map[string]string{}}
 }
 
 // queuedPrompt is a prompt the agent (pi) refused because compaction was
@@ -239,22 +247,72 @@ func ChildDaemonURL(bindAddr string) string {
 	return scheme + host + port
 }
 
+// childCredential mints the scoped bearer value for one child.
+func childCredential() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "pidux-child-" + hex.EncodeToString(b[:]), nil
+}
+
+// ChildScope reports which session a hosted child's credential belongs to, so
+// the HTTP layer can hold that request to the child's three routes. The prefix
+// check keeps the common case (every normal client) off the lock.
+func (m *Manager) ChildScope(token string) (string, bool) {
+	if token == "" || !strings.HasPrefix(token, "pidux-child-") {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for sessionID, scoped := range m.childTokens {
+		if scoped == token {
+			return sessionID, true
+		}
+	}
+	return "", false
+}
+
 // childEnv is the environment a hosted pi child starts with.
 //
 // PIDUX_URL and PIDUX_TOKEN are how pidux-approval.ts finds the daemon to ask
 // "is this session involved?", and BOTH of their fallbacks point at the
 // packaged daemon (127.0.0.1:8790, or ~/.config/pidux/config.json). A daemon on
 // any other address that stays silent therefore leaves the gate unable to reach
-// home — and the gate fails OPEN on that, so involved sessions edit the repo
-// unreviewed while the UI still says "involved". Saying who we are is the only
-// thing that makes review mode real. An explicit value in the daemon's own
-// environment is an operator's choice and wins.
-func (m *Manager) childEnv() []string {
-	env := append(os.Environ(), "PIDUX_HOSTED=1")
+// home — and the gate fails CLOSED on that, so refusing writes is what an
+// unidentified daemon gets. Saying who we are is the only thing that makes
+// review mode real. An explicit PIDUX_URL in the daemon's own environment is an
+// operator's choice and wins.
+//
+// childToken, when set, replaces whatever PIDUX_TOKEN the child would otherwise
+// inherit: the scoped credential can only read its own session and propose. The
+// old behaviour — the child inheriting the daemon's own token — let an involved
+// agent POST /changes/apply and approve its own proposal.
+func (m *Manager) childEnv(childToken string) []string {
+	drop := map[string]bool{"PIDUX_HOSTED=": true}
+	if childToken != "" {
+		drop["PIDUX_TOKEN="] = true
+	}
+	env := make([]string, 0, len(os.Environ())+3)
+	for _, kv := range os.Environ() {
+		excluded := false
+		for prefix, on := range drop {
+			if on && strings.HasPrefix(kv, prefix) {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			env = append(env, kv)
+		}
+	}
+	env = append(env, "PIDUX_HOSTED=1")
 	if m.selfURL != "" && os.Getenv("PIDUX_URL") == "" {
 		env = append(env, "PIDUX_URL="+m.selfURL)
 	}
-	if m.selfToken != "" && os.Getenv("PIDUX_TOKEN") == "" {
+	if childToken != "" {
+		env = append(env, "PIDUX_TOKEN="+childToken)
+	} else if m.selfToken != "" && os.Getenv("PIDUX_TOKEN") == "" {
 		env = append(env, "PIDUX_TOKEN="+m.selfToken)
 	}
 	return env
@@ -289,7 +347,17 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 
 	cmd := exec.Command(m.piBin, args...)
 	cmd.Dir = childCwd
-	cmd.Env = m.childEnv()
+	// The review gate inside the child talks to us over HTTP. Give it a
+	// credential scoped to its own session instead of the daemon's own token, so
+	// the agent under review cannot approve its own proposal.
+	childToken, err := childCredential()
+	if err != nil {
+		return fmt.Errorf("mint child credential: %w", err)
+	}
+	m.mu.Lock()
+	m.childTokens[id] = childToken
+	m.mu.Unlock()
+	cmd.Env = m.childEnv(childToken)
 	// Hosted children get a guard bin dir first on PATH: systemctl/pkill/killall
 	// shims that refuse to let a child stop/restart the daemon that owns it
 	// (three self-inflicted outages on 2026-12-06 — stopping piduxd SIGTERMs
