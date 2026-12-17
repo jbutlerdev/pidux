@@ -11,9 +11,13 @@
  *   worktree — the child already runs in an ephemeral git worktree, so the
  *              write is allowed through and only the proposal is recorded.
  *
- * It stays out of the way completely when it is not a hosted child, when the
- * session is in "auto" mode, or when the daemon cannot be reached — an
- * unreachable daemon must never wedge an agent, so the gate fails OPEN.
+ * It stays out of the way completely when it is not a hosted child, or when the
+ * daemon has confirmed the session is in "auto" mode. An unconfirmed mode gates:
+ * the gate fails CLOSED. Guessing "auto" when the daemon did not answer is what
+ * made involved mode silently stop reviewing anything (wrong port or a 401 and
+ * the agent edited the repo while the pane still said "involved"), and a hosted
+ * child with no reachable daemon has no prompts to answer, so refusing a write
+ * wedges nothing — pi sees the reason and can retry.
  *
  * Hook names are pi 1.8's own: `tool_call` can return {block:true, reason}
  * (docs/extensions.md, "Tool Events"); `tool_result` can replace the result
@@ -121,7 +125,7 @@ export type GateInput = {
 	executionMode: string;
 	strategy: string;
 	toolName: string;
-	/** the daemon did not answer recently — never block on it */
+	/** the daemon did not answer recently — proposals cannot be filed, so refuse */
 	daemonDown: boolean;
 };
 
@@ -136,16 +140,24 @@ export type GateDecision = {
 
 /**
  * The whole policy, as a pure function: interception is per tool and per
- * strategy, and blocking is conditional on the daemon actually being there.
+ * strategy. Only a mode the daemon actually confirmed as "auto" lets a write
+ * through — see the note on the initial mode value in createGate.
  */
 export function decide(i: GateInput): GateDecision {
 	const none: GateDecision = { propose: false, block: false, overlay: false };
 	if (!i.hosted) return none;
-	if (i.executionMode !== "involved") return none; // "auto" is today's behaviour
+	// A confirmed "auto" is the only pass. An empty mode means the ask never
+	// succeeded, and guessing "auto" there is how involved mode shipped silently
+	// disabled: a 401 or an unreachable daemon left the child believing it was
+	// ungated, so it edited the repo while the UI still read "involved". Guessing
+	// the safe side costs nothing here — a hosted child is driven by the daemon,
+	// so when the daemon is down there are no prompts to answer anyway.
+	if (i.executionMode === "auto") return none;
 	const virtual = i.strategy !== "worktree";
 	if (i.toolName === "write" || i.toolName === "edit") {
-		// Fail open: a daemon we cannot reach must not stop the agent.
-		return { propose: !i.daemonDown, block: virtual && !i.daemonDown, overlay: virtual && !i.daemonDown };
+		// Nothing can be proposed to a daemon that is not there, so the write is
+		// refused rather than dropped: pi sees the block reason and can retry.
+		return { propose: !i.daemonDown, block: virtual, overlay: virtual && !i.daemonDown };
 	}
 	if (i.toolName === "read") return { propose: false, block: false, overlay: virtual };
 	// bash and friends can also write; in worktree strategy they are already
@@ -245,7 +257,9 @@ const DOWN_MS = 10_000;
 export function createCore(deps: CoreDeps) {
 	const overlay = new Overlay();
 	const now = deps.now ?? (() => Date.now());
-	let mode: SessionMode = { execution_mode: "auto", involved_strategy: "virtual" };
+	// Deliberately NOT "auto": see decide(). A value here would mean a child that
+	// never reached the daemon believed it was exempt from review.
+	let mode: SessionMode = { execution_mode: "", involved_strategy: "" };
 	let modeAt = -Infinity;
 	let downUntil = 0;
 	const base = baseUrl(deps.env);
@@ -258,8 +272,8 @@ export function createCore(deps: CoreDeps) {
 				modeAt = now();
 				downUntil = 0;
 			} catch {
-				// Unknown mode → treat as auto (gate closed = no interception) and
-				// stop hammering a daemon that is not answering.
+				// Keep whatever mode was last confirmed (empty until the first
+				// success) and stop hammering a daemon that is not answering.
 				modeAt = now();
 				downUntil = now() + DOWN_MS;
 			}
@@ -318,6 +332,18 @@ export function createCore(deps: CoreDeps) {
 		}
 		if (d.overlay && content !== undefined) overlay.put(abs, content, now());
 		if (!d.block) return undefined;
+		if (!d.propose) {
+			// Nothing could be filed. Say so plainly — a refused write that looks
+			// like a review hold sends someone hunting through the wrong code.
+			return {
+				block: true,
+				reason:
+					`pidux: the write to ${relOf(abs)} was refused because this session's review mode could not ` +
+					`be confirmed (the daemon at ${base} did not answer) and guessing "auto" would edit the repo ` +
+					`unreviewed. Check that PIDUX_URL/PIDUX_TOKEN point at the daemon that launched this session, ` +
+					`then retry the edit.`,
+			};
+		}
 		return {
 			block: true,
 			reason:
