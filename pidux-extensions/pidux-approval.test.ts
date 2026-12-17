@@ -209,14 +209,29 @@ function coreFor(opts: {
 	mode: { execution_mode: string; involved_strategy: string };
 	files?: Record<string, string>;
 	failing?: boolean;
+	/** flip to true to make the daemon report the proposals it holds as resolved */
+	resolved?: boolean;
+	/** the gate can propose but the pending list is unreachable */
+	listFailing?: boolean;
+	/** injectable clock: the pending list and the overlay are both time-boxed */
+	now?: () => number;
 }) {
 	const sent: Sent[] = [];
 	const cwd = "/project";
+	// The list answer is derived from what was actually proposed, so a test that
+	// proposes something and then reads it gets a daemon that agrees with itself.
+	const proposed = new Set<string>();
 	const f: FetchLike = async (url, init) => {
 		sent.push({ url, body: init?.body ? JSON.parse(String(init.body)) : undefined, init });
 		if (opts.failing || url.includes("/changes/propose")) {
 			if (opts.failing) throw new Error("daemon down");
+			proposed.add(String(JSON.parse(String(init?.body)).path));
 			return { ok: true, status: 200, json: async () => ({ id: "chg" }) };
+		}
+		if (url.includes("/changes")) {
+			if (opts.listFailing) throw new Error("daemon down");
+			const rows = [...proposed].map(p => ({ path: p, status: opts.resolved ? "rejected" : "pending" }));
+			return { ok: true, status: 200, json: async () => ({ changes: rows }) };
 		}
 		return { ok: true, status: 200, json: async () => opts.mode };
 	};
@@ -227,6 +242,7 @@ function coreFor(opts: {
 		sessionId: "s1",
 		exists: (abs) => Object.prototype.hasOwnProperty.call(opts.files ?? {}, abs),
 		readFile: (abs) => (opts.files ?? {})[abs] ?? "",
+		now: opts.now,
 	});
 	return { core, sent, cwd };
 }
@@ -247,6 +263,56 @@ test("virtual: write is blocked, proposed, and read from the overlay", async () 
 	assert.ok(read!.content[0].text.includes("new\n"));
 	// a path with nothing pending is left for the real read tool
 	assert.equal(await core.handleToolResult("read", { path: "other.ts" }), undefined);
+});
+
+/**
+ * The overlay caches what the daemon is holding, and only the daemon knows
+ * whether it still is. Before this question was asked, rejecting a proposal left
+ * the agent reading the rejected text as "the file" for up to OVERLAY_TTL_MS —
+ * long enough to build on work the user had just thrown away.
+ */
+test("a proposal the user rejected stops being served as the file", async () => {
+	const opts: Parameters<typeof coreFor>[0] = {
+		mode: { execution_mode: "involved", involved_strategy: "virtual" },
+		files: { "/project/notes.txt": "the real file\n" },
+	};
+	let t = 1_000;
+	opts.now = () => t;
+	const { core } = coreFor(opts);
+	assert.equal((await core.handleToolCall("write", { path: "notes.txt", content: "proposed\n" }, "tc-1"))?.block, true);
+	const held = await core.handleToolResult("read", { path: "notes.txt" });
+	assert.ok(held?.content[0].text.includes("PROPOSED"), "while pending, the agent sees its own work");
+	assert.ok(held!.content[0].text.includes("proposed\n"));
+
+	opts.resolved = true; // the user pressed Reject
+	t += 1_100; // the pending list is cached for a second; let that expire
+	const after = await core.handleToolResult("read", { path: "notes.txt" });
+	assert.equal(after, undefined, "a resolved proposal must not be handed over as the file");
+	// and the stale entry is gone, not merely expired-by-time (well inside its minute)
+	const asked = await core.handleToolResult("read", { path: "notes.txt" });
+	assert.equal(asked, undefined, "the rejected buffer must stay gone");
+});
+
+test("a daemon that cannot be asked leaves the overlay standing", async () => {
+	const { core } = coreFor({
+		mode: { execution_mode: "involved", involved_strategy: "virtual" },
+		listFailing: true,
+	});
+	await core.handleToolCall("write", { path: "a.ts", content: "1\n" }, "tc-1");
+	const held = await core.handleToolResult("read", { path: "a.ts" });
+	assert.ok(held?.content[0].text.includes("PROPOSED"), "an unreachable daemon is not evidence of a rejection");
+});
+
+test("the pending list is asked once per burst of reads, not once per read", async () => {
+	const { core, sent } = coreFor({ mode: { execution_mode: "involved", involved_strategy: "virtual" } });
+	await core.handleToolCall("write", { path: "a.ts", content: "1\n" }, "tc-1");
+	for (let i = 0; i < 4; i++) {
+		await core.handleToolResult("read", { path: "a.ts" });
+	}
+	const asks = sent.filter(s => s.url.includes("/changes") && !s.url.includes("/propose")).length;
+	assert.ok(asks <= 2, `the gate asked for pending changes ${asks} times across 4 reads`);
+	const served = await core.handleToolResult("read", { path: "a.ts" });
+	assert.ok(served?.content[0].text.includes("1\n"), "caching must not cost the agent its own pending work");
 });
 
 test("virtual: editing an existing file proposes an edit built from the real buffer", async () => {
