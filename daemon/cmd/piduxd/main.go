@@ -121,7 +121,10 @@ func main() {
 	cronSched.OnJobsChanged(srv.CronJobsChanged)
 	cronSched.Start()
 
-	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: srv.Handler()}
+	// Hosted children carry a scoped credential (see hosted.ChildScope): the
+	// review gate needs three routes, and the daemon's own token in every agent
+	// environment would let an involved session approve its own proposal.
+	httpSrv := &http.Server{Addr: cfg.BindAddr, Handler: api.ChildGuard(srv.Handler(), cfg.Token, hm.ChildScope)}
 	go func() {
 		log.Printf("listening on http://%s (token: %s…)", cfg.BindAddr, tokenPrefix(cfg.Token))
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
