@@ -45,6 +45,14 @@ function readToken(): string | undefined {
 }
 
 export default function (pi: ExtensionAPI) {
+  // A pidux_subagent child runs bare, exactly like subagent.ts already does for
+  // itself. Left to run, this extension publishes the child's turns to the
+  // daemon (over the hub socket, or by POST when it inherited PIDUX_HOSTED=1)
+  // and the daemon dutifully creates a session for what is really a few minutes
+  // of someone else's tool call — that is how phantom chats appear in Mission
+  // Control. It must also register no commands and no tools: a subagent's whole
+  // job is to do the work it was handed and exit.
+  if (process.env.PIDUX_SUBAGENT_CHILD) return;
   // Shared turn-state for both modes: pi cannot reload while the agent is
   // running (docs, ctx.reload), so /reload fails fast with a clear hint
   // instead of silently no-opping. agent_settled (not agent_end) is the
