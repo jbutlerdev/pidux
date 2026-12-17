@@ -82,11 +82,14 @@ export function applyEdits(
 export type OverlayEntry = { content: string; at: number };
 
 /**
- * Pending writes, visible to the agent's own reads. Entries expire (see
- * OVERLAY_TTL_MS) because this extension has no way to hear that a human
- * rejected the change — a permanent overlay would lie to the agent forever.
- * shortcut: TTL-based staleness; upgrade to a hub `proposed_change` subscription
- * on /ext/ws when reject-while-pending needs to be exact.
+ * Pending writes, visible to the agent's own reads. Before each read the gate
+ * asks the daemon whether that path still has a pending proposal, so a human
+ * pressing Reject is noticed within PENDING_TTL_MS. This TTL is the backstop for
+ * the case where that question cannot be answered at all (daemon unreachable):
+ * an entry must not outlive a daemon that is down for an hour and then tell the
+ * agent about a change nobody is holding any more.
+ * shortcut: staleness bounded by the pending-list cache (1s), exact delivery
+ * would need a hub `proposed_change` subscription on /ext/ws.
  */
 export const OVERLAY_TTL_MS = 60_000;
 
@@ -191,6 +194,29 @@ export function baseUrl(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
+ * The daemon-relative paths that still have a PENDING proposal. Throws on any
+ * failure like fetchSessionMode does, so the caller decides what unknown means.
+ */
+export async function pendingChangePaths(
+	fetchImpl: FetchLike,
+	base: string,
+	token: string | undefined,
+	sessionId: string,
+): Promise<Set<string>> {
+	const r = await fetchImpl(`${base}/api/sessions/${encodeURIComponent(sessionId)}/changes`, {
+		headers: { authorization: "Bearer " + (token ?? "") },
+	});
+	if (!r.ok) throw new Error(`changes lookup http ${r.status}`);
+	const j = await r.json();
+	const rows = Array.isArray(j?.changes) ? j.changes : Array.isArray(j) ? j : [];
+	const out = new Set<string>();
+	for (const c of rows) {
+		if (c?.status === "pending" && typeof c?.path === "string") out.add(c.path);
+	}
+	return out;
+}
+
+/**
  * GET /api/sessions/{id}. Throws on any failure — the caller decides what a
  * failure means (it means "gate open, do not block").
  */
@@ -281,6 +307,24 @@ export function createCore(deps: CoreDeps) {
 		return mode;
 	}
 
+	// Which paths the daemon still holds a pending proposal for. Cached because a
+	// burst of reads is normal and a round trip per read is not.
+	const PENDING_TTL_MS = 1_000;
+	let pendingAt = -Infinity;
+	let pendingSet: Set<string> | undefined;
+
+	async function stillPending(rel: string): Promise<boolean> {
+		if (!pendingSet || now() - pendingAt > PENDING_TTL_MS) {
+			try {
+				pendingSet = await pendingChangePaths(deps.fetchImpl, base, token, deps.sessionId);
+				pendingAt = now();
+			} catch {
+				return true; // unknown is not "resolved"; the overlay stands
+			}
+		}
+		return pendingSet.has(rel);
+	}
+
 	function absOf(rel: unknown): string | undefined {
 		if (typeof rel !== "string" || rel === "") return undefined;
 		return path.isAbsolute(rel) ? path.normalize(rel) : path.resolve(deps.cwd, rel);
@@ -361,6 +405,17 @@ export function createCore(deps: CoreDeps) {
 		if (!abs) return undefined;
 		const pending = overlay.get(abs, now());
 		if (pending === undefined) return undefined;
+		// The overlay is a cache of work the daemon is holding, and the daemon is
+		// the only one who knows whether it still is. Without this question the
+		// OVERLAY_TTL_MS window keeps telling the agent that a rejected proposal is
+		// "the file" for up to a minute, which is long enough for it to build on
+		// work the user just threw away. If the daemon cannot be reached the cache
+		// stands: the write is still blocked, so the agent seeing its own pending
+		// work is at least the consistent view.
+		if (!(await stillPending(relOf(abs)))) {
+			overlay.delete(abs);
+			return undefined; // resolved since it was proposed — let the real read answer
+		}
 		return {
 			content: [
 				{
