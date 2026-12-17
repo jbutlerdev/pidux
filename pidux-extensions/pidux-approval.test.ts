@@ -118,17 +118,66 @@ test("worktree strategy proposes but never blocks (the agent is already isolated
 	});
 });
 
-test("bash is not intercepted, and an unreachable daemon never blocks", () => {
+test("bash is never intercepted; an unreachable daemon files nothing but still refuses the write", () => {
 	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "bash" }), {
 		propose: false,
 		block: false,
 		overlay: false,
 	});
+	// Refused, not allowed: the alternative is editing the repo unreviewed. pi
+	// sees the block reason and can retry once the daemon is back.
 	assert.deepEqual(decide({ ...base, strategy: "virtual", toolName: "write", daemonDown: true }), {
 		propose: false,
-		block: false,
+		block: true,
 		overlay: false,
 	});
+});
+
+/**
+ * The mode the daemon never confirmed is the interesting input. Guessing "auto"
+ * there is the bug that made involved mode silently stop reviewing anything — a
+ * wrong PIDUX_URL or a 401 looked exactly like an ungated session.
+ */
+test("an unconfirmed mode gates: only a confirmed 'auto' lets a write through", () => {
+	const cases: Array<{
+		name: string;
+		in: Parameters<typeof decide>[0];
+		want: ReturnType<typeof decide>;
+	}> = [
+		{
+			name: "never asked, virtual",
+			in: { hosted: true, executionMode: "", strategy: "", toolName: "write", daemonDown: false },
+			want: { propose: true, block: true, overlay: true },
+		},
+		{
+			name: "ask failed, virtual",
+			in: { hosted: true, executionMode: "", strategy: "", toolName: "edit", daemonDown: true },
+			want: { propose: false, block: true, overlay: false },
+		},
+		{
+			name: "an unrecognised mode is not treated as auto",
+			in: { hosted: true, executionMode: "invlved", strategy: "virtual", toolName: "write", daemonDown: false },
+			want: { propose: true, block: true, overlay: true },
+		},
+		{
+			name: "reads are overlaid, not blocked",
+			in: { hosted: true, executionMode: "", strategy: "virtual", toolName: "read", daemonDown: false },
+			want: { propose: false, block: false, overlay: true },
+		},
+		{
+			name: "bash still runs free",
+			in: { hosted: true, executionMode: "", strategy: "virtual", toolName: "bash", daemonDown: false },
+			want: { propose: false, block: false, overlay: false },
+		},
+		{
+			name: "an attached human-driven session is exempt even when confused",
+			in: { hosted: false, executionMode: "", strategy: "virtual", toolName: "write", daemonDown: true },
+			want: { propose: false, block: false, overlay: false },
+		},
+	];
+	for (const tc of cases) {
+		assert.deepEqual(decide(tc.in), tc.want, tc.name);
+	}
 });
 
 // ── transport ─────────────────────────────────────────────────────────────

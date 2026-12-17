@@ -31,6 +31,11 @@ type Manager struct {
 	sessionsDir string
 	piBin       string
 
+	// selfURL/selfToken tell a hosted child how to reach the daemon that owns
+	// it, so the review gate does not have to guess. See ChildDaemonURL.
+	selfURL   string
+	selfToken string
+
 	mu    sync.Mutex
 	procs map[string]*Proc
 
@@ -205,6 +210,56 @@ func (m *Manager) Resume(id string) error {
 // launch spawns `pi --mode rpc --session-id id` and wires it up. resume=true
 // keeps the existing DB row's metadata (created_at, name, model) instead of
 // re-seeding it.
+// SetSelfDiscovery records how children should reach this daemon. Production
+// calls it from main with the listening config; leaving it unset keeps the old
+// behaviour (children fall back to PIDUX_URL or the config file).
+func (m *Manager) SetSelfDiscovery(url, token string) {
+	m.selfURL, m.selfToken = url, token
+}
+
+// ChildDaemonURL turns a listen address into a URL a child can actually dial.
+// A wildcard bind is not dialable, so 0.0.0.0 / [::] / a bare port become
+// loopback — the child is a local process, launched by us.
+func ChildDaemonURL(bindAddr string) string {
+	if bindAddr == "" {
+		return ""
+	}
+	scheme, rest := "http://", bindAddr
+	if i := strings.Index(bindAddr, "://"); i >= 0 {
+		scheme, rest = bindAddr[:i+3], bindAddr[i+3:]
+	}
+	host, port := rest, ""
+	if i := strings.LastIndex(rest, ":"); i >= 0 {
+		host, port = rest[:i], rest[i:]
+	}
+	switch host {
+	case "", "0.0.0.0", "::", "[::]":
+		host = "127.0.0.1"
+	}
+	return scheme + host + port
+}
+
+// childEnv is the environment a hosted pi child starts with.
+//
+// PIDUX_URL and PIDUX_TOKEN are how pidux-approval.ts finds the daemon to ask
+// "is this session involved?", and BOTH of their fallbacks point at the
+// packaged daemon (127.0.0.1:8790, or ~/.config/pidux/config.json). A daemon on
+// any other address that stays silent therefore leaves the gate unable to reach
+// home — and the gate fails OPEN on that, so involved sessions edit the repo
+// unreviewed while the UI still says "involved". Saying who we are is the only
+// thing that makes review mode real. An explicit value in the daemon's own
+// environment is an operator's choice and wins.
+func (m *Manager) childEnv() []string {
+	env := append(os.Environ(), "PIDUX_HOSTED=1")
+	if m.selfURL != "" && os.Getenv("PIDUX_URL") == "" {
+		env = append(env, "PIDUX_URL="+m.selfURL)
+	}
+	if m.selfToken != "" && os.Getenv("PIDUX_TOKEN") == "" {
+		env = append(env, "PIDUX_TOKEN="+m.selfToken)
+	}
+	return env
+}
+
 func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume bool) error {
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return fmt.Errorf("cwd does not exist: %s", cwd)
@@ -234,7 +289,7 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 
 	cmd := exec.Command(m.piBin, args...)
 	cmd.Dir = childCwd
-	cmd.Env = append(os.Environ(), "PIDUX_HOSTED=1")
+	cmd.Env = m.childEnv()
 	// Hosted children get a guard bin dir first on PATH: systemctl/pkill/killall
 	// shims that refuse to let a child stop/restart the daemon that owns it
 	// (three self-inflicted outages on 2026-12-06 — stopping piduxd SIGTERMs

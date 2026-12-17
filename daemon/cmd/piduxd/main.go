@@ -100,6 +100,10 @@ func main() {
 		log.Printf("using pi at %s", piBin)
 	}
 	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, piBin)
+	// Children run the review gate, which must be able to ask this daemon what
+	// mode its session is in. Without this they guess, and the guess is the
+	// packaged daemon's address — see hosted.childEnv.
+	hm.SetSelfDiscovery(hosted.ChildDaemonURL(cfg.BindAddr), cfg.Token)
 	ng := namegen.New(piBin, os.Getenv("PIDUX_NAMEGEN_MODEL"))
 	cronStore := cron.NewStore(d)
 
