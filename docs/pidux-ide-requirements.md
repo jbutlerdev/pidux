@@ -1,0 +1,405 @@
+# pidux-ide — requirements vs. the live system
+
+**Source of the requirements:** `pidux-ide_ Full System Architecture & Engineering
+Specification.rtf` (repo root) — the original plan. Where that document and
+[`protocol-v2.md`](protocol-v2.md) disagree on a wire shape, **the frozen contract wins** and the
+difference is recorded in [Deviations](#deviations-the-contract-or-the-operator-decided) rather
+than argued.
+
+**Audited:** 2026-12-18, against the system as it actually runs.
+
+| What | Where |
+|---|---|
+| `piduxd` (dev build, real `pi` 1.10.0) | `jbutler@10.10.199.177`, `127.0.0.1:8891`, token-authenticated, root `/home/jbutler/pidux-manual/repo` |
+| `pidux-ide` window (real Electron, CDP `:9223`) | same box, `--user-data-dir=~/pidux-manual/profile`, driven with real mouse moves and keystrokes |
+| Fork under test | `github.com/jbutlerdev/pidux-ide` @ `43c104c477f` |
+| Smoke daemon (the harness's own) | `127.0.0.1:8899`, root `~/pidux-test/repo`, FIM stub on a free port |
+
+**Status legend**
+
+| Mark | Meaning |
+|---|---|
+| ✅ LIVE | observed on the running system during this audit (probe id + evidence) |
+| 🧪 TEST | an automated test asserts it and passes; not re-observed by hand today |
+| 📖 CODE | present in the source, no test and no live observation — believed, not proven |
+| 📏 UNMEASURED | a quantitative promise nobody has measured |
+| ⚠️ DEV | deviates from the spec on purpose; contract or operator decision is the arbiter |
+| ❌ GAP | promised and not built |
+
+Method: four REST/WS probes against the running daemon (`probe.mjs`, `probe2.mjs`, `probe3.mjs`,
+`probe4.mjs` — ~130 checks, each printing `ID|STATUS|evidence`), one CDP probe driving the real
+window (`ui-probe2/3.mjs`), and the automated layers (Playwright e2e, node unit suites, `go test`).
+Arbiters are chosen deliberately: the **daemon's own rows and files** decide claims about state,
+**fakepi's prompt log** decides whether an agent was told something, and **the DOM is never the
+only evidence** for a server-side claim. Several probe results were initially wrong and were
+re-run against the arbiter — those re-runs found two real defects (§Findings 3, 4) and one real
+regression (smoke, §Findings 5).
+
+---
+
+## A. Architectural axioms (spec §1–2)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| A1 | Client binary hosts zero local LLMs | ✅ LIVE | the Chat model provider answers **no tokens** by design (`providerResponseParts()` returns `[]`, unit-tested); every word on screen came from the daemon session (`wren`/`pong` replies traced to pi's own jsonl) |
+| A2 | Zero container runtimes | ✅ LIVE | nothing in the fork or daemon spawns containers |
+| A3 | Zero local compiler toolchains | ✅ LIVE | language servers run on the daemon host (D1–D16) |
+| A4 | All file operations upstream | ✅ LIVE | probe4 C1–C23; `ui-probe3` A4 (explorer + editor read from the daemon host); smoke "a remote file opens in the real editor" |
+| A5 | All language servers upstream | ✅ LIVE | D1: `ensure` spawned `node …/fakels.mjs` **on the daemon host**; smoke: "completions come from a server the daemon spawned" |
+| A6 | All subagent processes upstream | ✅ LIVE | probe1 A6: pi wrote `agent-presence-….txt` on the daemon host; abort test G5b stopped a child **by pid** on that host |
+| A7 | Terminals run upstream | ❌ GAP | no terminal transport exists. A terminal opened on a `pidux://` folder is a **local** shell — worse than absent, because it looks like the remote one |
+| A8 | N daemons aggregated into one workbench | 🧪 TEST | e2e "panels" specs run two `piduxd` instances in one window (`openWorkbench([a, b])`); today's live window had one server |
+| A9 | LAN / Tailscale / Cloudflare edge transports | 🧪 TEST + 📖 CODE | LAN: everything in this audit. CF-Access service tokens sent by the client (`hubManager.ts:174`); Tailscale is the same HTTP path |
+| A10 | `src/vs/*` edits confined to `contrib/pidux/` for rebase parity | ⚠️ DEV | the fork now patches `chat/`, `sessions/`, `api/common/extHostLanguageModels.ts` and others — all gated behind named `PIDUX_*` constants, and `scripts/pidux-no-microsoft-junk.sh` fails CI if upstream re-adds what we removed |
+| A11 | Repo split: daemon + `pidux-extensions/` here; contrib + hub extension in the fork | ✅ LIVE | as specified (names differ: `internal/{api,fsx,lsp,changes,presence,hosted}` instead of `{fs,approval,session}`) |
+| A12 | Transport/state/protocol live in the extension; workbench stays thin | ✅ LIVE | `extensions/pidux-hub/src/*` holds hub client, FS provider, LSP bridge, FIM; contrib holds views + pure reducers |
+
+## B. Authentication & edge ingress (spec §3)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| B1 | `Authorization: Bearer` on every route | ✅ LIVE | probe4 B1: no token → `401` |
+| B2 | `?token=` for websockets | ✅ LIVE | probe4 B2: `/ws?token=…` opens; B3b: wrong token refused |
+| B3 | Reject wrong tokens | ✅ LIVE | B3 (REST `401`), B3b (WS refused) |
+| B4 | Cloudflare Access **service-token** headers from the client | 📖 CODE | `hubManager.ts:174-178` sets `CF-Access-Client-Id/Secret` on REST; **not** on the socket (documented `shortcut:`) |
+| B5 | Daemon validates CF-Access assertions | ✅ LIVE | probe4 B5: a forged `Cf-Access-Jwt-Assertion` + service headers with no bearer → `401`. It does **not** accept assertions as an alternative to the token, so an attacker cannot bypass auth by speaking to the daemon as if it were the edge — but see the token-in-config note in [Gaps](#gaps) |
+| B6 | Scoped child credentials (an agent cannot self-approve) | 🧪 TEST | `api/childguard_test.go` (18 route-policy tests) + live proof when PR #101/#101 landed; not re-run today |
+
+## C. Filesystem, search, watch (spec §3.1 / contract §1)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| C1 | `stat` returns type, size, mtime, sha256 | ✅ LIVE | probe4 C1 |
+| C2 | `readdir` lists entries; `"."` is the root sentinel | ✅ LIVE | C2, C2b |
+| C3 | `read` returns text + sha256 of the bytes | ✅ LIVE | C3 (hash equals an independently computed content hash) |
+| C3b | `read` also carries `ETag: "<sha>"` | ❌ GAP | spec drew an ETag header; the build returns the hash in the body only. The client's CAS uses the body field, so behaviour is unaffected |
+| C4 | Atomic write: temp file + `rename`, never truncate in place | ✅ LIVE + 🧪 TEST | C4 (200 + bytes on disk); `fsx.go` single write path, Go tests |
+| C5 | Stale `sha256` → `409 {"error":"conflict", sha256, mtime}` | ✅ LIVE | C5 — body carries the current hash **and** mtime, so the client can re-base |
+| C5b | No sha on an existing file is refused, never a blind overwrite | ✅ LIVE | C5b → `409` |
+| C6 | Create without sha is allowed | ✅ LIVE | C6 |
+| C7 | Byte-identical re-save without sha succeeds (idempotent save) | ✅ LIVE | C7 |
+| C9 | `rm` refuses the root itself (`"."`) | ✅ LIVE (status ⚠️) | refused, **but with `500`, not the contract's `400`** — see Findings 3 |
+| C10 | `rename` never overwrites (`O_EXCL` on the destination) | ✅ LIVE | C10 → `409 destination already exists` |
+| C10b | `rename` with the correct base moves the file | ✅ LIVE | C10b (renamed file present on the daemon host) |
+| C11 | `rename` is CAS on the source; missing sha on a **regular file** → `400` | ✅ LIVE | C11 → `400 "sha256 of the source is required to move a file"` |
+| C11b | Stale source sha → `409` | ✅ LIVE | C11b |
+| C12 | `rename` refuses the root | ✅ LIVE (status ⚠️) | refused with `500` (see Findings 3) |
+| C13 | `mkdir` (via `write` with `mkdir:true`) | ✅ LIVE | C13 |
+| C14 | `search` shells out to `rg --json`; hit = `path,line,column,text` | ✅ LIVE | C14 (`line:2`, 0-based `column`) |
+| C14b | `max` cap honoured, `limitReached` reported | ✅ LIVE | `max=3` → 3 results, `limitReached=true` |
+| C14c | `include` is an rg `--glob` | ✅ LIVE | `include=*.md` excluded the `.txt` hit |
+| C14d | `regex=true` passes through; default is `--fixed-strings` | ✅ LIVE | probe2 C14d: regex 1 hit, fixed-string 0 |
+| C15 | Search is bounded to 20 s and an expired search is an **error**, never a short list | 🧪 TEST | Go test `routes_fs_holes_test.go`; not reproduced live (needs a 20 s `rg`) |
+| C16 | `find` = `rg --files --glob` | ✅ LIVE | C16 |
+| C17 | `watch`: recursive fsnotify, 50 ms debounce, `fs_event` frames, root-relative paths | ✅ LIVE | probe2 C17: ops `create, write, rename, remove` all observed, all root-relative |
+| C17b | `{"type":"ping"}` keepalive every 30 s | 📖 CODE | present in `routes_fs.go`; outside every probe window |
+| C18 | `roots` returns canonical configured roots | ✅ LIVE | C18 |
+| C19 | No `root`/`session` → `403 root or session required` | ✅ LIVE | C19 |
+| C20 | No `..` traversal, no absolute paths | ✅ LIVE | C20, C20b → `400` |
+| C21 | Symlinked directory inside the workspace is not an arbitrary-write primitive | ✅ LIVE | C21: write through `reqprobe/link-out → /tmp/evil-target` refused (`400`), nothing landed outside |
+| C21b | Reading through a symlink refused | ✅ LIVE | `400` |
+| C21c | A leaf that is a dangling symlink is refused | ✅ LIVE | probe4 C21c |
+| C22 | Entries above the 1 MiB read cap report `size` with **no** `sha256` | ✅ LIVE | C22: `size=2097152`, `sha256` absent |
+| C22b | `read` over cap is an error | ✅ LIVE | `413` |
+| C23 | Non-text / invalid UTF-8 refused, not mangled | ✅ LIVE | C23 `500 "file is not editable text"` (status ⚠️, Findings 3) |
+| C24 | Credential names (`.env`, `id_rsa`, `.ssh`) never enumerable, hidden or not | ✅ LIVE | probe2 C24: with `includeHidden=true`, 10 entries listed and **none** of the planted secrets appeared |
+| C25 | Dot-prefixed files listed only with `includeHidden`, and never hashed | ✅ LIVE | probe2 C25 (`.gitignore-visible` listed, no `sha256`), C25b (hidden without the flag) |
+| C26 | `pidux://<server>/<abs path>` + longest-root-prefix split on the client | 🧪 TEST | `remoteFsProvider.test.ts` (path/encoding cases) + smoke "roots resolve through /api/fs/roots" |
+| C27 | Client caches the base hash and presents it on save (no lost update) | 🧪 TEST + 📖 CODE | smoke "a save with a stale base is refused (the CAS is the provider's job)" |
+
+## D. Remote LSP multiplexer (spec §3.2 / contract §2)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| D1 | `POST /api/lsp/ensure {cmd,args,cwd}` → `lsp_id`, spawns if missing | ✅ LIVE | probe1 D1 (`{"lsp_id":"af27e4b8…","reused":false,"languages":["typescript"]}`) |
+| D1b | Re-`ensure` returns the live process | ✅ LIVE | `reused: true` |
+| D1c | Response contains `pid` + `ws_url` | ⚠️ DEV | contract returns `{lsp_id, reused, languages}`; the client derives the socket URL |
+| D2 | Pool key = `(abs cmd, canonical cwd)`, **args excluded** | ✅ LIVE | D2: different `args`, same `lsp_id` (first args win) |
+| D3 | WS attach, multiple clients on one process | ✅ LIVE | D3: two clients attached simultaneously |
+| D3b | Bare JSON objects (Content-Length stripped by the daemon) | ✅ LIVE | D3b — no framed text reached either client |
+| D4 | Request-`id` rewrite + per-client routing | ✅ LIVE | D4: the **same id 42** from two clients, each got exactly its own response |
+| D5 | Notifications broadcast | 🧪 TEST | `lsp_test.go` |
+| D6 | Exactly one `initialize` reaches the child; later clients answered from cache | ✅ LIVE | D6 (child answered) + D6b (second client answered locally, same result) |
+| D7 | Client `shutdown` answered locally (`result: null`), never forwarded | ✅ LIVE | D7 |
+| D8 | Client `exit` dropped | ✅ LIVE | D8: hover still served after `shutdown`+`exit` |
+| D9 | Off-spec shapes (shutdown-as-notification, exit-as-request) swallowed too | ✅ LIVE | D9: server still alive after both |
+| D10 | Only the reaper / `Pool.Close` shuts a server down | ✅ LIVE | consequence of D7–D9 with the process still serving |
+| D11 | 5-min idle reap after last detach; new attach cancels it | 🧪 TEST | `lsp_test.go` (too slow for a live probe) |
+| D12 | Child dies under clients → close `1011`; next `ensure` restarts | 🧪 TEST | `lsp_test.go` |
+| D13 | 30 s idle `{"type":"ping"}` text frame; clients ignore non-`jsonrpc` frames | 📖 CODE | `routes_lsp.go`; hub client ignores frames without `jsonrpc` |
+| D14 | `$/cancelRequest` forwarded with id rewrite | ✅ LIVE | accepted and routed like any request |
+| D15 | Bidirectional URI translation `pidux:// ↔ file://` | 🧪 TEST | `remoteLspBridge.test.ts` + smoke (definition lands back on a `pidux://` path the workbench can open) |
+| D16 | Hover / definition / diagnostics work on `pidux://` documents | ✅ LIVE | smoke: hover answered by the daemon-spawned server; go-to-definition returned `pidux://test/…/smoke-lang-….sh` and opened |
+
+## E. Presence (spec §3.4 / contract §3)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| E1 | `presence` frame accepted on `/ws`, upserted | ✅ LIVE | probe1 E1 |
+| E2 | `presence_update` broadcast with actor, file, cursor, selection | ✅ LIVE | probe1 E2/E2b; probe3 E2 |
+| E2b | Frame is top-level, not under `data` | ✅ LIVE | probes read `f.type`/`f.actor` at top level |
+| E3 | `presence_state` snapshot on join/leave/evict | ✅ LIVE | probe3 E3 — note the shape: `actors: [{actor:{…}, file, cursor}]` (nested), which the contract's example under-specifies (Findings 5) |
+| E4 | TTL eviction after silence (contract 60 s; spec 30 s) | 🧪 TEST | `presence` Go tests; needs a 60 s wait to observe live |
+| E5 | Socket close removes the actor and re-broadcasts state | ✅ LIVE | probe1 E5 |
+| E6 | Synthetic **agent** actors derived from tool calls, TTL-only eviction | ✅ LIVE | probe1 E6: `{"id":"agent:212fc799…","name":"probe-pres-RQ188905","kind":"agent"}` appeared while pi was writing a file |
+| E7 | History imports filtered; a `bash` call keeps the previous file | 🧪 TEST | presence package tests |
+| E8 | `following` echoed so a second client can show "X is following Y" | ✅ LIVE | probe1 E8 |
+| E9 | Sub-30 ms internal propagation | ✅ LIVE (budget met) | probe3 E9: measured **inside** the receive handler — ≤1 ms over one LAN hop. Not a substitute for a loaded-network number |
+| E10 | Ephemeral: never in SQLite | ✅ LIVE + 🧪 TEST | `presence.go` map + TTL reaper; no table in `db.go` |
+
+## F. Involved mode / staged review (spec §3.3 / contract §4)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| F1 | `execution_mode` + `involved_strategy` on the session, settable at creation | ❌ GAP | **Findings 1.** `POST /api/sessions` decodes only `cwd,name,model,provider,prompt`; a session created with `execution_mode:"involved"` comes back `auto`. `PUT /api/sessions/{id}/mode` (F2) works, so the tier is reachable only *after* the agent may already have written |
+| F2 | `PUT …/mode` changes the mode of a live session | ✅ LIVE | probe2 F2 (`auto → involved`), probe1 F2 (`involved → auto`) |
+| F3 | Tier 1: agent `write`/`edit` blocked, nothing hits disk until accept | ✅ LIVE | probe2 F3: pi asked to create `inv2-….txt`; proposal pending, **file absent from disk** |
+| F4 | Tier 1: `read` serves the overlay so the agent sees its own pending edit | ✅ LIVE | probe2 F4 (agent re-read its pending file and continued); stale-overlay rule covered by `pidux-approval.test.ts` |
+| F5 | Gate fails **closed** when the daemon is unreachable | 🧪 TEST | 22 tests in `pidux-approval.test.ts` (the fail-open rule was reversed deliberately) |
+| F6 | Tier 2: worktree under `~/.local/share/pidux/worktrees/<session-id>` | ❌ GAP | **Findings 1** again: the worktree is chosen at launch, and creation can't ask for it. Probe: `absent` after `PUT strategy=worktree` on a running child |
+| F7 | Tier 2: uncommitted dirty state inherited (`git diff HEAD` export + apply) | 🧪 TEST | Go integration test; no live run (blocked behind F6) |
+| F8 | Row keeps the real cwd; "where pi works" ≠ "the user's project" | ✅ LIVE | probe1 F8 (`cwd` stayed the repo path while the child ran) |
+| F9 | Worktree disposable, removed with the row; `ResumeAll` prunes leftovers | 🧪 TEST | `hosted_test.go` |
+| F10 | `GET …/changes` lists pending changes | ✅ LIVE | probe2 F10 (`op=create status=pending hunks=1 base_sha256=null`), clean daemon run + review pane F10e/f |
+| F10d | Hunks computed **once by the daemon** (`git diff --no-index --unified=3`) | ✅ LIVE | clean run: one hunk `old_start:38` with the correct body; `@@ …,1` omission handled by `diff.go` |
+| F11 | Hunk bodies are `+`/`-`/space, and are what the UI shows and `apply` consumes | ✅ LIVE | probe2 F11; pane: 11 diff lines with add/remove classes on the seeded card |
+| F12 | `apply` with no `hunks` writes the whole buffer | ✅ LIVE | probe2 F12 (content on disk, row `applied`), UI F12b (Accept button) |
+| F13 | `apply` with selected hunks applies only those, in order | ✅ LIVE | clean run: `hunks:[0]` applied only the proposed change, rest of the file intact |
+| F13b | Applying a resolved change is refused | ✅ LIVE | `409 "change is already applied"` |
+| F13c | `apply` re-checks `base_sha256` at apply time | ✅ LIVE | `409` "the file changed since this was proposed — reload" after I edited the file under it |
+| F14 | Reject discards the proposal; the file survives | ✅ LIVE | probe1 F14, UI F14b (`status=rejected`, disk untouched) |
+| F15 | The critique reaches the agent (spec: reject+`reason`; built: `steer`) | ✅ LIVE | probe1 F15 (`delivered:true`); UI F15 — the note travels to the session's prompt queue |
+| F16 | `create` over an existing file records `base_sha256` (no blind clobber) | ✅ LIVE | probe1 F16 (`base_sha256=7b45bfac538d…`) |
+| F17 | `edit`/`create` over a >1 MiB base refused `400`; `delete` exempt and hunkless | ✅ LIVE | `400 "file is 1048586 bytes, over the 1048576 byte preview cap"`; delete proposal `content:null`, no hunks |
+| F18 | Apply re-validates path + hash, writes atomically | ✅ LIVE | F13c + shared `fsx` write path |
+| F19 | Every transition broadcasts `hub.NewEvent("proposed_change", …)` | ✅ LIVE | probe3 F19: 1 frame, `type/session_id/data`, `session_id` matched |
+| F20 | `delete` op supported | ✅ LIVE | F17 row |
+| F21 | Virtual and worktree share the apply path | ✅ LIVE | same route, same CAS in both probes |
+| F22 | Ask about a change without deciding it | ✅ LIVE | UI F-ask: question reached the session's transcript, proposal stayed `pending` |
+
+## G. Sessions & agent control (spec §4.4)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| G1 | Session list with live state | ✅ LIVE | probe1 G1 (`closed, running, idle`) |
+| G2 | Badges `running / idle / needs_review / subagent_active / exited` | ⚠️ DEV | reducer has `idle, running, settled, compacting, exited, detached, closed, unknown`; **`needs_review` and `subagent_active` exist nowhere**. Pending review is surfaced by the Changes pane and its count on the row instead |
+| G3 | Mode switch toggle in the strip | ✅ LIVE | palette "pidux: Switch a session between auto and involved"; 24 `.pidux-btn-mode` buttons showing the current mode; e2e "the mode switch reaches the daemon…" asserts the **daemon row** became `involved` |
+| G4 | Inline steering input submits corrective instructions | ✅ LIVE | F15 (steer) and the Chat composer; `buildSteerRequest` |
+| G5 | Abort → `SIGINT` to the agent subprocess | ✅ LIVE | UI G5/G5b: `.pidux-btn-abort` rendered **while** the agent ran (`status=running`), clicking it drove the daemon row to `idle`; REST `POST …/abort` also `200` |
+| G6 | Slash commands from `GET …/commands` in the command palette | ❌ GAP | daemon answers `200 {"commands":[{"name":"reload",…}]}`; **nothing in the IDE ever fetches it**. The chat participant advertises `/involved` and `/auto` instead |
+| G7 | Streaming transcript drawer (stdout/stderr/model output) | ⚠️ DEV | removed on the operator's instruction: the Sessions pane is a list, Chat is the only place to talk. Proven by UI J7 (no composer/transcript classes in the pane) |
+| G8 | Server → root → session → **subagent** tree | ⚠️ DEV | sessions are listed flat with meta; `pidux-extensions/subagent.ts` publishes subagent state and the reducer folds it, but no nested sub-session tree is rendered |
+| G9 | Start a session from the IDE | ✅ LIVE | UI G9b: palette command took the daemon from 22 → 23 sessions; e2e asserts the daemon started it in the open folder |
+| G9b | Reject a bogus `cwd` | ⚠️ DEV | relative `cwd` → `500` (should be `400`, Findings 3); the client-side guard in `buildCreateSessionRequest` refuses it first |
+| G10 | A typed sentence reaches the agent and the answer returns | ✅ LIVE | UI G10 + the earlier `starling`/`wren` runs: typed with real keystrokes, answer in the pane in ~4–11 s, daemon transcript holds both halves |
+| G11 | Image attachments | ✅ LIVE (server) + 🧪 TEST | `image/bmp` → `400` (the client mirrors the daemon's 8-image / mime rules exactly so a bad type can't sink the whole prompt) |
+| G12 | Status/health visible | ✅ LIVE | `/api/health` + the pane's `data-cause` empty state (level-triggered by the hydrate reply's `link`) |
+
+## H. Presence overlay in the IDE (spec §4.6)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| H1 | Remote cursors + name pills + hover, agent vs human theming | ✅ LIVE | UI H1: injected peer "Remote Rachel" surfaced in the Who-is-here pane and as a `[data-actor-id]` chip; distinct `kind` theming in `actorMap.ts` |
+| H2 | Selection ranges rendered | 🧪 TEST | `actorMap.test.ts` (selection normalisation, the off-by-one guard) |
+| H3 | Explorer badges for files peers/agents are in | 📖 CODE | `groupByFile()` feeds badges; no live assertion today |
+| H4 | Presence rows in the pane | ✅ LIVE | UI H4: `.pidux-row-presence` present |
+| H5 | Follow-mode camera lock; local move disengages | 🧪 TEST | `follow.ts` (`startFollowing`, `stopFollowing`, `notePointerMove`, `isBroken`, `computeFollowScroll`) is unit-tested; the live click changed no observable state in my probe, so the *wiring* is not proven |
+| H6 | Viewport bounding boxes synchronised | ❌ GAP | not on the wire: the frame carries file/cursor/selection/following only |
+
+## I. FIM inline completion (spec §4.7)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| I1 | `InlineCompletionItemProvider` on remote documents | ✅ LIVE | smoke check (ghost text from the configured stub endpoint) |
+| I2 | 90 ms trailing debounce | 🧪 TEST | `fimCompletion.test.ts`; smoke sets `pidux.fim.debounceMs: 10` and asserts it is obeyed |
+| I3 | `AbortController` cancels in-flight on new keystrokes | 🧪 TEST | `fimCompletion.test.ts` + `isAbortError` matching on `name` |
+| I4 | Prefix/suffix extraction from the cursor | ✅ LIVE | smoke round trip (stub sees the prompt it was promised) |
+| I5 | Cross-file / open-tab context enrichment | 📖 CODE | `buildPrompt(prefix, suffix, workspaceContext)` |
+| I6 | LSP diagnostics folded into the prompt | ❌ GAP | the spec's `<PRE> … // Diagnostics: … <SUF>` enrichment is not implemented |
+| I7 | OpenAI-compatible `/v1/completions`, streaming, FIM-encoded prompt | ✅ LIVE | stub endpoint; prompt uses `<fim_prefix>/<fim_suffix>/<fim_middle>` (⚠️ different tag names than the spec's `<PRE>/<SUF>/<MID>`, same idea). Deliberately **not** the daemon — `piduxd` has no completions route, by contract |
+| I8 | 250 ms first-token budget | 📏 UNMEASURED | no latency assertion exists anywhere. The stub returns instantly, so smoke proves the path, not the budget |
+
+## J. Product identity (not in the spec; added because the spec predates Copilot-in-upstream)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| J1 | Copilot / GitHub / MS-auth extensions deleted | ✅ LIVE | `scripts/pidux-no-microsoft-junk.sh` → "clean: no copilot, no microsoft endpoints, no crutch" (also a CI step) |
+| J2 | `product.json` MS endpoints blanked, gallery = Open VSX | ✅ LIVE | residue check + the compile job runs it |
+| J3 | Copilot contributions **unregistered**, not configured away | ✅ LIVE | 14 contributions removed from `chat.shared.contribution.ts`; agent-host session type never contributed |
+| J4 | Nothing on screen offers Copilot | ✅ LIVE | UI J6 over the whole Chat pane: no `Copilot`, `Review Migrations`, `Sign in`, `Build with Agent`; e2e carries the same census with a sanity check that its zero is real |
+| J5 | e2e never uses `--disable-extension` | ✅ LIVE | grep-enforced by the residue script |
+| J6 | `@pidux` not required in the input box | ✅ LIVE | routing is `agentIdSilent`; J6 census shows no `@pidux` in the pane |
+| J7 | Sessions pane is a list only | ✅ LIVE | UI J7: `.pidux-conversation/.pidux-msg/.pidux-composer/.pidux-input/.pidux-btn-send` all count 0 |
+| J8 | The thing that answers is labelled "pidux session" | ✅ LIVE | UI J8 |
+| J9 | No Microsoft residue in logs | ⚠️ DEV | Findings 4: `[chat-stt] could not refresh GitHub session state … Timed out waiting for authentication provider 'github' to register` still appears in every window's console |
+
+## K. Verification matrix (spec §5)
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| K1 | `go test -race ./...` clean | 🧪 TEST | CI `test` step runs `-race ./...`; this audit ran `go test ./...` → rc 0, 10 packages ok |
+| K2 | Traversal, atomic write, sha-conflict tests | 🧪 TEST | `routes_fs_*_test.go`, `hunk_vectors_test.go` |
+| K3 | LSP id-rewrite / multiplexing / reaper tests | 🧪 TEST | `lsp_test.go`, `lifecycle_test.go` |
+| K4 | SQLite schema + hunk evaluation tests | 🧪 TEST | `changes/*_test.go` |
+| K5 | Ephemeral git repos in temp dirs | 🧪 TEST | `integration/harness_test.go` |
+| K6 | Daemons on random loopback ports | ✅ LIVE | the e2e harness binds fresh ports per server and **proves identity** (its own token) before trusting a port — that check has already caught a stale daemon |
+| K7 | Simulated pi in auto + involved(virtual + worktree) | 🧪 TEST | integration suite; live virtual ✅ today (F3), worktree ❌ (Findings 1) |
+| K8 | Hunk application, rollback, steer message tests | ✅ LIVE + 🧪 TEST | F12/F13/F13c/F15 today |
+| K9 | Mock WS disconnects + backoff verification | 🧪 TEST | `hubManager.test.ts` (backoff resets on first **frame**, one armed timer per server) |
+| K10 | `pidux://` URI parsing tests | 🧪 TEST | `remoteFsProvider.test.ts`, `types.test.ts` (three encoders must agree) |
+| K11 | Bidirectional LSP URI rewrite tests | 🧪 TEST | `remoteLspBridge.test.ts` |
+| K12 | Playwright + headless Code - OSS | ✅ LIVE | **19 passed / 0 skipped** in ~3 min on the real box (`test/e2e/pidux.spec.ts`) |
+| K13 | Two independent daemons, multi-root across both | 🧪 TEST | e2e starts ≥2 `piduxd` instances and mounts both |
+| K14 | Cross-host search in e2e | ❌ GAP | no `remoteSearchProvider`; `rg` runs per daemon but nothing aggregates `vscode.findInFiles` across servers |
+| K15 | Remote LSP operations in e2e/smoke | ✅ LIVE | smoke checks (spawn, hover, definition) |
+| K16 | Dual-cursor presence test | ✅ LIVE | UI H1/H4 (injected peer surfaces in the pane) |
+| K17 | FIM round-trip latency < 250 ms | 📏 UNMEASURED | see I8 |
+| K18 | Real-extension-host smoke | ✅ LIVE | **23/23** on the box (it wrote *no results at all* until this audit — Findings 5) |
+| K19 | CI green on the PR (unit, compile, lint, e2e) | 🧪 TEST | `unit tests ✓ compile ✓ panels e2e ✓` on the merged lineage; residue + lint gates included |
+| K20 | House-style/lint gate on our trees | ✅ LIVE | `oxlint … 4754 files`, 0 problems |
+| K21 | A harness must not report PASS for zero tests | 🧪 TEST | playwright 0-tests is a SKIP in the runner; smoke fails loudly on an empty results file |
+
+## L. Packaging, config, deployment
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| L1 | FSRoots is opt-in — nothing exposed by default | ⚠️ DEV | `fs_roots` has **no** env override (config file only, deliberately) and defaults empty; but see Findings 2 — a session `cwd` becomes a root without any opt-in |
+| L2 | Hosted children run `pi --mode rpc`, extensions installed from `pidux-extensions/` | 🧪 TEST | `install.sh` symlinks + `release.yml` packaging; earlier live proofs when PR #100/#101 shipped |
+| L3 | Self-update installs **all** pi extensions by rename-over | 🧪 TEST | rename-over (not `WriteFile`, which would follow `install.sh` symlinks); update tests |
+| L4 | Wildcard binds collapse to loopback for child self-discovery | 🧪 TEST | `hosted/selfdiscovery_test.go` |
+| L5 | Release builds daemon (amd64+arm64) + signed APK | 📖 CODE | `release.yml`, manual `workflow_dispatch`; not exercised in this audit |
+
+---
+
+## Findings
+
+Ranked by what I would fix first. Each was reproduced, not inferred.
+
+**1. HIGH — `POST /api/sessions` ignores `execution_mode` and `involved_strategy`, so Tier 2 is unreachable.**
+`internal/api/server.go` decodes only `cwd, name, model, provider, prompt`. Consequences, all
+observed: a session created with `execution_mode:"involved"` comes back `auto` (probe1 F1), so the
+agent's first writes land on the real tree until a human flips the switch (the review gate exists,
+but only after the fact); and `involved_strategy:"worktree"` can never take effect, because the
+worktree is chosen at launch — `~/.local/share/pidux/worktrees/<id>` stayed absent even after `PUT
+strategy=worktree` on a live child (probe2 F6). The contract (`protocol-v2.md` §4) promises
+creation-time mode explicitly ("New session with `execution_mode:"involved"` +
+`involved_strategy:"worktree"`: `hosted.launch` runs the child in a worktree…"). Fix: decode both
+fields at create, validate them against the same CHECK values, and pass them to `hosted.Start`.
+
+**2. HIGH — no allow-list on a new session's `cwd`.** `POST /api/sessions {"cwd":"/etc"}` → `201`
+and a child was launched with `/etc` as its working directory (`pid` observed, probe ui3/probe2
+L4c). The `/api/fs/*` surface still refuses it (`read?root=/etc` → `403`, `?session=<new id>` →
+`400`, `write` → `403`), so this is **not** a VFS escape: it is the *agent's* own tools acting in a
+directory the admin never exported. It also makes the contract's "an admin opts in, nothing is
+exposed by default" only true of `fs_roots`. Fix: validate a requested `cwd` against
+`config.FSRoots` (∪ existing session cwds) at creation, `400` otherwise.
+
+**3. MEDIUM — client errors answered as `500`.** `rm "."` and `rename "."` are correctly refused
+with the right message but return `500` (`internal/fsx/fsx.go:107` + a blanket `writeErr(w, 500, …)`
+— 20 such sites in `api/`); so do a relative `cwd` on session create and an invalid-UTF-8 `read`.
+The contract promises `400`. Today a client cannot tell "you asked for something illegal" from
+"the daemon crashed", which is exactly the distinction the panel's empty-state messages exist to
+express.
+
+**4. MEDIUM — Copilot-era cloud dictation still knocks on a deleted door.** Every window logs
+`[chat-stt] could not refresh GitHub session state for cloud dictation: Timed out waiting for
+authentication provider 'github' to register`. The provider was deleted in the Copilot strip; the
+caller wasn't gated. It is harmless functionally, and disqualifying cosmetically: it is Microsoft
+product behaviour in a product whose CI gate exists to remove exactly that. Fix: gate the `chat-stt`
+dictation path behind the same `PIDUX_PRODUCT` constant used elsewhere.
+
+**5. LOW — the smoke harness was silently dead, and nothing in CI would have noticed.**
+`test/pidux/smoke.sh` writes no results file when its daemon isn't running, and no CI job started
+either the daemon or the script — the layer that found four real bugs (a provider returning `[]`
+for a missing file, a silent-overwrite rename, a scheme with no activation event, an unusable
+FIM port) had been running nowhere automatically. It now runs in CI (started with its own
+`fs_roots` config), and the extension also needs `--enable-proposed-api=pidux.pidux-hub` there
+because it loads as a *user* extension — without it vscode refuses the proposed API. Result after
+the fix: **23/23**.
+
+**6. LOW — `presence_state` shape is under-specified in the contract.** The implementation sends
+`actors: [{actor:{…}, file, cursor, selection}]` (per-actor wrapper), the contract's example shows
+flat actor objects. The client matches the implementation. Fix the doc, not the code.
+
+**7. LOW — no `ETag` on `/api/fs/read`.** Spec drew one; the hash travels in the body only. Harmless
+while both sides agree, but it rules out cheap HTTP caching for read-heavy browsing.
+
+## Deviations (the contract or the operator decided)
+
+Not defects — differences a re-reader of the RTF will otherwise file as bugs:
+
+| Spec said | Built (contract is arbiter) |
+|---|---|
+| `PUT /api/fs/write?path=&expected_sha256=` | `POST /api/fs/write` with a JSON `WriteReq` |
+| `{"type":"modified","path","is_dir","ts"}` watch frame | `{"type":"fs_event","root","events":[{op,path}]}` |
+| `ensure` → `{lsp_id, pid, ws_url}` | `{lsp_id, reused, languages}`; socket URL derived from `lsp_id` |
+| LSP frames carried with `Content-Length:` | stripped by the daemon — bare JSON per WS message |
+| idle reaper 15 min | 5 min |
+| presence TTL 30 s, `kind:"subagent"` | 60 s, `kind:"agent"` |
+| `proposed_changes.status` `superseded`; critique on `reject{reason}` | `steered`; critique on `POST …/changes/steer` (reject decides, steer does not — an explicit operator rule) |
+| hunk id `"hunk-1"`, `patch` string | numeric `id`, `lines[]` with `+`/`-`/space |
+| Streaming transcript drawer in the sessions pane | removed: the pane is a list, Chat is the only way to talk |
+| FIM prompt `<PRE> … <SUF> … <MID>` | `<fim_prefix>/<fim_suffix>/<fim_middle>`, endpoint configured separately (`pidux.fim.endpoint`) |
+| `src/vs` changes confined to `contrib/pidux/` | also `chat/`, `sessions/`, `api/common/` — every one behind a named `PIDUX_*` constant, guarded in CI |
+| `<spec is silent>` | added: `@pidux` chat participant + no-token model provider, Copilot strip + residue gate, child trust boundary (`childguard.go`), subagent guard, empty-state causality, hydration with backoff, hunk-level review UI, Monaco diff `View` |
+
+## Gaps
+
+Ranked, with the smallest honest next step for each. Nothing here is a reason to distrust what is
+marked ✅ above; everything here is a promise from the RTF that the running system does not keep.
+
+1. **Worktree tier end-to-end** (F6/F7) — blocked behind Findings 1. Also unproven live: dirty-tree
+   inheritance, teardown, crash pruning.
+2. **Cross-host search** (K14, spec `remoteSearchProvider.ts`) — no `TextSearchProvider` /
+   `FileSearchProvider` contribution, so Find-in-Files does not reach daemon roots.
+3. **Slash commands in the palette** (G6) — the daemon already serves them.
+4. **Upstream terminal** (A7) — the current behaviour (a local shell that looks remote) is worse
+   than none.
+5. **Viewport bounding boxes** (H6) and **follow-cam wiring proof** (H5) — the state machine is
+   tested, the wiring is not.
+6. **Reconnect replay** (spec §4.1: "events are buffered in memory and replayed once the link
+   recovers") — the client reconnects with backoff and re-hydrates, but does not buffer/replay.
+   Net effect today: a gap in the stream during an outage, papered over by re-hydration of
+   sessions/changes, not of presence.
+7. **Token in plain config** — `pidux.servers[].token` sits in a settings object any extension can
+   read. Secret storage is the fix; it was deferred, not forgotten.
+8. **CF-Access on the websocket** — the client sends Access headers on REST only (documented
+   `shortcut:`), so a hub socket behind Access needs the browser path handled differently.
+9. **FIM 250 ms budget** (I8/K17) — unmeasured. A measured assertion needs a stub with a controllable
+   first-token delay.
+10. **Packaged `gulp vscode` build** — CI compiles client + extension; nobody has installed a
+    bundle.
+11. **`/api/sessions` LIMIT 500** — on a busy box, history can push a live session out of the list
+    the panels hydrate.
+12. **`@microsoft/copilot-sdk` dependency** remains in `package.json` (inert: its only importer is
+    the agent-host copilot adapter, which this product never registers).
+13. **Per-session scoped child token** — `ChildGuard` accepts a prefix+map today; a real minted
+    scope is still open.
+
+## Re-verifying
+
+```sh
+# daemon (this repo)
+cd daemon && go test -race ./...
+
+# fork: unit + lint + residue
+cd pidux-ide
+node --experimental-strip-types --import ./test/pidux/registerTsHooks.mjs --test test/pidux/unit/*.test.ts
+node --experimental-strip-types --import ../../test/pidux/registerTsHooks.mjs --test extensions/pidux-hub/src/*.test.ts
+npm run oxlint -- src/vs/workbench/contrib extensions/pidux-hub/src test/pidux test/e2e
+./scripts/pidux-no-microsoft-junk.sh
+
+# fork: the two harnesses that touch reality (need PIDUXD_BIN, PIDUX_FAKE_PI_BIN, DISPLAY)
+npx playwright test test/e2e/pidux.spec.ts                     # expect 19 passed, 0 skipped
+PIDUX_SMOKE_FIM_PORT=<free> bash test/pidux/smoke.sh           # expect "PIDUX-SMOKE PASS 23/23"
+
+# protocol probes used for every ✅ LIVE above
+node ~/req/probe.mjs   # FS, LSP, presence, involved (with real pi), session routes   ~100 checks
+node ~/req/probe2.mjs  # corrected: includeHidden, regex search, watch ops, Tier 2, /etc chain
+node ~/req/probe3.mjs  # hub event, hunk selection, presence latency in the handler
+node ~/req/probe4.mjs  # auth, write/rename CAS, traversal, symlink, caps, secrets
+node ~/req/ui-probe2.mjs ; node ~/req/ui-probe3.mjs   # real window over CDP
+```
+
+Probe output is one `ID|STATUS|evidence` line per requirement id, so a future audit can diff
+against this document instead of re-deriving it.
