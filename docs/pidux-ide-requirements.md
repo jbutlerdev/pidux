@@ -8,6 +8,12 @@ than argued.
 
 **Audited:** 2026-12-18, against the system as it actually runs.
 
+Where the plan lives, since it is in seven places: the RTF above (architecture + verification
+matrix), `docs/protocol-v2.md` (frozen wire contract — the arbiter for every shape below),
+`docs/BACKLOG.md` (product roadmap, mostly the Android app), `docs/COMPONENTS.md` (declarative UI),
+`docs/CRON.md` (scheduler), the fork's `PIDUX.md` (IDE architecture + test obligations) and
+`pidux-strip-map.md` (the identity/Copilot-removal spec, which is where the J-series came from).
+
 | What | Where |
 |---|---|
 | `piduxd` (dev build, real `pi` 1.10.0) | `jbutler@10.10.199.177`, `127.0.0.1:8891`, token-authenticated, root `/home/jbutler/pidux-manual/repo` |
@@ -271,6 +277,32 @@ regression (smoke, §Findings 5).
 
 ---
 
+## M. Promises the RTF predates (BACKLOG.md, COMPONENTS.md)
+
+The plan is not one document. `docs/protocol-v2.md` is the frozen wire contract, `docs/BACKLOG.md`
+the product roadmap and `docs/COMPONENTS.md` the declarative-UI schema — all three describe
+surfaces the desktop client is a *consumer* of, and a reconciliation that reads only the RTF reports
+them as built when only half of each is. App-only roadmap items are named and left out rather than
+counted as gaps here.
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| M1 | Extension-authored components reach the client and fold into the store (`component`, `component_remove`) | 🧪 TEST | `missionControl/reducer.ts` cases + `reducer.test.ts`; the frame shape is documented against `docs/COMPONENTS.md` in `protocol.ts` |
+| M2 | …and are rendered as first-class UI in the IDE, the way the Android app renders them | ❌ GAP | `missionControlView.ts` renders no component of any kind. The store holds them and nothing reads them — a component authored by an extension is invisible on desktop today |
+| M3 | `session_ui` notify reaches the human as an IDE notification; `ui_resolved` clears the dialog | 🧪 TEST + ❌ GAP | the reducer builds a bounded, newest-first `SessionNotification` list and `ui_resolved` drops the dialog — both unit-tested (`reducer.test.ts:205-226`) — and **no view ever reads that list**. The extension's own `INotificationService` calls in `pidux.contribution.ts` are command feedback ("select a session first"), not this path |
+| M4 | Scheduled check-ins (cron) are visible from the IDE | ❌ GAP | the reducer folds `cron_changed`, and the daemon serves cron REST + `/cron`, but the IDE has no cron surface and never fetches the route |
+| M5 | Durable `/goal` state visible from the IDE | ❌ GAP | grepping `goal` across the workbench contribution and the hub extension returns nothing: not parsed, not stored, not rendered — unlike M1/M3/M4 this one has no protocol awareness at all |
+| M6 | File editing goes through the per-session route (`GET/POST /api/sessions/{id}/file`) | ⚠️ DEV | deliberate split: that route is the app's simple editor. The IDE edits through `/api/fs/*`, where the sha CAS is the point (C4, C5, C27) — a desktop editor without a conflict check would lose work |
+| M7 | Android roadmap items: APK size, system-one routing behind a flag, session-list scroll retention | — out of scope | BACKLOG items 6/7/8 are Kotlin; the subject of this document is the desktop client |
+
+The honest summary of this theme, and the finding hiding in it: the client is **protocol-complete**
+for components, cron and `session_ui` notifications — it parses and stores all three, and the
+reducer tests prove the state is right — and **surface-empty** for all three. Someone reading the
+test suite alone would conclude the declarative-UI feature works on desktop; it does not appear on
+desktop at all. Nothing in the e2e or smoke harness touches a component, a cron row or a queued
+notification, so no test could tell the difference. That is the cheapest kind of gap to close and
+the kind most likely to be believed fixed, which is why it is written down.
+
 ## Findings
 
 Ranked by what I would fix first. Each was reproduced, not inferred.
@@ -350,30 +382,34 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
 
 1. **Worktree tier end-to-end** (F6/F7) — blocked behind Findings 1. Also unproven live: dirty-tree
    inheritance, teardown, crash pruning.
-2. **Cross-host search** (K14, spec `remoteSearchProvider.ts`) — no `TextSearchProvider` /
+2. **The declarative-UI theme is folded and never shown** (M1–M4) — components, cron and queued
+   `session_ui` notifications all reach the store, are unit-tested there, and have no renderer and
+   no harness assertion. First visible symptom a user would hit: an extension asks a question with
+   `session_ui` and the desktop user never sees it.
+3. **Cross-host search** (K14, spec `remoteSearchProvider.ts`) — no `TextSearchProvider` /
    `FileSearchProvider` contribution, so Find-in-Files does not reach daemon roots.
-3. **Slash commands in the palette** (G6) — the daemon already serves them.
-4. **Upstream terminal** (A7) — the current behaviour (a local shell that looks remote) is worse
+4. **Slash commands in the palette** (G6) — the daemon already serves them.
+5. **Upstream terminal** (A7) — the current behaviour (a local shell that looks remote) is worse
    than none.
-5. **Viewport bounding boxes** (H6) and **follow-cam wiring proof** (H5) — the state machine is
+6. **Viewport bounding boxes** (H6) and **follow-cam wiring proof** (H5) — the state machine is
    tested, the wiring is not.
-6. **Reconnect replay** (spec §4.1: "events are buffered in memory and replayed once the link
+7. **Reconnect replay** (spec §4.1: "events are buffered in memory and replayed once the link
    recovers") — the client reconnects with backoff and re-hydrates, but does not buffer/replay.
    Net effect today: a gap in the stream during an outage, papered over by re-hydration of
    sessions/changes, not of presence.
-7. **Token in plain config** — `pidux.servers[].token` sits in a settings object any extension can
+8. **Token in plain config** — `pidux.servers[].token` sits in a settings object any extension can
    read. Secret storage is the fix; it was deferred, not forgotten.
-8. **CF-Access on the websocket** — the client sends Access headers on REST only (documented
+9. **CF-Access on the websocket** — the client sends Access headers on REST only (documented
    `shortcut:`), so a hub socket behind Access needs the browser path handled differently.
-9. **FIM 250 ms budget** (I8/K17) — unmeasured. A measured assertion needs a stub with a controllable
+10. **FIM 250 ms budget** (I8/K17) — unmeasured. A measured assertion needs a stub with a controllable
    first-token delay.
-10. **Packaged `gulp vscode` build** — CI compiles client + extension; nobody has installed a
+11. **Packaged `gulp vscode` build** — CI compiles client + extension; nobody has installed a
     bundle.
-11. **`/api/sessions` LIMIT 500** — on a busy box, history can push a live session out of the list
+12. **`/api/sessions` LIMIT 500** — on a busy box, history can push a live session out of the list
     the panels hydrate.
-12. **`@microsoft/copilot-sdk` dependency** remains in `package.json` (inert: its only importer is
+13. **`@microsoft/copilot-sdk` dependency** remains in `package.json` (inert: its only importer is
     the agent-host copilot adapter, which this product never registers).
-13. **Per-session scoped child token** — `ChildGuard` accepts a prefix+map today; a real minted
+14. **Per-session scoped child token** — `ChildGuard` accepts a prefix+map today; a real minted
     scope is still open.
 
 ## Re-verifying
