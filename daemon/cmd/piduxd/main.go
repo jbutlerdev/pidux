@@ -99,6 +99,13 @@ func main() {
 	} else {
 		log.Printf("using pi at %s", piBin)
 	}
+	// The same class of silent failure: with a sessions_dir that is not there,
+	// hosted agents run, edit files and answer — and every conversation the IDE
+	// shows is empty, which reads as a broken agent rather than a bad config line.
+	if problem := cfg.SessionsDirProblem(); problem != "" {
+		log.Printf("warning: %s", problem)
+	}
+
 	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, piBin)
 	// Children run the review gate, which must be able to ask this daemon what
 	// mode its session is in. Without this they guess, and the guess is the

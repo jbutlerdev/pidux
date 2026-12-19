@@ -174,3 +174,25 @@ func isExec(p string) bool {
 	fi, err := os.Stat(p)
 	return err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0
 }
+
+// SessionsDirProblem explains why hosted agents' transcripts would not be
+// found, or returns "" when the directory is there. pi writes its session jsonl
+// under this root and the daemon reads them back from it: point sessions_dir at
+// a path that does not exist and every hosted session runs perfectly and shows
+// an empty conversation, with no error anywhere in sight. The daemon logs this
+// at startup rather than letting an operator conclude the agent is broken.
+func (c *Config) SessionsDirProblem() string {
+	if c.SessionsDir == "" {
+		return "sessions_dir is unset, so hosted agents' transcripts cannot be found (pi writes to ~/.pi/agent/sessions)"
+	}
+	fi, err := os.Stat(c.SessionsDir)
+	if err != nil {
+		return "sessions_dir " + c.SessionsDir + " does not exist, so hosted sessions will show an empty conversation " +
+			"(pi writes its transcripts under this root; its own default is ~/.pi/agent/sessions — delete the " +
+			"sessions_dir setting, or create the directory, to fix it)"
+	}
+	if !fi.IsDir() {
+		return "sessions_dir " + c.SessionsDir + " is not a directory, so hosted sessions will show an empty conversation"
+	}
+	return ""
+}
