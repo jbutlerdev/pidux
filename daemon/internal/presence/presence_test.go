@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,15 +78,53 @@ func hubServer(t *testing.T, h *hub.Hub, m *Manager) *httptest.Server {
 	return srv
 }
 
-func dialWS(t *testing.T, srv *httptest.Server) *websocket.Conn {
+// wsSock is a hub socket plus the one goroutine allowed to read it.
+//
+// gorilla permits exactly one concurrent reader and — to catch applications
+// that poll a dead socket — panics on the 1000th read of a failed connection.
+// That panic is how this suite went red on a loaded CI runner: the witness
+// socket had already closed, and the helpers below answered "did a frame
+// arrive yet?" by calling ReadMessage again, ten thousand times a second, on a
+// connection that could only ever return EOF. One reader, one channel: asking
+// whether a frame arrived becomes receiving from a queue, and a dead socket
+// says so once, in words.
+type wsSock struct {
+	*websocket.Conn
+	frames chan map[string]any
+	gone   atomic.Bool
+}
+
+func dialWS(t *testing.T, srv *httptest.Server) *wsSock {
 	t.Helper()
 	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { c.Close() })
-	return c
+	s := &wsSock{Conn: c, frames: make(chan map[string]any, 256)}
+	go s.pump()
+	return s
 }
+
+// pump forwards decoded frames in wire order until the socket fails. The
+// deadline is the hub's ping interval with room: silence past that is a dead
+// peer whether or not a test is about to ask it a question.
+func (s *wsSock) pump() {
+	for {
+		_ = s.Conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		_, raw, err := s.Conn.ReadMessage()
+		if err != nil {
+			s.gone.Store(true)
+			close(s.frames)
+			return
+		}
+		var f map[string]any
+		if json.Unmarshal(raw, &f) == nil {
+			s.frames <- f
+		}
+	}
+}
+
 
 // nextFrame reads until a frame of the wanted type (and file, when wanted)
 // arrives. The hub pings every 30s with {"type":"ping"} — skipped.
@@ -96,7 +135,7 @@ func dialWS(t *testing.T, srv *httptest.Server) *websocket.Conn {
 // these tests were green on a quiet laptop and red on a loaded CI runner.
 // Re-announcing is honest here — presence is level-triggered state, not an
 // event that must fire exactly once.
-func announceUntilHeard(t *testing.T, m *Manager, c *websocket.Conn, actorID string, frame []byte) map[string]any {
+func announceUntilHeard(t *testing.T, m *Manager, c *wsSock, actorID string, frame []byte) map[string]any {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		if !m.OnClient(&hub.Client{ID: actorID}, frame) {
@@ -113,43 +152,45 @@ func announceUntilHeard(t *testing.T, m *Manager, c *websocket.Conn, actorID str
 
 // heardFrame is nextFrame without the verdict: it returns the frame of this
 // type that arrived, or nil, leaving the caller to decide what to do about it.
-func heardFrame(c *websocket.Conn, typ string, within time.Duration) map[string]any {
-	deadline := time.Now().Add(within)
-	_ = c.SetReadDeadline(deadline)
-	_, raw, err := c.ReadMessage()
-	if err != nil {
-		return nil
-	}
-	var f map[string]any
-	if json.Unmarshal(raw, &f) != nil || f["type"] != typ {
-		return nil
+func heardFrame(c *wsSock, typ string, within time.Duration) map[string]any {
+	return c.await(typ, "", within)
+}
+
+func nextFrame(t *testing.T, c *wsSock, typ, wantFile string, within time.Duration) map[string]any {
+	t.Helper()
+	f := c.await(typ, wantFile, within)
+	if f == nil {
+		if c.gone.Load() {
+			t.Fatalf("witness socket closed while waiting for a %q frame (file=%q)", typ, wantFile)
+		}
+		t.Fatalf("no %q frame (file=%q) within %v", typ, wantFile, within)
 	}
 	return f
 }
 
-func nextFrame(t *testing.T, c *websocket.Conn, typ, wantFile string, within time.Duration) map[string]any {
-	t.Helper()
-	deadline := time.Now().Add(within)
-	for time.Now().Before(deadline) {
-		_ = c.SetReadDeadline(deadline)
-		_, raw, err := c.ReadMessage()
-		if err != nil {
-			t.Fatalf("read %s frame: %v", typ, err)
+// await pulls the next matching frame off the queue. A socket that died mid-wait
+// looks the same as a quiet one from here; callers that have run out of patience
+// ask gone() so the failure says which it was.
+func (s *wsSock) await(typ, wantFile string, within time.Duration) map[string]any {
+	timer := time.NewTimer(within)
+	defer timer.Stop()
+	for {
+		select {
+		case f, ok := <-s.frames:
+			if !ok {
+				return nil
+			}
+			if f["type"] != typ {
+				continue
+			}
+			if wantFile != "" && f["file"] != wantFile {
+				continue
+			}
+			return f
+		case <-timer.C:
+			return nil
 		}
-		var f map[string]any
-		if err := json.Unmarshal(raw, &f); err != nil {
-			t.Fatalf("frame %s is not json: %v (%s)", typ, err, raw)
-		}
-		if f["type"] != typ {
-			continue
-		}
-		if wantFile != "" && f["file"] != wantFile {
-			continue
-		}
-		return f
 	}
-	t.Fatalf("no %q frame (file=%q) within %v", typ, wantFile, within)
-	return nil
 }
 
 func presenceFrameAs(session, actorID, file string) []byte {
