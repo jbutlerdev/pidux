@@ -92,7 +92,21 @@ func (m *Manager) childCwd(id, cwd, mode, strategy string) string {
 		_ = os.RemoveAll(path)
 		return cwd
 	}
-	log.Printf("hosted %s: involved+worktree → child runs in %s (session cwd %s)", id, path, mainCwd)
+	// The checkout is repo-wide and the carry is measured in repo-root
+	// coordinates, so both run at the top of the worktree. Where the child is
+	// *launched* is a separate decision: a session whose cwd was a subdirectory
+	// should walk in through that subdirectory, or the agent starts every turn a
+	// directory or two away from where the human was working.
+	child := path
+	if top, err := gitOut(mainCwd, "rev-parse", "--show-toplevel"); err == nil {
+		if rel, rerr := filepath.Rel(strings.TrimSpace(string(top)), mainCwd); rerr == nil &&
+			rel != "." && rel != "" && !filepath.IsAbs(rel) && !escapes(rel) {
+			if st, serr := os.Stat(filepath.Join(path, rel)); serr == nil && st.IsDir() {
+				child = filepath.Join(path, rel)
+			}
+		}
+	}
+	log.Printf("hosted %s: involved+worktree → child runs in %s (session cwd %s)", id, child, mainCwd)
 	// A worktree is HEAD, and HEAD is a different program than the one the human
 	// is editing. Without their uncommitted work the agent proposes diffs against
 	// text that is no longer on their screen.
@@ -101,7 +115,7 @@ func (m *Manager) childCwd(id, cwd, mode, strategy string) string {
 	} else if note != "" {
 		log.Printf("hosted %s: worktree: %s", id, note)
 	}
-	return path
+	return child
 }
 
 // RemoveWorktree tears down a session's worktree and unregisters it from the
@@ -194,7 +208,19 @@ func gitWithStdin(dir string, stdin []byte, args ...string) ([]byte, error) {
 // look plausible against three of five edits. On any error the caller leaves the
 // child at HEAD and says so in the log.
 func carryDirtyWork(mainCwd, worktree string) (string, error) {
-	patch, err := gitOut(mainCwd, "diff", "HEAD", "--binary")
+	// One coordinate system. A session's cwd is often a subdirectory, and git
+	// answers `ls-files` relative to the process cwd while `git diff` answers
+	// repo-root-relative — mixing them copied sub/scratch.txt onto the worktree's
+	// root scratch.txt, replacing a committed file with unrelated content while
+	// the counts stayed healthy. Everything below is measured and joined at the
+	// top level.
+	top, err := gitOut(mainCwd, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", fmt.Errorf("git rev-parse --show-toplevel failed: %v", err)
+	}
+	root := strings.TrimSpace(string(top))
+
+	patch, err := gitOut(root, "diff", "HEAD", "--binary")
 	if err != nil {
 		return "", fmt.Errorf("git diff HEAD failed (unborn branch?): %v", err)
 	}
@@ -204,12 +230,17 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 
 	// The untracked list is measured first, so an over-cap tree is rejected
 	// before a patch has been applied on top of it.
-	listed, err := gitOut(mainCwd, "ls-files", "--others", "--exclude-standard", "-z")
+	listed, err := gitOut(root, "ls-files", "--others", "--exclude-standard", "--full-name", "-z")
 	if err != nil {
 		return "", fmt.Errorf("git ls-files failed: %v", err)
 	}
-	var files []string
+	type carryFile struct {
+		name string
+		size int64
+	}
+	var files []carryFile
 	var total int64
+	rejected := 0
 	for _, name := range strings.Split(string(listed), "\x00") {
 		if name == "" {
 			continue
@@ -217,15 +248,16 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 		// --exclude-standard already honours the human's .gitignore, which is both
 		// the right semantic and the thing that keeps build output and stray
 		// secrets out of the agent's context.
-		if filepath.IsAbs(name) || strings.Contains(name, "..") {
-			continue // not a repo-relative file we may write
+		if filepath.IsAbs(name) || escapes(name) {
+			rejected++ // a path we may not write, counted rather than swallowed
+			continue
 		}
-		st, err := os.Lstat(filepath.Join(mainCwd, name))
+		st, err := os.Lstat(filepath.Join(root, name))
 		if err != nil || !st.Mode().IsRegular() {
 			continue // symlinks and sockets are not what the agent needs to read
 		}
 		total += st.Size()
-		files = append(files, name)
+		files = append(files, carryFile{name: name, size: st.Size()})
 		if len(files) > maxUntrackedFiles || total > maxUntrackedBytes {
 			return "", fmt.Errorf("%d untracked files / %d bytes is over the carry cap", len(files), total)
 		}
@@ -242,15 +274,24 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 		patched = bytes.Count(patch, []byte("diff --git "))
 	}
 
-	copied, skipped := 0, 0
-	for _, name := range files {
-		src := filepath.Join(mainCwd, name)
+	copied, skipped := 0, rejected
+	for _, f := range files {
+		src := filepath.Join(root, f.name)
+		// The human's tree is not frozen between the two loops: a file measured as
+		// regular can be replaced by a build with a FIFO (which would hang the
+		// launch forever inside ReadFile) or grow past what we agreed to copy. A
+		// moving target is skipped, not chased.
+		st, err := os.Lstat(src)
+		if err != nil || !st.Mode().IsRegular() || st.Size() != f.size {
+			skipped++
+			continue
+		}
 		data, err := os.ReadFile(src)
 		if err != nil {
 			skipped++
 			continue
 		}
-		dst := filepath.Join(worktree, name)
+		dst := filepath.Join(worktree, f.name)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			skipped++
 			continue
@@ -269,10 +310,7 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 			skipped++
 			continue
 		}
-		mode := os.FileMode(0o644)
-		if st, err := os.Lstat(src); err == nil {
-			mode = st.Mode().Perm()
-		}
+		mode := st.Mode().Perm()
 		if err := os.WriteFile(dst, data, mode); err != nil {
 			skipped++
 			continue
@@ -284,6 +322,18 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 		return "", nil // a clean tree: nothing to say
 	}
 	return fmt.Sprintf("carried the human's uncommitted work: %d tracked file(s) patched, %d untracked copied, %d skipped", patched, copied, skipped), nil
+}
+
+// escapes reports whether any path element is `..`. The whole-string test a
+// reader might reach for is wrong: `a..b.ts` and `draft..v2.md` are filenames
+// people actually have, and dropping them silently is the half-carry again.
+func escapes(name string) bool {
+	for _, part := range strings.Split(filepath.ToSlash(name), "/") {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // within reports whether resolved-target sits under resolved-root. Both sides
