@@ -225,3 +225,114 @@ func TestCarryNoteCountsFilesNotPatchInvocations(t *testing.T) {
 		t.Errorf("the note under-reports what travelled, so a human cannot tell what the agent was shown: %q", note)
 	}
 }
+
+// A session's cwd is very often a subdirectory of the repo, and that difference
+// is where this broke: `git ls-files --others` prints paths relative to the
+// process cwd while `git diff` prints repo-root-relative paths and the worktree
+// is a root-layout checkout. So a subdirectory session's untracked files landed
+// at the worktree root — and if HEAD already had a file of that name there, the
+// copy replaced it with unrelated content, quietly, while the counts stayed
+// healthy. Files outside the subdirectory were never listed at all: a
+// half-carried tree, which is the one outcome this function promises not to
+// produce.
+func TestWorktreeCarryFromASubdirectorySession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := newRepo(t) // a.txt committed at the root
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "inner.txt"), []byte("committed inner\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The collision: HEAD has scratch.txt at the ROOT, and the human has an
+	// untracked sub/scratch.txt. A wrong join overwrites the root one.
+	if err := os.WriteFile(filepath.Join(repo, "scratch.txt"), []byte("root content 7788\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitOrSkip(t, repo, "add", "sub/inner.txt", "scratch.txt")
+	gitOrSkip(t, repo, "commit", "-q", "-m", "sub and a root scratch file")
+	if err := os.WriteFile(filepath.Join(sub, "scratch.txt"), []byte("sub scratch 5511\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\nroot edit 3322\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := mgrWithSession(t, "sess-sub", sub, "involved", "worktree")
+	path := m.childCwd("sess-sub", sub, "involved", "worktree")
+	if path == sub {
+		t.Fatal("no worktree was created")
+	}
+	// Where pi works is not the user's project — but it should be the *same part*
+	// of it, or the agent starts each turn one or two directories away from where
+	// the human was working.
+	if filepath.Base(path) != "sub" {
+		t.Errorf("a subdirectory session lost its depth: the child runs in %q", path)
+	}
+	// Content is asserted at the worktree root: `path` above is where the child is
+	// *launched*, which for a subdirectory session is the subdirectory itself.
+	wt := WorktreePath("sess-sub")
+	if got := readOrEmpty(t, filepath.Join(wt, "sub", "scratch.txt")); !strings.Contains(got, "sub scratch 5511") {
+		t.Errorf("the subdirectory's untracked file did not travel to its own path: %q", got)
+	}
+	if got := readOrEmpty(t, filepath.Join(wt, "scratch.txt")); !strings.Contains(got, "root content 7788") {
+		t.Errorf("the copy overwrote an unrelated file at the worktree root with subdirectory content: %q", got)
+	}
+	if got := readOrEmpty(t, filepath.Join(wt, "a.txt")); !strings.Contains(got, "root edit 3322") {
+		t.Errorf("changes outside the session's subdirectory were not carried (half-carried tree): %q", got)
+	}
+}
+
+// A file called `a..b.ts` is a filename, not an escape attempt. Refusing anything
+// that merely contains the two characters drops it from the carry without a word
+// in the log — the silent half-carry again.
+func TestCarryKeepsADottedFilename(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := newRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "a..b.ts"), []byte("dotted 8811\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := mgrWithSession(t, "sess-dots", repo, "involved", "worktree")
+	path := m.childCwd("sess-dots", repo, "involved", "worktree")
+	if got := readOrEmpty(t, filepath.Join(path, "a..b.ts")); !strings.Contains(got, "dotted 8811") {
+		t.Errorf("a legitimate dotted filename vanished from the carry: %q", got)
+	}
+}
+
+// The untracked caps are the same protection as the patch cap and were never
+// exercised. The assertion that matters is the one that is easy to get wrong: an
+// over-cap tree must not have its tracked diff applied anyway, because an agent
+// with the tracked half of the human's edits is the failure this function exists
+// to avoid.
+func TestWorktreeUntrackedCapSkipsTheCarryWhole(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := newRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, "one.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "two.txt"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Also dirty a tracked file, so a wrongly-ordered cap check would show up as
+	// the patch having been applied after all.
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\ntracked edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	saved := maxUntrackedFiles
+	maxUntrackedFiles = 1
+	t.Cleanup(func() { maxUntrackedFiles = saved })
+
+	m := mgrWithSession(t, "sess-cap", repo, "involved", "worktree")
+	path := m.childCwd("sess-cap", repo, "involved", "worktree")
+	if got := readOrEmpty(t, filepath.Join(path, "one.txt")); got != "" {
+		t.Error("the untracked cap was not honoured")
+	}
+	if got := readOrEmpty(t, filepath.Join(path, "a.txt")); strings.Contains(got, "tracked edit") {
+		t.Error("the patch was applied despite the untracked tree being over cap — that is the half-carry")
+	}
+}
