@@ -157,12 +157,12 @@ regression (smoke, §Findings 5).
 
 | ID | Requirement | Status | Evidence |
 |---|---|---|---|
-| F1 | `execution_mode` + `involved_strategy` on the session, settable at creation | ❌ GAP | **Findings 1.** `POST /api/sessions` decodes only `cwd,name,model,provider,prompt`; a session created with `execution_mode:"involved"` comes back `auto`. `PUT /api/sessions/{id}/mode` (F2) works, so the tier is reachable only *after* the agent may already have written |
+| F1 | `execution_mode` + `involved_strategy` on the session, settable at creation | ✅ LIVE | fixed 2026-12-18 (PR #103). `POST {execution_mode:"involved"}` → the row comes back `involved`, live on the box. Was: the route decoded five fields, so the tier arrived only via `PUT …/mode` — after the agent may already have written (`api/session_create_test.go`, written red first) |
 | F2 | `PUT …/mode` changes the mode of a live session | ✅ LIVE | probe2 F2 (`auto → involved`), probe1 F2 (`involved → auto`) |
 | F3 | Tier 1: agent `write`/`edit` blocked, nothing hits disk until accept | ✅ LIVE | probe2 F3: pi asked to create `inv2-….txt`; proposal pending, **file absent from disk** |
 | F4 | Tier 1: `read` serves the overlay so the agent sees its own pending edit | ✅ LIVE | probe2 F4 (agent re-read its pending file and continued); stale-overlay rule covered by `pidux-approval.test.ts` |
 | F5 | Gate fails **closed** when the daemon is unreachable | 🧪 TEST | 22 tests in `pidux-approval.test.ts` (the fail-open rule was reversed deliberately) |
-| F6 | Tier 2: worktree under `~/.local/share/pidux/worktrees/<session-id>` | ❌ GAP | **Findings 1** again: the worktree is chosen at launch, and creation can't ask for it. Probe: `absent` after `PUT strategy=worktree` on a running child |
+| F6 | Tier 2: worktree under `~/.local/share/pidux/worktrees/<session-id>` | ✅ LIVE | fixed 2026-12-18 (PR #103): an `involved`+`worktree` session created via the API gets a registered worktree with the child's `/proc/<pid>/cwd` inside it, while the row keeps the user's path. `git worktree add` needs a committed HEAD — an unborn repo falls back to the real cwd, logged, by design. Dirty-tree inheritance (F7) is still only Go-tested |
 | F7 | Tier 2: uncommitted dirty state inherited (`git diff HEAD` export + apply) | 🧪 TEST | Go integration test; no live run (blocked behind F6) |
 | F8 | Row keeps the real cwd; "where pi works" ≠ "the user's project" | ✅ LIVE | probe1 F8 (`cwd` stayed the repo path while the child ran) |
 | F9 | Worktree disposable, removed with the row; `ResumeAll` prunes leftovers | 🧪 TEST | `hosted_test.go` |
@@ -196,7 +196,8 @@ regression (smoke, §Findings 5).
 | G7 | Streaming transcript drawer (stdout/stderr/model output) | ⚠️ DEV | removed on the operator's instruction: the Sessions pane is a list, Chat is the only place to talk. Proven by UI J7 (no composer/transcript classes in the pane) |
 | G8 | Server → root → session → **subagent** tree | ⚠️ DEV | sessions are listed flat with meta; `pidux-extensions/subagent.ts` publishes subagent state and the reducer folds it, but no nested sub-session tree is rendered |
 | G9 | Start a session from the IDE | ✅ LIVE | UI G9b: palette command took the daemon from 22 → 23 sessions; e2e asserts the daemon started it in the open folder |
-| G9b | Reject a bogus `cwd` | ⚠️ DEV | relative `cwd` → `500` (should be `400`, Findings 3); the client-side guard in `buildCreateSessionRequest` refuses it first |
+| G9b | Reject a bogus `cwd` | ✅ LIVE | fixed 2026-12-18 (PR #103): relative, `..`-traversing, missing and not-a-directory cwds answer `400` naming `cwd`, in `api/session_create_test.go` and live. The client guard in `buildCreateSessionRequest` still fires first — failing in the code that made the mistake is worth the duplicate |
+| G13 | A session cannot be launched in the system trees or the daemon's own state | ✅ LIVE | `resolveSessionCwd`: `/`, `/etc`, `/usr`, `/proc`, `/dev`, `/var/lib`… and the worktree root are refused (`/var` split — real repos live under `/var/www`); symlinks resolved first, so `/tmp/link → /etc` cannot pass a string check. A sanity check, not a sandbox: the code says so |
 | G10 | A typed sentence reaches the agent and the answer returns | ✅ LIVE | UI G10 + the earlier `starling`/`wren` runs: typed with real keystrokes, answer in the pane in ~4–11 s, daemon transcript holds both halves |
 | G11 | Image attachments | ✅ LIVE (server) + 🧪 TEST | `image/bmp` → `400` (the client mirrors the daemon's 8-image / mime rules exactly so a bad type can't sink the whole prompt) |
 | G12 | Status/health visible | ✅ LIVE | `/api/health` + the pane's `data-cause` empty state (level-triggered by the hydrate reply's `link`) |
@@ -307,7 +308,11 @@ the kind most likely to be believed fixed, which is why it is written down.
 
 Ranked by what I would fix first. Each was reproduced, not inferred.
 
-**1. HIGH — `POST /api/sessions` ignores `execution_mode` and `involved_strategy`, so Tier 2 is unreachable.**
+**1. HIGH — `POST /api/sessions` ignores `execution_mode` and `involved_strategy`, so Tier 2 is unreachable.** ✅ FIXED (PR #103, 2026-12-18)
+
+The fix had a second layer nobody predicted: `childCwd` read the tier from the session row, and for a
+brand-new session that row did not exist yet — so even a session flipped to involved immediately
+after creation launched in the user's tree. Resume worked, which is what kept it hidden.
 `internal/api/server.go` decodes only `cwd, name, model, provider, prompt`. Consequences, all
 observed: a session created with `execution_mode:"involved"` comes back `auto` (probe1 F1), so the
 agent's first writes land on the real tree until a human flips the switch (the review gate exists,
@@ -318,7 +323,11 @@ creation-time mode explicitly ("New session with `execution_mode:"involved"` +
 `involved_strategy:"worktree"`: `hosted.launch` runs the child in a worktree…"). Fix: decode both
 fields at create, validate them against the same CHECK values, and pass them to `hosted.Start`.
 
-**2. HIGH — no allow-list on a new session's `cwd`.** `POST /api/sessions {"cwd":"/etc"}` → `201`
+**2. HIGH — no allow-list on a new session's `cwd`.** ✅ FIXED (PR #103, 2026-12-18) — as a sanity
+check (`resolveSessionCwd`), not an `fs_roots` allow-list: those are opt-in for the file surface, and
+the Android app creates sessions in ordinary directories nobody exported. See G13.
+
+`POST /api/sessions {"cwd":"/etc"}` → `201`
 and a child was launched with `/etc` as its working directory (`pid` observed, probe ui3/probe2
 L4c). The `/api/fs/*` surface still refuses it (`read?root=/etc` → `403`, `?session=<new id>` →
 `400`, `write` → `403`), so this is **not** a VFS escape: it is the *agent's* own tools acting in a
@@ -380,8 +389,15 @@ Not defects — differences a re-reader of the RTF will otherwise file as bugs:
 Ranked, with the smallest honest next step for each. Nothing here is a reason to distrust what is
 marked ✅ above; everything here is a promise from the RTF that the running system does not keep.
 
-1. **Worktree tier end-to-end** (F6/F7) — blocked behind Findings 1. Also unproven live: dirty-tree
-   inheritance, teardown, crash pruning.
+1. **Worktree tier end-to-end** (F7) — creation now works (F6, PR #103), but the tier has never been
+   driven live end to end: dirty-tree inheritance (`git diff HEAD` export + apply into the worktree),
+   teardown with the row, and `ResumeAll` pruning after a crash kill.
+
+   *Environment note, 2026-12-18:* hosted agents on the audit box currently write no pi session file
+   at all — `pi --mode rpc` children create the project directory and nothing in it, so `/messages`
+   stays empty and the involved gate cannot be re-proved live. The **pre-existing packaged daemon**,
+   on a second port with its own DB, behaves identically, so this is a box condition and not a
+   regression. Any re-audit of the F-series starts here.
 2. **The declarative-UI theme is folded and never shown** (M1–M4) — components, cron and queued
    `session_ui` notifications all reach the store, are unit-tested there, and have no renderer and
    no harness assertion. First visible symptom a user would hit: an extension asks a question with
