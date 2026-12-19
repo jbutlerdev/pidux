@@ -231,12 +231,15 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 		}
 	}
 
-	wrote := 0
+	patched := 0
 	if len(bytes.TrimSpace(patch)) > 0 {
 		if out, err := gitWithStdin(worktree, patch, "apply", "--whitespace=nowarn", "-"); err != nil {
 			return "", fmt.Errorf("git apply refused the patch: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
-		wrote++
+		// Files, not invocations: this count is the only thing telling a human what
+		// their agent was shown, and "1 patched" for five files is how a warning
+		// stops being read.
+		patched = bytes.Count(patch, []byte("diff --git "))
 	}
 
 	copied, skipped := 0, 0
@@ -252,6 +255,20 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 			skipped++
 			continue
 		}
+		// The patch has already run, so a directory here may be a symlink the patch
+		// itself created (mode 120000). Writing through it would put the daemon, as
+		// the human, somewhere outside the worktree — so the resolved parent has to
+		// still be inside the resolved worktree, and an existing symlink at the
+		// destination is not ours to overwrite.
+		if st, err := os.Lstat(dst); err == nil && st.Mode()&os.ModeSymlink != 0 {
+			skipped++
+			continue
+		}
+		inside, err := within(worktree, filepath.Dir(dst))
+		if err != nil || !inside {
+			skipped++
+			continue
+		}
 		mode := os.FileMode(0o644)
 		if st, err := os.Lstat(src); err == nil {
 			mode = st.Mode().Perm()
@@ -263,8 +280,22 @@ func carryDirtyWork(mainCwd, worktree string) (string, error) {
 		copied++
 	}
 
-	if wrote == 0 && copied == 0 && skipped == 0 {
+	if patched == 0 && copied == 0 && skipped == 0 {
 		return "", nil // a clean tree: nothing to say
 	}
-	return fmt.Sprintf("carried the human's uncommitted work: %d patched, %d untracked copied, %d skipped", wrote, copied, skipped), nil
+	return fmt.Sprintf("carried the human's uncommitted work: %d tracked file(s) patched, %d untracked copied, %d skipped", patched, copied, skipped), nil
+}
+
+// within reports whether resolved-target sits under resolved-root. Both sides
+// are resolved because a lexical compare is exactly what a symlink defeats.
+func within(root, target string) (bool, error) {
+	r, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return false, err
+	}
+	t, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return false, err
+	}
+	return t == r || strings.HasPrefix(t, r+string(filepath.Separator)), nil
 }
