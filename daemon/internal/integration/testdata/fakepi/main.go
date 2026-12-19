@@ -31,6 +31,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -72,6 +73,8 @@ type toolCall struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
 }
+
+var askUIRe = regexp.MustCompile(`ASK-UI-([A-Za-z0-9_-]+)`)
 
 func main() {
 	// Own process group so teardown can kill the whole subtree, and record
@@ -196,16 +199,17 @@ func main() {
 			promptResp := func() {
 				emit(resp(rid, typ, true, map[string]any{"disposition": "started"}, ""))
 			}
+			reply := c.ReplyText
 			turn := func() {
 				emit(map[string]any{"type": "agent_start"})
 				emit(map[string]any{
 					"type":                  "message_update",
-					"assistantMessageEvent": map[string]any{"type": "text_delta", "delta": c.ReplyText},
+					"assistantMessageEvent": map[string]any{"type": "text_delta", "delta": reply},
 				})
 				if c.StallTurn > 0 {
 					time.Sleep(time.Duration(c.StallTurn) * time.Millisecond)
 				}
-				blocks := []any{map[string]any{"type": "text", "text": c.ReplyText}}
+				blocks := []any{map[string]any{"type": "text", "text": reply}}
 				for _, tc := range c.ToolCalls {
 					// pi's canonical key is arguments.path; the top-level path is
 					// a deliberate superset so either reader finds the file.
@@ -219,6 +223,44 @@ func main() {
 					writeJSONL(sessFile, msg(id, "assistant", blocks))
 				}
 				emit(map[string]any{"type": "agent_settled"})
+			}
+			// A prompt containing ASK-UI-<tag> blocks on a ctx.ui dialog the way
+			// pi's extension host does: print an extension_ui_request, then keep
+			// reading our own stdin until the daemon forwards the client's answer
+			// (POST /api/sessions/{id}/ui → UiResponse → our stdin). The chosen
+			// value is folded into the reply, so a test that sees the value in the
+			// transcript has proven the whole round trip, not just the frame.
+			if tag := askUIRe.FindStringSubmatch(text); tag != nil {
+				dialogID := "dlg-" + tag[1]
+				emit(map[string]any{
+					"type":    "extension_ui_request",
+					"id":      dialogID,
+					"method":  "select",
+					"title":   "Pick a colour for the release",
+					"options": []any{"red", "blue", "green"},
+				})
+				deadline := time.Now().Add(20 * time.Second)
+				for time.Now().Before(deadline) {
+					if !sc.Scan() {
+						break
+					}
+					var resp map[string]any
+					if json.Unmarshal([]byte(strings.TrimSpace(sc.Text())), &resp) != nil {
+						continue
+					}
+					if resp["type"] != "extension_ui_response" || resp["id"] != dialogID {
+						continue
+					}
+					switch {
+					case resp["cancelled"] == true:
+						reply = c.ReplyText + " answer=cancelled"
+					case resp["confirmed"] != nil:
+						reply = fmt.Sprintf("%s answer=%v", c.ReplyText, resp["confirmed"])
+					default:
+						reply = fmt.Sprintf("%s answer=%v", c.ReplyText, resp["value"])
+					}
+					break
+				}
 			}
 			if c.SettleFirst {
 				turn()
