@@ -290,21 +290,23 @@ counted as gaps here.
 | ID | Requirement | Status | Evidence |
 |---|---|---|---|
 | M1 | Extension-authored components reach the client and fold into the store (`component`, `component_remove`) | 🧪 TEST | `missionControl/reducer.ts` cases + `reducer.test.ts`; the frame shape is documented against `docs/COMPONENTS.md` in `protocol.ts` |
-| M2 | …and are rendered as first-class UI in the IDE, the way the Android app renders them | 🟡 PARTIAL | Mission Control renders every component the store holds: `renderMissionStrip` emits a row per component and `uiSurface.flattenComponent` walks the tree (headings, lists with `[x]`/`[ ]`, progress `n/max`, buttons) into indented lines under the session that published it; component buttons POST back through the same `/ui` route. **Flattened, not laid out** — no tables, no tabs-as-widgets, no per-type styling — because the pane is a list, and a second layout engine inside it would be a second toolkit to keep in step with the app. `test/pidux/unit/uiSurface.test.ts` + `missionControlStrip.test.ts` |
+| M2 | …and are rendered as first-class UI in the IDE, the way the Android app renders them | ✅ LIVE | Mission Control renders every component the store holds: a row per component, `uiSurface.flattenComponent` walking the tree (headings, lists with `[x]`/`[ ]`, progress `n/max`, buttons) into indented lines under the session that published it, and a text node keeps the agent's own `style` (`title`/`muted`), which is the field the Android renderer reads. A button press goes to `POST /api/sessions/{id}/component_action` carrying the **verb the agent gave the button** — until this row flipped it went to the `/ui` *dialog* route with a component id in it, so the press was visible and the agent heard nothing; that is what this row's earlier "POST back through the same `/ui` route" was describing. Cards are re-fetched from `GET …/components` on hydrate, because the hub keeps no backlog and a window opened after a publish had no other way to learn of one, and that list is authoritative about **absences** as well as presences. **Flattened, not laid out** — no tables, no tabs-as-widgets, no per-type styling — because the pane is a list, and a second layout engine inside it would be a second toolkit to keep in step with the app. `test/pidux/unit/uiSurface.test.ts` + `missionControlStrip.test.ts`; e2e: a card published **before** the window opens is drawn (so no socket frame could have delivered it), its button empties the daemon's component listing — checked over HTTP, since dismissing is the one thing only the component route does — and a second card still renders afterwards, so "it disappeared" cannot pass on a pane that stopped drawing |
 | M3 | `session_ui` notify reaches the human as an IDE notification; `ui_resolved` clears the dialog | ✅ LIVE | notifications are rows under their session, `important` drawn in the warn tone and the list ordered newest-first (`uiSurface.pendingNotifications`). The e2e proves the clear: after a click the dialog row must go, which only happens when the daemon broadcasts `ui_resolved` |
 | M4 | Scheduled check-ins (cron) are visible from the IDE | ❌ GAP | the reducer folds `cron_changed`, and the daemon serves cron REST + `/cron`, but the IDE has no cron surface and never fetches the route |
 | M5 | Durable `/goal` state visible from the IDE | ❌ GAP | grepping `goal` across the workbench contribution and the hub extension returns nothing: not parsed, not stored, not rendered — unlike M1/M3/M4 this one has no protocol awareness at all |
-| M7 | A blocked agent can be answered from the IDE — select, confirm and free text — and resumes | ✅ LIVE | blocked questions are lifted to the top of Mission Control, oldest wait first, with option buttons / Yes·No / a text field (Enter sends) and always a Cancel, because an agent waiting forever must be defeatable. e2e: a hosted agent blocks on `extension_ui_request`, the click answers `POST /api/sessions/{id}/ui`, and the assertion reads the **daemon's** transcript for `answer=blue` — text that exists only if the value reached the child's stdin. A refused answer is reported rather than swallowed. 6 strip + 6 uiSurface unit tests |
+| M7 | A blocked agent can be answered from the IDE — select, confirm and free text — and resumes | ✅ LIVE | blocked questions are lifted to the top of Mission Control, oldest wait first, with option buttons / Yes·No / a text field (Enter sends) and always a Cancel, because an agent waiting forever must be defeatable. e2e: a hosted agent blocks on `extension_ui_request`, the click answers `POST /api/sessions/{id}/ui`, and the assertion reads the **daemon's** transcript for `answer=blue` — text that exists only if the value reached the child's stdin. A refused answer is reported rather than swallowed. The text field is seeded from `prefill` and a confirm's question is read from `message` as well as `prompt` — both are names pi writes and the desktop dropped, so one agent question offered its suggested answer on the phone and an empty box, or no question at all, on the laptop. 11 uiSurface + 6 strip unit tests, 3 reducer field tests |
 | M6 | File editing goes through the per-session route (`GET/POST /api/sessions/{id}/file`) | ⚠️ DEV | deliberate split: that route is the app's simple editor. The IDE edits through `/api/fs/*`, where the sha CAS is the point (C4, C5, C27) — a desktop editor without a conflict check would lose work |
 | M7 | Android roadmap items: APK size, system-one routing behind a flag, session-list scroll retention | — out of scope | BACKLOG items 6/7/8 are Kotlin; the subject of this document is the desktop client |
 
-The honest summary of this theme, and the finding hiding in it: the client is **protocol-complete**
-for components, cron and `session_ui` notifications — it parses and stores all three, and the
-reducer tests prove the state is right — and **surface-empty** for all three. Someone reading the
-test suite alone would conclude the declarative-UI feature works on desktop; it does not appear on
-desktop at all. Nothing in the e2e or smoke harness touches a component, a cron row or a queued
-notification, so no test could tell the difference. That is the cheapest kind of gap to close and
-the kind most likely to be believed fixed, which is why it is written down.
+The honest summary of this theme, and the finding that was hiding in it: the client was
+**protocol-complete** for components, cron and `session_ui` notifications — it parsed and stored all
+three, and the reducer tests proved the state was right — and **surface-empty** for all three.
+Someone reading the test suite alone would have concluded the declarative-UI feature worked on
+desktop; it did not appear on desktop at all, and nothing in the e2e or smoke harness touched a
+component, a cron row or a queued notification, so no test could tell the difference. Components,
+dialogs and notifications are now drawn, answered and asserted (M2, M3, M7); **cron (M4) and `/goal`
+(M5) remain surface-empty**, and are the two rows a reader should still not believe fixed without
+looking at the pane.
 
 ## Findings
 
@@ -400,10 +402,11 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
    stays empty and the involved gate cannot be re-proved live. The **pre-existing packaged daemon**,
    on a second port with its own DB, behaves identically, so this is a box condition and not a
    regression. Any re-audit of the F-series starts here.
-2. **The declarative-UI theme is folded and never shown** (M1–M4) — components, cron and queued
-   `session_ui` notifications all reach the store, are unit-tested there, and have no renderer and
-   no harness assertion. First visible symptom a user would hit: an extension asks a question with
-   `session_ui` and the desktop user never sees it.
+2. **The declarative-UI theme was folded and never shown** (M1–M4) — closed for components,
+   dialogs and notifications (M2, M3, M7): they are rendered, answered, hydrated from the list
+   routes, and asserted from the daemon's side rather than the DOM's. **Cron (M4) and `/goal` (M5)
+   are still surface-empty** — the reducer knows about `cron_changed` and nothing reads it, so a
+   scheduled agent's next run is invisible on desktop while the phone shows it.
 3. **Cross-host search** (K14, spec `remoteSearchProvider.ts`) — no `TextSearchProvider` /
    `FileSearchProvider` contribution, so Find-in-Files does not reach daemon roots.
 4. **Slash commands in the palette** (G6) — the daemon already serves them.
