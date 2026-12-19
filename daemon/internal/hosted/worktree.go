@@ -30,22 +30,39 @@ func worktreesRoot() string {
 }
 
 // WorktreePath is where a session's child runs when strategy=worktree.
+// WorktreeRoot is the directory holding every session's ephemeral worktree. The
+// API refuses it as a session cwd: an agent launched inside the daemon's own
+// sandbox root would be working inside its own cage.
+func WorktreeRoot() string { return worktreesRoot() }
+
 func WorktreePath(sessionID string) string {
 	return filepath.Join(worktreesRoot(), sessionID)
 }
 
 // childCwd returns the directory to launch the session's pi child in: an
 // ephemeral worktree for involved+worktree sessions, the session cwd for
-// everyone else (which is every session until the mode is set).
+// everyone else.
+//
+// mode/strategy are passed in for a NEW session, because this runs before the row
+// exists — reading the row alone meant a brand-new session always saw "auto" and
+// launched in the user's tree no matter what its creator asked for. Pass empty
+// strings to take the values from the row, which is what the resume path wants.
 //
 // Failures are logged and fall back to the real cwd — an agent that cannot get
 // its sandbox should still run, loudly, rather than not run.
-func (m *Manager) childCwd(id, cwd string) string {
-	sess, _ := m.db.GetSession(id)
-	if sess == nil || sess.ExecutionMode != "involved" || sess.InvolvedStrategy != "worktree" {
+func (m *Manager) childCwd(id, cwd, mode, strategy string) string {
+	mainCwd := cwd
+	if mode == "" && strategy == "" {
+		sess, _ := m.db.GetSession(id)
+		if sess == nil {
+			return cwd
+		}
+		mode, strategy = sess.ExecutionMode, sess.InvolvedStrategy
+		mainCwd = sess.Cwd
+	}
+	if mode != "involved" || strategy != "worktree" {
 		return cwd
 	}
-	mainCwd := sess.Cwd
 	if mainCwd == "" {
 		mainCwd = cwd
 	}
