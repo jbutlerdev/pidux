@@ -17,6 +17,8 @@ package hosted
 // not wedge a session.
 
 import (
+	"bytes"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -91,6 +93,14 @@ func (m *Manager) childCwd(id, cwd, mode, strategy string) string {
 		return cwd
 	}
 	log.Printf("hosted %s: involved+worktree → child runs in %s (session cwd %s)", id, path, mainCwd)
+	// A worktree is HEAD, and HEAD is a different program than the one the human
+	// is editing. Without their uncommitted work the agent proposes diffs against
+	// text that is no longer on their screen.
+	if note, err := carryDirtyWork(mainCwd, path); err != nil {
+		log.Printf("hosted %s: worktree: the agent will NOT see your uncommitted work (%s) — commit or stash it if the answer has to account for it", id, err)
+	} else if note != "" {
+		log.Printf("hosted %s: worktree: %s", id, note)
+	}
 	return path
 }
 
@@ -144,4 +154,117 @@ func gitRun(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
 	return cmd.CombinedOutput()
+}
+
+// The carry's caps.
+//
+// shortcut: 32 MB of uncommitted diff and 2000 untracked files / 64 MB copied.
+// A tree dirtier than that is a checkout of generated output or a build dir
+// someone forgot to ignore; the agent starts at HEAD and the log says so.
+// Upgrading means a commit-or-stash handoff, not a bigger buffer.
+var (
+	maxDirtyPatchBytes int   = 32 << 20
+	maxUntrackedFiles  int   = 2000
+	maxUntrackedBytes  int64 = 64 << 20
+)
+
+// gitOut returns stdout only. gitRun uses CombinedOutput, which for a `git diff`
+// would fold git's warnings into the patch bytes and corrupt the thing being
+// piped into `git apply` — the failure looks like a clean tree, not a bad patch.
+func gitOut(dir string, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+	return cmd.Output()
+}
+
+func gitWithStdin(dir string, stdin []byte, args ...string) ([]byte, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0")
+	cmd.Stdin = bytes.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	return out, err
+}
+
+// carryDirtyWork copies the human's uncommitted state — tracked edits and
+// untracked files alike — into a freshly created worktree, so the child reads
+// the code as the human left it rather than as the last commit left it.
+//
+// Everything is checked before anything is written: a tree that only half-carries
+// is worse than one that did not carry at all, because the agent's diffs then
+// look plausible against three of five edits. On any error the caller leaves the
+// child at HEAD and says so in the log.
+func carryDirtyWork(mainCwd, worktree string) (string, error) {
+	patch, err := gitOut(mainCwd, "diff", "HEAD", "--binary")
+	if err != nil {
+		return "", fmt.Errorf("git diff HEAD failed (unborn branch?): %v", err)
+	}
+	if len(patch) > maxDirtyPatchBytes {
+		return "", fmt.Errorf("%d bytes of uncommitted diff is over the %d byte cap", len(patch), maxDirtyPatchBytes)
+	}
+
+	// The untracked list is measured first, so an over-cap tree is rejected
+	// before a patch has been applied on top of it.
+	listed, err := gitOut(mainCwd, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return "", fmt.Errorf("git ls-files failed: %v", err)
+	}
+	var files []string
+	var total int64
+	for _, name := range strings.Split(string(listed), "\x00") {
+		if name == "" {
+			continue
+		}
+		// --exclude-standard already honours the human's .gitignore, which is both
+		// the right semantic and the thing that keeps build output and stray
+		// secrets out of the agent's context.
+		if filepath.IsAbs(name) || strings.Contains(name, "..") {
+			continue // not a repo-relative file we may write
+		}
+		st, err := os.Lstat(filepath.Join(mainCwd, name))
+		if err != nil || !st.Mode().IsRegular() {
+			continue // symlinks and sockets are not what the agent needs to read
+		}
+		total += st.Size()
+		files = append(files, name)
+		if len(files) > maxUntrackedFiles || total > maxUntrackedBytes {
+			return "", fmt.Errorf("%d untracked files / %d bytes is over the carry cap", len(files), total)
+		}
+	}
+
+	wrote := 0
+	if len(bytes.TrimSpace(patch)) > 0 {
+		if out, err := gitWithStdin(worktree, patch, "apply", "--whitespace=nowarn", "-"); err != nil {
+			return "", fmt.Errorf("git apply refused the patch: %v (%s)", err, strings.TrimSpace(string(out)))
+		}
+		wrote++
+	}
+
+	copied, skipped := 0, 0
+	for _, name := range files {
+		src := filepath.Join(mainCwd, name)
+		data, err := os.ReadFile(src)
+		if err != nil {
+			skipped++
+			continue
+		}
+		dst := filepath.Join(worktree, name)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			skipped++
+			continue
+		}
+		mode := os.FileMode(0o644)
+		if st, err := os.Lstat(src); err == nil {
+			mode = st.Mode().Perm()
+		}
+		if err := os.WriteFile(dst, data, mode); err != nil {
+			skipped++
+			continue
+		}
+		copied++
+	}
+
+	if wrote == 0 && copied == 0 && skipped == 0 {
+		return "", nil // a clean tree: nothing to say
+	}
+	return fmt.Sprintf("carried the human's uncommitted work: %d patched, %d untracked copied, %d skipped", wrote, copied, skipped), nil
 }
