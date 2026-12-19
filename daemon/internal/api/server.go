@@ -300,17 +300,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Model    string `json:"model"`
 		Provider string `json:"provider"`
 		Prompt   string `json:"prompt"`
+		// protocol-v2 §4: the review tier is chosen at creation, not afterwards.
+		// "" means the defaults (auto + virtual).
+		ExecutionMode    string `json:"execution_mode"`
+		InvolvedStrategy string `json:"involved_strategy"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	cwd, err := expandPath(req.Cwd)
+	// Both guards run before anything is launched: a rejected request must not have
+	// spawned a process, and its answer must be 400 rather than the 500 that every
+	// error below this line used to produce.
+	if err := validateExecution(req.ExecutionMode, req.InvolvedStrategy); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	cwd, err := resolveSessionCwd(req.Cwd)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	id, err := s.hosted.Start(cwd, req.Name, req.Model, req.Provider, req.Prompt)
+	id, err := s.hosted.Start(cwd, req.Name, req.Model, req.Provider, req.Prompt, req.ExecutionMode, req.InvolvedStrategy)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
