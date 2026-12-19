@@ -163,7 +163,7 @@ regression (smoke, §Findings 5).
 | F4 | Tier 1: `read` serves the overlay so the agent sees its own pending edit | ✅ LIVE | probe2 F4 (agent re-read its pending file and continued); stale-overlay rule covered by `pidux-approval.test.ts` |
 | F5 | Gate fails **closed** when the daemon is unreachable | 🧪 TEST | 22 tests in `pidux-approval.test.ts` (the fail-open rule was reversed deliberately) |
 | F6 | Tier 2: worktree under `~/.local/share/pidux/worktrees/<session-id>` | ✅ LIVE | fixed 2026-12-18 (PR #103): an `involved`+`worktree` session created via the API gets a registered worktree with the child's `/proc/<pid>/cwd` inside it, while the row keeps the user's path. `git worktree add` needs a committed HEAD — an unborn repo falls back to the real cwd, logged, by design. Dirty-tree inheritance (F7) is still only Go-tested |
-| F7 | Tier 2: uncommitted dirty state inherited (`git diff HEAD` export + apply) | 🧪 TEST | Go integration test; no live run (blocked behind F6) |
+| F7 | Tier 2: uncommitted dirty state inherited (`git diff HEAD` export + apply) | ✅ LIVE | Fixed 2026-12-19. **The row was marked 🧪 TEST on evidence that did not exist**: `git diff HEAD` appeared nowhere in the daemon and the integration test covered worktree *creation* only — so an involved+worktree agent read HEAD while the human sat on top of uncommitted work, and proposed diffs against code that was no longer on their screen. `carryDirtyWork` (hosted/worktree.go) now applies the tracked diff and copies untracked files (respecting .gitignore), measuring every cap before writing so a tree that cannot fully carry is skipped whole and said aloud in the log. `worktree_dirty_test.go` covers staged-new, deleted, untracked (including a subdirectory), ignored-not-copied, changed binary bytes, and that the human's working copy is untouched — mutation-checked: disabling the carry fails 6 of its assertions. Live on the audit box: the human appended a marker line to `note.txt`, the agent read `note.txt` and answered `UNCOMMITTED-MARKER-7781 added by the human`; the same prompt answered `hello` (the committed line) before the fix |
 | F8 | Row keeps the real cwd; "where pi works" ≠ "the user's project" | ✅ LIVE | probe1 F8 (`cwd` stayed the repo path while the child ran) |
 | F9 | Worktree disposable, removed with the row; `ResumeAll` prunes leftovers | 🧪 TEST | `hosted_test.go` |
 | F10 | `GET …/changes` lists pending changes | ✅ LIVE | probe2 F10 (`op=create status=pending hunks=1 base_sha256=null`), clean daemon run + review pane F10e/f |
@@ -393,15 +393,26 @@ Not defects — differences a re-reader of the RTF will otherwise file as bugs:
 Ranked, with the smallest honest next step for each. Nothing here is a reason to distrust what is
 marked ✅ above; everything here is a promise from the RTF that the running system does not keep.
 
-1. **Worktree tier end-to-end** (F7) — creation now works (F6, PR #103), but the tier has never been
-   driven live end to end: dirty-tree inheritance (`git diff HEAD` export + apply into the worktree),
-   teardown with the row, and `ResumeAll` pruning after a crash kill.
+1. **Worktree tier end-to-end** (F7) — closed 2026-12-19, and it took the closure to discover that
+   the note below it was false. Dirty inheritance now works (F7) and the whole involved tier has been
+   driven live with a real `pi`: the agent's `write` became a pending change with real hunks and
+   **nothing on disk**, and `changes/apply` with `hunks:[0]` put `breeze` in the file and left it as
+   `?? idea.txt` in the human's `git status`. Worktree teardown/prune was inspected rather than
+   assumed: the two worktrees left on the box belong to sessions still `idle`, which is what the
+   contract wants (a resumed session keeps its agent's tree), and `closed`/archived rows are the ones
+   `PruneWorktrees` drops.
 
-   *Environment note, 2026-12-18:* hosted agents on the audit box currently write no pi session file
-   at all — `pi --mode rpc` children create the project directory and nothing in it, so `/messages`
-   stays empty and the involved gate cannot be re-proved live. The **pre-existing packaged daemon**,
-   on a second port with its own DB, behaves identically, so this is a box condition and not a
-   regression. Any re-audit of the F-series starts here.
+   *Environment note corrected, 2026-12-19:* the note here previously said hosted agents on the audit
+   box write **no** pi session file, that `pi --mode rpc` children create the project directory and
+   nothing in it, and that a second packaged daemon behaved identically, making it a box condition.
+   That was wrong, and the control run was wrong with it. Real hosted children write
+   `~/.pi/agent/sessions/--<mangled cwd>--/<ts>_<session-id>.jsonl` exactly as expected and
+   `/api/sessions/{id}/messages` serves them — the sessions that read as empty all had a **scratch cwd
+   the harness had deleted**, so the daemon was waiting for a file under a directory that no longer
+   existed (its own log says so: `session file not found under …`). Two lessons, both cheap and both
+   paid for: judge transcripts from a **persistent** cwd, and a control run must share only the
+   *software* with the run under test — a control that shares a deleted fixture reproduces the fixture's
+   artifact and calls it a box.
 2. **The declarative-UI theme was folded and never shown** (M1–M4) — closed for components,
    dialogs and notifications (M2, M3, M7): they are rendered, answered, hydrated from the list
    routes, and asserted from the daemon's side rather than the DOM's. **Cron (M4) and `/goal` (M5)
