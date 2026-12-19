@@ -86,3 +86,13 @@ func TestPromptErrorDoesNotStickTheRowOnRunning(t *testing.T) {
 		t.Fatalf("a prompt that never reached pi left the session spinning on %q forever", s.Status)
 	}
 }
+
+// A prompt that is never accepted because the child was slow to wake is a lost
+// message, not a slow turn: the row goes back to idle and nothing retries it. The
+// number used to be a bare 30s inline. Pin the intent so nobody tightens it back
+// while chasing a hang.
+func TestPromptIsGivenMinutesToBeAccepted(t *testing.T) {
+	if PromptCommandTimeout < time.Minute {
+		t.Errorf("PromptCommandTimeout = %v, want at least a minute — a child that has to load a model before it reaches its read loop is not dead", PromptCommandTimeout)
+	}
+}

@@ -583,6 +583,16 @@ type ImageContent struct {
 // Slash-command text is passed through verbatim: pi itself runs extension
 // commands and expands prompt templates and skill commands (/skill:name).
 // images carries optional base64 image attachments (vision prompts).
+// PromptCommandTimeout is how long a prompt waits for pi to accept the command.
+// It used to be a bare 30s, which is not a lot for a child process that has to
+// wake up, load a model and reach its read loop: on a loaded machine a session
+// whose child had not gotten there in half a minute was told it had no turn at
+// all — the row went back to idle and the human's prompt was simply gone, with
+// "rpc command prompt timed out" as the only trace in the daemon's log. Give it
+// two minutes. The cost of being generous is that a wedged child holds the POST
+// open longer; the cost of being strict is that a legitimate turn never starts.
+const PromptCommandTimeout = 2 * time.Minute
+
 func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*Response, error) {
 	cmd := map[string]any{"type": "prompt", "message": text}
 	if deliverAs != "" {
@@ -606,7 +616,7 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 	// handler had just written, and nothing set it back — a permanent spinner.
 	// (integration.TestFastTurnDoesNotStickTheRowOnRunning drives that order.)
 	m.setStatus(id, "running")
-	resp, err := m.Command(id, cmd, 30*time.Second)
+	resp, err := m.Command(id, cmd, PromptCommandTimeout)
 	if err != nil {
 		// pi refuses prompts while compaction runs ("Cannot submit a prompt
 		// while compaction is in progress"). Remote clients should not have to
