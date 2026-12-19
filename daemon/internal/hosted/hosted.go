@@ -114,12 +114,18 @@ func NewUUID() string {
 }
 
 // Start launches a hosted pi session in cwd and returns its session id.
-func (m *Manager) Start(cwd, name, model, provider, prompt string) (string, error) {
+//
+// mode/strategy are the protocol-v2 §4 pair ("" = the defaults, auto + virtual).
+// They have to arrive here rather than be set afterwards with PUT
+// /api/sessions/{id}/mode: the worktree is chosen at launch, and the involved
+// gate is answered from the row — a session that only becomes involved after it
+// started has already let the agent write the real tree.
+func (m *Manager) Start(cwd, name, model, provider, prompt, mode, strategy string) (string, error) {
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return "", fmt.Errorf("cwd does not exist: %s", cwd)
 	}
 	id := NewUUID()
-	if err := m.launch(id, cwd, name, model, provider, prompt, false); err != nil {
+	if err := m.launch(id, cwd, name, model, provider, prompt, false, mode, strategy); err != nil {
 		return "", err
 	}
 	return id, nil
@@ -212,7 +218,9 @@ func (m *Manager) Resume(id string) error {
 		provider = *sess.Provider
 	}
 	// name is kept in the DB + pi's session file; re-spawn omits --name
-	return m.launch(id, sess.Cwd, "", model, provider, "", true)
+	// An existing row already carries the mode, so resume passes empty values and
+	// lets childCwd read them back.
+	return m.launch(id, sess.Cwd, "", model, provider, "", true, "", "")
 }
 
 // launch spawns `pi --mode rpc --session-id id` and wires it up. resume=true
@@ -318,14 +326,14 @@ func (m *Manager) childEnv(childToken string) []string {
 	return env
 }
 
-func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume bool) error {
+func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume bool, mode, strategy string) error {
 	if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
 		return fmt.Errorf("cwd does not exist: %s", cwd)
 	}
 	// protocol-v2 §4 involved+worktree: the child may run in an ephemeral git
 	// worktree while the session row keeps the real cwd (apply targets it).
 	// "Where pi lives" uses childCwd; "the user's project" stays cwd.
-	childCwd := m.childCwd(id, cwd)
+	childCwd := m.childCwd(id, cwd, mode, strategy)
 
 	args := []string{"--mode", "rpc", "--session-id", id}
 	if name != "" {
@@ -408,6 +416,15 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 	if err := m.db.UpsertSession(sess); err != nil {
 		cmd.Process.Kill()
 		return err
+	}
+	// The row is not a note about the session, it IS the review gate: the child
+	// asks the daemon for its mode, and the daemon answers from these columns. A
+	// session launched in a worktree but recorded "auto" would have its proposals
+	// written to disk unreviewed, so an unwritable row is a failed launch — not a
+	// logged warning.
+	if err := m.db.SetExecutionMode(id, mode, strategy); err != nil {
+		cmd.Process.Kill()
+		return fmt.Errorf("record execution mode for %s: %w", id, err)
 	}
 
 	p := &Proc{SessionID: id, cmd: cmd, stdin: stdin, stdout: stdout, pending: map[string]chan *Response{}, alive: true}

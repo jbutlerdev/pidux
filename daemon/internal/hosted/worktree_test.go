@@ -73,13 +73,13 @@ func TestChildCwdUsesWorktreeOnlyForInvolvedWorktree(t *testing.T) {
 		{"auto", "virtual"}, {"involved", "virtual"}, {"", ""},
 	} {
 		m := mgrWithSession(t, "s-auto", repo, tc.mode, tc.strategy)
-		if got := m.childCwd("s-auto", repo); got != repo {
+		if got := m.childCwd("s-auto", repo, "", ""); got != repo {
 			t.Fatalf("%+v: childCwd = %q, want the session cwd", tc, got)
 		}
 	}
 
 	m := mgrWithSession(t, "s-wt", repo, "involved", "worktree")
-	got := m.childCwd("s-wt", repo)
+	got := m.childCwd("s-wt", repo, "", "")
 	if want := WorktreePath("s-wt"); got != want {
 		t.Fatalf("childCwd = %q, want %q", got, want)
 	}
@@ -103,7 +103,7 @@ func TestChildCwdUsesWorktreeOnlyForInvolvedWorktree(t *testing.T) {
 		t.Errorf("worktree not registered:\n%s", out)
 	}
 	// idempotent: launching again (Resume) reuses it instead of failing
-	if again := m.childCwd("s-wt", repo); again != got {
+	if again := m.childCwd("s-wt", repo, "", ""); again != got {
 		t.Errorf("second launch: %q != %q", again, got)
 	}
 
@@ -122,7 +122,7 @@ func TestChildCwdFallsBackOutsideARepo(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	plain := t.TempDir()
 	m := mgrWithSession(t, "s-plain", plain, "involved", "worktree")
-	if got := m.childCwd("s-plain", plain); got != plain {
+	if got := m.childCwd("s-plain", plain, "", ""); got != plain {
 		t.Fatalf("want the real cwd, got %q", got)
 	}
 	if _, err := os.Stat(WorktreePath("s-plain")); !os.IsNotExist(err) {
@@ -136,7 +136,7 @@ func TestPruneWorktreesDropsGoneSessions(t *testing.T) {
 	repo := newRepo(t)
 
 	m := mgrWithSession(t, "keep", repo, "involved", "worktree")
-	if m.childCwd("keep", repo) != WorktreePath("keep") {
+	if m.childCwd("keep", repo, "", "") != WorktreePath("keep") {
 		t.Fatal("setup: worktree not created")
 	}
 	// A directory whose session no longer exists (deleted while the daemon

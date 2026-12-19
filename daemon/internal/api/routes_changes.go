@@ -66,16 +66,10 @@ func (s *Server) handleSessionMode(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "bad json")
 		return
 	}
-	switch req.ExecutionMode {
-	case "", "auto", "involved":
-	default:
-		writeErr(w, http.StatusBadRequest, `execution_mode must be "auto" or "involved"`)
-		return
-	}
-	switch req.InvolvedStrategy {
-	case "", "virtual", "worktree":
-	default:
-		writeErr(w, http.StatusBadRequest, `involved_strategy must be "virtual" or "worktree"`)
+	// Same validator as POST /api/sessions, so the two routes cannot disagree about
+	// what a legal mode is.
+	if err := validateExecution(req.ExecutionMode, req.InvolvedStrategy); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	sess, err := s.db.GetSession(id)
