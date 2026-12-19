@@ -326,7 +326,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	sess, _ := s.db.GetSession(id)
+	// The id the caller gets back is how it addresses the session in every later
+	// request, so an answer that carries no id is worse than an error: the child is
+	// running, the pane lists the row, and every call the client makes afterwards —
+	// prompt, messages, /ui — goes to "" and is told "not found", with nothing to
+	// indicate that the create response is where it went wrong. Say it here instead.
+	sess, err := s.db.GetSession(id)
+	if err != nil || sess == nil || sess.ID == "" {
+		s.hosted.Stop(id)
+		writeErr(w, http.StatusInternalServerError, fmt.Sprintf("session %s started but could not be read back: %v", id, err))
+		return
+	}
 	writeJSON(w, 201, sess)
 }
 

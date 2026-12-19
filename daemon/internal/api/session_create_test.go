@@ -236,3 +236,28 @@ func TestCreateSessionStillAcceptsAnOrdinaryDirectory(t *testing.T) {
 		t.Fatalf("status = %d (%v), want 201 — an unexported but ordinary working directory must still start a session", res.StatusCode, body)
 	}
 }
+
+// The id in the create response is how the caller addresses the session for the
+// rest of its life: prompt, /messages, /ui, DELETE. Answering 201 with whatever a
+// failed read returned (which is what `sess, _ := GetSession(id)` did) handed the
+// client a session with no id — the child ran, the pane listed the row, and every
+// request the client then made went to "" and was told "not found", with nothing
+// pointing at the response as the place it went wrong.
+func TestCreateSessionAnswersWithTheRowItNamesItBy(t *testing.T) {
+	f := newCreateFixture(t)
+	res, body := f.create(t, map[string]any{"cwd": t.TempDir()})
+	if res.StatusCode != 201 {
+		t.Fatalf("status = %d (%v), want 201", res.StatusCode, body)
+	}
+	id, _ := body["id"].(string)
+	if id == "" {
+		t.Fatalf("201 carried no id the caller could use: %v", body)
+	}
+	sess, err := f.db.GetSession(id)
+	if err != nil || sess == nil {
+		t.Fatalf("the id in the response does not address a row: %v (%v)", err, body)
+	}
+	if sess.ID != id {
+		t.Errorf("response id %q is not the row's id %q", id, sess.ID)
+	}
+}
