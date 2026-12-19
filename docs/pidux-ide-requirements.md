@@ -275,6 +275,7 @@ regression (smoke, §Findings 5).
 | L3 | Self-update installs **all** pi extensions by rename-over | 🧪 TEST | rename-over (not `WriteFile`, which would follow `install.sh` symlinks); update tests |
 | L4 | Wildcard binds collapse to loopback for child self-discovery | 🧪 TEST | `hosted/selfdiscovery_test.go` |
 | L5 | Release builds daemon (amd64+arm64) + signed APK | 📖 CODE | `release.yml`, manual `workflow_dispatch`; not exercised in this audit |
+| L6 | An installable IDE artifact beta testers can actually run | ✅ LIVE | `scripts/pidux-package-linux.sh` assembles Electron's own layout (`.build/electron` + `out-vscode/` + `extensions/` + `node_modules/`, copilot SDK excluded) into `pidux-ide-<ver>-linux-x64.tar.gz` (~900 MB); the fork's e2e job builds and publishes it to the floating `main` prerelease on push, so what people download is the tree that just passed. Verified by launching the extracted tarball under xvfb against the live daemon: 1 server row, 29 session rows. The two failure modes it found are documented in the script header — a launcher written over the Electron binary, and packaging `out/` (no bundled stylesheet → white window) |
 
 ---
 
@@ -289,10 +290,11 @@ counted as gaps here.
 | ID | Requirement | Status | Evidence |
 |---|---|---|---|
 | M1 | Extension-authored components reach the client and fold into the store (`component`, `component_remove`) | 🧪 TEST | `missionControl/reducer.ts` cases + `reducer.test.ts`; the frame shape is documented against `docs/COMPONENTS.md` in `protocol.ts` |
-| M2 | …and are rendered as first-class UI in the IDE, the way the Android app renders them | ❌ GAP | `missionControlView.ts` renders no component of any kind. The store holds them and nothing reads them — a component authored by an extension is invisible on desktop today |
-| M3 | `session_ui` notify reaches the human as an IDE notification; `ui_resolved` clears the dialog | 🧪 TEST + ❌ GAP | the reducer builds a bounded, newest-first `SessionNotification` list and `ui_resolved` drops the dialog — both unit-tested (`reducer.test.ts:205-226`) — and **no view ever reads that list**. The extension's own `INotificationService` calls in `pidux.contribution.ts` are command feedback ("select a session first"), not this path |
+| M2 | …and are rendered as first-class UI in the IDE, the way the Android app renders them | 🟡 PARTIAL | Mission Control renders every component the store holds: `renderMissionStrip` emits a row per component and `uiSurface.flattenComponent` walks the tree (headings, lists with `[x]`/`[ ]`, progress `n/max`, buttons) into indented lines under the session that published it; component buttons POST back through the same `/ui` route. **Flattened, not laid out** — no tables, no tabs-as-widgets, no per-type styling — because the pane is a list, and a second layout engine inside it would be a second toolkit to keep in step with the app. `test/pidux/unit/uiSurface.test.ts` + `missionControlStrip.test.ts` |
+| M3 | `session_ui` notify reaches the human as an IDE notification; `ui_resolved` clears the dialog | ✅ LIVE | notifications are rows under their session, `important` drawn in the warn tone and the list ordered newest-first (`uiSurface.pendingNotifications`). The e2e proves the clear: after a click the dialog row must go, which only happens when the daemon broadcasts `ui_resolved` |
 | M4 | Scheduled check-ins (cron) are visible from the IDE | ❌ GAP | the reducer folds `cron_changed`, and the daemon serves cron REST + `/cron`, but the IDE has no cron surface and never fetches the route |
 | M5 | Durable `/goal` state visible from the IDE | ❌ GAP | grepping `goal` across the workbench contribution and the hub extension returns nothing: not parsed, not stored, not rendered — unlike M1/M3/M4 this one has no protocol awareness at all |
+| M7 | A blocked agent can be answered from the IDE — select, confirm and free text — and resumes | ✅ LIVE | blocked questions are lifted to the top of Mission Control, oldest wait first, with option buttons / Yes·No / a text field (Enter sends) and always a Cancel, because an agent waiting forever must be defeatable. e2e: a hosted agent blocks on `extension_ui_request`, the click answers `POST /api/sessions/{id}/ui`, and the assertion reads the **daemon's** transcript for `answer=blue` — text that exists only if the value reached the child's stdin. A refused answer is reported rather than swallowed. 6 strip + 6 uiSurface unit tests |
 | M6 | File editing goes through the per-session route (`GET/POST /api/sessions/{id}/file`) | ⚠️ DEV | deliberate split: that route is the app's simple editor. The IDE edits through `/api/fs/*`, where the sha CAS is the point (C4, C5, C27) — a desktop editor without a conflict check would lose work |
 | M7 | Android roadmap items: APK size, system-one routing behind a flag, session-list scroll retention | — out of scope | BACKLOG items 6/7/8 are Kotlin; the subject of this document is the desktop client |
 
@@ -419,8 +421,8 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
    `shortcut:`), so a hub socket behind Access needs the browser path handled differently.
 10. **FIM 250 ms budget** (I8/K17) — unmeasured. A measured assertion needs a stub with a controllable
    first-token delay.
-11. **Packaged `gulp vscode` build** — CI compiles client + extension; nobody has installed a
-    bundle.
+11. **Updater** — the tarball exists (L6) and has been launched against a live daemon, but there
+    is no in-app update: a new build is a new download.
 12. **`/api/sessions` LIMIT 500** — on a busy box, history can push a live session out of the list
     the panels hydrate.
 13. **`@microsoft/copilot-sdk` dependency** remains in `package.json` (inert: its only importer is
