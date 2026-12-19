@@ -19,10 +19,24 @@ Conventions inherited from v1 (do not invent new ones):
 | Errors | `{"error":"message"}` + a real HTTP status | `writeErr()` |
 | Success | body is the resource itself, no envelope | `writeJSON()` |
 | WS server→client frame | `{"type":..., "session_id":..., "data":{...}}` | `hub.Event` |
+| WS delivery | never dropped for a slow subscriber: that client is **disconnected**, and reconnects to rebuild from REST | `hub.broadcast` |
 | Path args | relative to a root, `/` separators, no `..`, no dotfiles, no symlinks/hardlinks out, ≤1 MiB, text only | `api/resolveEditPath()` |
 | Conflict | SHA-256 of the base buffer must be presented, else `409` + current hash | `api/files.go` |
 | Time | RFC3339Nano UTC strings | `db.now()` |
 | IDs | `NewUUID()`-style lowercase hex | `hosted.NewUUID` |
+
+**Hub delivery (lead amendment, slow-client eviction).** There is no server-side
+backlog and no per-client replay: a client that reconnects is expected to rebuild
+from REST (`GET /api/sessions`, `/api/changes`, `/api/sessions/{id}/messages`),
+which is why every one of those routes must return enough to redraw the pane. What
+changed is what happens *before* the disconnect. `hub.broadcast` used to answer a
+full send queue by skipping that client (`select`/`default`) and carrying on — fine
+for presence cursors, indefensible for the frames a human waits on: a dropped
+`session_ui` leaves an agent blocked on a question no window can show, and the
+window cannot tell, because from its side nothing happened. A client that cannot be
+written to is now closed, so its read loop ends and its reconnect ladder fires. The
+cost is one reconnect and a handful of GETs; the alternative was a session that
+looks hung and a bug nobody can reproduce.
 
 A *root* is a server-side absolute directory. Two kinds are legal:
 

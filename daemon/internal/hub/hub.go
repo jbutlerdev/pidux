@@ -167,24 +167,42 @@ func (h *Hub) Broadcast(ev Event) {
 	if err != nil {
 		return
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for cl := range h.clients {
-		select {
-		case cl.send <- b:
-		default: // slow client, drop
-		}
-	}
+	h.broadcast(b)
 }
 
 // BroadcastRaw sends a pre-marshalled JSON object to all clients.
 func (h *Hub) BroadcastRaw(b []byte) {
+	h.broadcast(b)
+}
+
+// broadcast is the hub's only delivery policy, and it has one rule: a frame is
+// never dropped on the floor.
+//
+// The queue-full case used to be `default:` — skip this client, carry on — which is
+// a reasonable policy for presence cursors and an indefensible one for everything
+// else. A dropped `session_ui` leaves an agent blocked on a question no window can
+// show, and the window cannot tell: from its side nothing happened. A dropped
+// transcript row leaves a pane that disagrees with the daemon for the rest of its
+// life. Both were observed as a test flake under load, which is the same bug with a
+// nicer name.
+//
+// So a client that cannot be written to is disconnected rather than ignored. Its
+// side reconnects and re-hydrates from the daemon's records, which are the only
+// complete picture in the system: one brief reconnect costs a few requests, one
+// dropped frame costs a session that looks hung and a bug nobody can reproduce.
+func (h *Hub) broadcast(b []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for cl := range h.clients {
 		select {
 		case cl.send <- append([]byte(nil), b...):
 		default:
+			// Closing the connection also ends the hub's read pump for this client,
+			// so the other side sees a socket that died — which is the one signal its
+			// reconnect ladder is waiting for.
+			delete(h.clients, cl)
+			_ = cl.conn.Close()
+			log.Printf("hub: disconnected slow client %s; it will reconnect and re-hydrate", cl.ID)
 		}
 	}
 }
