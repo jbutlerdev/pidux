@@ -579,9 +579,14 @@ func Find(root, query string, max int) ([]string, error) {
 			continue
 		}
 		paths = append(paths, filepath.ToSlash(l))
-		if len(paths) >= max {
-			break
-		}
+	}
+	// rg's walker is parallel, so its order is whichever files came off the disk
+	// first. Sorting BEFORE the cap is what makes the truncation a prefix rather
+	// than a lottery: without it, a file that exists is simply missing from Quick
+	// Open on a big tree, differently every time and with nothing said about it.
+	sort.Strings(paths)
+	if len(paths) > max {
+		paths = paths[:max]
 	}
 	return paths, nil
 }
