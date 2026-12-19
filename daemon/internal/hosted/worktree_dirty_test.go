@@ -155,3 +155,73 @@ func TestWorktreeCapSkipsTheCarryRatherThanHalfDoingIt(t *testing.T) {
 		t.Error("skipping the carry must still leave the agent a tree at HEAD, not a broken one")
 	}
 }
+
+// `git apply` can create a symlink (mode 120000), and the copy step runs after
+// it. Without a containment check, an untracked `pkg/deep/x.ts` would be written
+// through a `pkg -> /somewhere/else` symlink and land outside the worktree — the
+// daemon writing as the human, into a directory nobody meant to hand it.
+func TestCarryStaysInsideTheWorktree(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := newRepo(t)
+	if err := os.MkdirAll(filepath.Join(repo, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg", "x.ts"), []byte("export const a = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+
+	m := mgrWithSession(t, "sess-sym", repo, "involved", "worktree")
+	path := m.childCwd("sess-sym", repo, "involved", "worktree")
+	if path == repo {
+		t.Fatal("no worktree was created")
+	}
+	// The planted symlink stands in for one a patch could have just created.
+	if err := os.RemoveAll(filepath.Join(path, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(path, "pkg")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := carryDirtyWork(repo, path); err != nil {
+		t.Fatalf("the carry should skip what it cannot do safely, not fail the launch: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "x.ts")); err == nil {
+		t.Error("the copy followed a symlink out of the worktree and wrote as the human somewhere else")
+	}
+}
+
+// The log line is the only thing a human sees about what the agent could not
+// see, so the count has to be the number of files and not the number of patch
+// invocations — "1 patched" for five files is how a warning stops being read.
+func TestCarryNoteCountsFilesNotPatchInvocations(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repo := newRepo(t)
+	for _, n := range []string{"d.txt", "e.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, n), []byte("committed "+n+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitOrSkip(t, repo, "add", n)
+	}
+	gitOrSkip(t, repo, "commit", "-q", "-m", "three files")
+	m := mgrWithSession(t, "sess-note", repo, "involved", "worktree")
+	path := m.childCwd("sess-note", repo, "involved", "worktree")
+	// Dirtied after the worktree exists: the carry runs once per worktree (a
+	// resume returns early rather than re-exporting over the agent's own edits),
+	// so a second call on the same state is not a thing the code ever does.
+	for _, n := range []string{"a.txt", "d.txt", "e.txt"} {
+		if err := os.WriteFile(filepath.Join(repo, n), []byte("dirty "+n+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	note, err := carryDirtyWork(repo, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(note, "3 tracked") {
+		t.Errorf("the note under-reports what travelled, so a human cannot tell what the agent was shown: %q", note)
+	}
+}
