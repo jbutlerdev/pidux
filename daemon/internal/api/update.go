@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -533,4 +534,179 @@ func installExtensions(su *stagedUpdate, home string) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// ─── the IDE's own update check ────────────────────────────────────────────
+//
+// The IDE is an 800 MB app a beta tester installs by hand, so "update" here
+// means *tell them there is one and hand them the link* — there is no in-place
+// upgrade of the app you are running. The check runs here rather than in the
+// client for two reasons: the daemon already talks to GitHub for its own
+// self-update (so this adds no new destination to a user's network profile), and
+// one cached answer serves every window on the daemon instead of one call each.
+//
+// The build identity is a tiny build-info.json asset the publish step uploads
+// next to the tarball. Version strings alone are useless here — the fork's
+// product version only moves when vscode's does — so a compare on that would
+// tell everyone they are up to date forever.
+
+func updateIDERepo() string {
+	if r := os.Getenv("PIDUX_IDE_REPO"); r != "" {
+		return r
+	}
+	return "jbutlerdev/pidux-ide"
+}
+
+// updateBase is the GitHub API origin. It is overrideable because the e2e suite
+// must be able to answer "is there a newer build?" deterministically, and a
+// test that depends on GitHub's rate limits is a test that fails on Tuesdays.
+func updateBase() string {
+	if b := strings.TrimRight(os.Getenv("PIDUX_UPDATE_BASE"), "/"); b != "" {
+		return b
+	}
+	return "https://api.github.com"
+}
+
+type ideBuild struct {
+	Version    string `json:"version,omitempty"`
+	Commit     string `json:"commit,omitempty"`
+	Platform   string `json:"platform,omitempty"`
+	Published  string `json:"publishedAt,omitempty"`
+	URL        string `json:"url,omitempty"`
+	ReleaseURL string `json:"releaseUrl,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	fetched    time.Time
+}
+
+var (
+	ideMu     sync.Mutex
+	ideCache  *ideBuild
+	ideTTL    = 10 * time.Minute
+	ideClient = &http.Client{Timeout: 20 * time.Second}
+)
+
+// githubGET is the shared shape for the two API calls this needs. A separate
+// client with a real timeout: the self-update download uses ghClient()'s
+// five-minute patience, and a *check* that hangs for five minutes would leave a
+// user wondering whether the app is broken.
+func githubGET(url string) ([]byte, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "piduxd")
+	resp, err := ideClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("github said %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
+// downloadAllowed guards the link we hand to the user's browser. The release
+// document arrives from a third party, so only GitHub's own hosts are trusted —
+// plus the configured API origin, which is how the lab and the test suite get a
+// local stub through the same code path production runs.
+func downloadAllowed(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" {
+		if b, err2 := url.Parse(updateBase()); err2 == nil && b.Host != "" {
+			return u != nil && u.Host == b.Host
+		}
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, suffix := range []string{"github.com", "githubusercontent.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func fetchIDEBuild(force bool, platform string) (*ideBuild, error) {
+	if platform == "" {
+		platform = "linux-" + map[bool]string{true: "x64", false: "arm64"}[runtime.GOARCH == "amd64"]
+	}
+	ideMu.Lock()
+	defer ideMu.Unlock()
+	if ideCache != nil && !force && time.Since(ideCache.fetched) < ideTTL {
+		cp := *ideCache
+		return &cp, nil
+	}
+	body, err := githubGET(updateBase() + "/repos/" + updateIDERepo() + "/releases/tags/main")
+	if err != nil {
+		return nil, err
+	}
+	var rel struct {
+		TagName string `json:"tag_name"`
+		Name    string `json:"name"`
+		HTMLURL string `json:"html_url"`
+		Assets  []struct {
+			Name string `json:"name"`
+			URL  string `json:"browser_download_url"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(body, &rel); err != nil {
+		return nil, fmt.Errorf("the release document was not json: %w", err)
+	}
+	out := &ideBuild{Platform: platform, ReleaseURL: rel.HTMLURL, fetched: time.Now()}
+	var infoURL, tarURL string
+	for _, a := range rel.Assets {
+		switch {
+		case a.Name == "build-info.json":
+			infoURL = a.URL
+		case strings.HasPrefix(a.Name, "pidux-ide-") && strings.HasSuffix(a.Name, "-"+platform+".tar.gz"):
+			tarURL = a.URL
+		}
+	}
+	if infoURL == "" {
+		// No identity to compare. Say what is missing rather than reporting a
+		// version match that would be an accident of the asset naming.
+		out.Reason = "the rolling release carries no build-info.json asset, so there is no build to compare against — publish one from the Release workflow"
+		ideCache = out
+		cp := *out
+		return &cp, nil
+	}
+	raw, err := githubGET(infoURL)
+	if err != nil {
+		return nil, fmt.Errorf("build-info.json could not be fetched: %w", err)
+	}
+	var info struct {
+		Commit      string `json:"commit"`
+		Version     string `json:"version"`
+		Platform    string `json:"platform"`
+		PublishedAt string `json:"publishedAt"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return nil, fmt.Errorf("build-info.json was not json: %w", err)
+	}
+	out.Commit, out.Version, out.Published = info.Commit, info.Version, info.PublishedAt
+	if info.Platform != "" {
+		out.Platform = info.Platform
+	}
+	if tarURL == "" {
+		out.Reason = "no " + platform + " build is published for this release"
+	} else if !downloadAllowed(tarURL) {
+		out.Reason = "refusing a download URL that is not https on github: " + tarURL
+	} else {
+		out.URL = tarURL
+	}
+	ideCache = out
+	cp := *out
+	return &cp, nil
+}
+
+func (s *Server) handleUpdateIDE(w http.ResponseWriter, r *http.Request) {
+	b, err := fetchIDEBuild(r.URL.Query().Get("refresh") == "1", r.URL.Query().Get("platform"))
+	if err != nil {
+		// 200, not 500: "could not reach GitHub" is news the user is owed, and a
+		// client that sees a server error cannot tell it from "no update exists".
+		writeJSON(w, 200, map[string]any{"checkError": err.Error()})
+		return
+	}
+	writeJSON(w, 200, b)
 }

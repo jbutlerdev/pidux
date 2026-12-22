@@ -69,7 +69,7 @@ func ChildGuard(next http.Handler, master string, scope func(token string) (stri
 			})
 			return
 		}
-		r.Header.Set("Authorization", "Bearer " + master)
+		r.Header.Set("Authorization", "Bearer "+master)
 		next.ServeHTTP(w, r)
 	})
 }
