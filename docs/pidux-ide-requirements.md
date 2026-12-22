@@ -276,6 +276,7 @@ regression (smoke, §Findings 5).
 | L4 | Wildcard binds collapse to loopback for child self-discovery | 🧪 TEST | `hosted/selfdiscovery_test.go` |
 | L5 | Release builds daemon (amd64+arm64) + signed APK | 📖 CODE | `release.yml`, manual `workflow_dispatch`; not exercised in this audit |
 | L6 | An installable IDE artifact beta testers can actually run | ✅ LIVE | `scripts/pidux-package-linux.sh` assembles Electron's own layout (`.build/electron` + `out-vscode/` + `extensions/` + `node_modules/`, copilot SDK excluded) into `pidux-ide-<ver>-linux-x64.tar.gz` (~900 MB); the fork's e2e job builds and publishes it to the floating `main` prerelease on push, so what people download is the tree that just passed. Verified by launching the extracted tarball under xvfb against the live daemon: 1 server row, 29 session rows. The two failure modes it found are documented in the script header — a launcher written over the Electron binary, and packaging `out/` (no bundled stylesheet → white window) |
+| L7 | The IDE says out loud when a newer build is published | ✅ LIVE | the **daemon** reads the release's own `build-info.json` asset (`GET /api/update/ide`, pidux#114) so no desktop ever phones GitHub and one cached answer serves every window; `updateNotice.ts` decides and `pidux.checkForUpdates` says it. Verified against the real rolling release — the daemon with no override answered version, 40-char commit, publishedAt, tarball URL and release page — and the e2e asserts the sentence, the version, the short sha, the Download button, and that the daemon route was actually hit. The honest limit: the decision is *the commits differ*, not *theirs is newer* (the local identity is version+commit with no date), so a locally built client ahead of the rolling release is offered it too; the label carries the published date, so a stale offer reads as stale, and dismissal is per commit |
 
 ---
 
@@ -463,8 +464,9 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
    `shortcut:`), so a hub socket behind Access needs the browser path handled differently.
 10. **FIM 250 ms budget** (I8/K17) — unmeasured. A measured assertion needs a stub with a controllable
    first-token delay.
-11. **Updater** — the tarball exists (L6) and has been launched against a live daemon, but there
-    is no in-app update: a new build is a new download.
+11. **Updater** — the tarball exists (L6) and has been launched against a live daemon, and the
+    client now *says* when a newer build is published (L7), but it cannot install one: a new build
+    is still a download and a relaunch.
 12. **`/api/sessions` LIMIT 500** — on a busy box, history can push a live session out of the list
     the panels hydrate.
 13. **`@microsoft/copilot-sdk` dependency** remains in `package.json` (inert: its only importer is
