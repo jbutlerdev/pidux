@@ -452,6 +452,27 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
 14. **Per-session scoped child token** — `ChildGuard` accepts a prefix+map today; a real minted
     scope is still open.
 
+15. **Two daemons in one window** — closed, and the most expensive near-miss in this document.
+    The claim was that two `pidux://` roots in one workbench collide — language servers, settings
+    and URIs fighting over a single extension host — and the proposed answer was a two-tier Electron
+    shell owning a `WebContentsView` per workspace. The claim was testable, so it was tested rather
+    than argued: one window, two real daemons, both roots named `repo`, both owning a `shared.txt`,
+    asserting that Quick Open offers the basename twice, that each root serves its own bytes, and
+    that Find in Files aggregates the same phrase from **both** daemons. It failed — and then a
+    **control** (two folders on *one* daemon) passed, which localized it to multi-*server*, not
+    multi-*root*. The cause was ours and four lines wide: vscode lowercases the authority of every
+    URI it parses, so a server configured as `hostA` was looked up as `hosta`, found nothing, and
+    answered with an empty tree and "nothing here" while its setting read perfectly. Every e2e had
+    used lower-case ids, so no test could see it. The fix folds the id at the read, in both layers
+    that key the fleet by id, and refuses an id that cannot be an authority at all (a space, a
+    slash) with a stated reason instead of a silent empty folder.
+    **What this buys and costs**: the isolation the shell was asked to provide already existed at
+    the layer where the collisions were predicted; `WebContentsView` would have bought one OS window,
+    tiling and warm tab-switching, at the price of owning Electron main and rewriting the 27-test e2e
+    harness — and it would **not** have found this bug, because a per-workspace view still resolves
+    its own server id. If single-window tiling is ever wanted, that is the honest reason to ask for
+    it, not isolation.
+
 ## Re-verifying
 
 ```sh
