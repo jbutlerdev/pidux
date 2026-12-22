@@ -142,6 +142,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.Handle("GET /api/update/status", s.auth(s.handleUpdateStatus))
 	mux.Handle("POST /api/update/apply", s.auth(s.handleUpdateApply))
+	mux.Handle("GET /api/update/ide", s.auth(s.handleUpdateIDE))
 
 	mux.Handle("GET /api/sessions", s.auth(s.handleListSessions))
 	mux.Handle("POST /api/sessions", s.auth(s.handleCreateSession))
