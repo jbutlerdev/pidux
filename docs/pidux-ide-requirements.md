@@ -255,7 +255,7 @@ regression (smoke, §Findings 5).
 | K9 | Mock WS disconnects + backoff verification | 🧪 TEST | `hubManager.test.ts` (backoff resets on first **frame**, one armed timer per server) |
 | K10 | `pidux://` URI parsing tests | 🧪 TEST | `remoteFsProvider.test.ts`, `types.test.ts` (three encoders must agree) |
 | K11 | Bidirectional LSP URI rewrite tests | 🧪 TEST | `remoteLspBridge.test.ts` |
-| K12 | Playwright + headless Code - OSS | ✅ LIVE | **30 tests, 0 skipped**, ~7 min on the real box (`test/e2e/pidux.spec.ts`). Two known **load** flakes, both recorded rather than papered over: *connects a daemon from the palette* and *an agent blocked on a question* each time out at their 60 s budget when they run late in a full suite, and pass alone in 12.7 s and 9.1 s. The first's diagnostic says the pane held `[]` after a good config write — which is a missed refresh under load, not a slow assertion, and is the one worth chasing when a run reproduces it |
+| K12 | Playwright + headless Code - OSS | ✅ LIVE | **32 tests, 0 skipped**, ~7 min on the real box (`test/e2e/pidux.spec.ts`). Two known **load** flakes, both recorded rather than papered over: *connects a daemon from the palette* and *an agent blocked on a question* each time out at their 60 s budget when they run late in a full suite, and pass alone in 12.7 s and 9.1 s. The first's diagnostic says the pane held `[]` after a good config write — which is a missed refresh under load, not a slow assertion, and is the one worth chasing when a run reproduces it |
 | K13 | Two independent daemons, multi-root across both | ✅ LIVE | e2e starts two real `piduxd` instances and mounts both in **one window** (`two daemons share one window without sharing anything else`): both roots are directories named `repo` and both own a `shared.txt`, so a first-match-wins provider would collapse them — and the test asserts Quick Open offers the basename **twice**, that each root serves **its own bytes** (`written on A` / `written on B`), that Find in Files aggregates the same phrase from **both** daemons rather than picking one, and that the rail lists both fleets. A **control** (two folders on *one* daemon) runs alongside it, because a control that shares the failure would only reproduce the fixture. Finding the real defect needed both: two `pidux://` roots did fail — not from any extension-host collision, but because **vscode lowercases URI authorities** and a mixed-case `pidux.servers` id was being looked up under a name it did not have (§Findings 15) |
 | K14 | Cross-host search in e2e | ✅ LIVE | `extensions/pidux-hub/src/remoteSearch.ts` registers vscode's `TextSearchProvider` **and** `FileSearchProvider` on the `pidux://` scheme, answering from `POST /api/fs/search` (bounded `rg`, 20s — an expired search is an error, never a truncated list) and `/api/fs/find`. Two details the tests pin that a first pass gets wrong: Quick Open's pre-filter must be a **case-folded in-order glob** (`myctrl` → `**/*[mM]*[yY]*[cC]*[tT]*[rR]*[lL]*`, because rg's `--glob` is case-sensitive and Quick Open is not), and `options.excludes` arrive **folder-relative** while the daemon answers root-relative — compared without converting, a folder `sub` plus an exclude `sub/**` matches every hit and the pane renders a clean, believable "no results". e2e: *Find in Files searches the daemon, and the hit opens with the daemon's bytes* (the match position is read off the status bar — `Ln 3, Col 19, 14 selected` — so the selection is proven, not assumed) and *Quick Open finds a file typed out of order, and opens the daemon's copy* |
 | K15 | Remote LSP operations in e2e/smoke | ✅ LIVE | smoke checks (spawn, hover, definition) |
@@ -310,6 +310,26 @@ buttons act on the daemon. Those two rows were not gaps in the client at all —
 the *harness*: the daemon has published both cards for months, the reducer folded components, the
 hydrate read the list route, and no test had ever looked. That is the difference between
 "surface-empty" and "unproven", and from the sofa it is the same room.
+
+## N. The desktop surface the mockup promised
+
+The mockup showed a shell, not a vanilla Code - OSS with an extra activity-bar icon. Each of
+these is a pane/strip the user reads without opening a terminal, and each is asserted against a
+real daemon with the verdict read back over HTTP rather than off the screen.
+
+| ID | Requirement | Status | Evidence |
+|---|---|---|---|
+| N1 | Fleet rail: subagents as rows under their session, one approval queue across daemons | ✅ LIVE | pidux-ide #22; `missionControlStrip.test.ts` + e2e drives two sessions' proposals through a real daemon |
+| N2 | Status-bar cluster: fleet count, per-daemon link/latency/error, aimed session's execution mode, collaborator count | ✅ LIVE | pidux-ide #24; `statusCluster.ts` (pure) + e2e, mutation-checked (a flipped verdict fails, an aim that does not follow the click fails) |
+| N3 | Workspace tab strip: one tab per `<server id, remote cwd>`, link dot + pending-review badge, in-window focus | ✅ LIVE | pidux-ide #25; `workspaceTabs.ts` (pure: same-named folders on two daemons get the daemon appended for **every** tab sharing the name, an error beats a link claiming to be open, nothing is highlighted when nobody aimed) + e2e clicking a tab and counting the sessions left behind |
+| N4 | Per-hunk Accept / Reject / Request changes where the hunk is read | ✅ LIVE | pidux-ide #25; the diff editor's own hunk gutter (`MenuId.DiffEditorHunkToolbar`), the changes pane's commands with the pane's own `{serverId, sessionId, changeId, hunkIds}` bag. Reject says **"Reject change"** because the daemon's reject takes a change id and nothing else. Two honest limits: the third button sits under the gutter's *More Actions…* (a 34px strip caps what it shows inline), and the buttons appear wherever the modified side is not writable — this fork has no regex context-key operator, so the `pidux-proposal:` scheme cannot be matched in a `when` clause; on a foreign read-only diff they translate to nothing and decline |
+| N5 | Read-only agent transcript from `GET …/messages`, in a bottom pane | ✅ LIVE | pidux-ide #25; `transcriptLines.ts` (cap-and-say-so, tool folding, and the three different reasons the pane can honestly be empty) + e2e that prompts while no window exists and asserts the pane draws turns that predate the window. It says *why* it is empty; `messageCount > 0` with no rows is reported as a pidux bug, not an idle agent |
+
+The lesson these five share is about *where* a claim is tested. The transcript's HTTP layer
+(`buildMessagesRequest`, `messageRowsToEntries`) had been in the tree with **no caller** for
+weeks — the reducer was right, the request was right, and the pane was blank, because the only
+thing that ever filled it was a live hub frame. "The code exists" and "the user can see it" are
+different requirements, and only the second one is testable from the outside.
 
 ## Findings
 
@@ -386,7 +406,7 @@ Not defects — differences a re-reader of the RTF will otherwise file as bugs:
 | presence TTL 30 s, `kind:"subagent"` | 60 s, `kind:"agent"` |
 | `proposed_changes.status` `superseded`; critique on `reject{reason}` | `steered`; critique on `POST …/changes/steer` (reject decides, steer does not — an explicit operator rule) |
 | hunk id `"hunk-1"`, `patch` string | numeric `id`, `lines[]` with `+`/`-`/space |
-| Streaming transcript drawer in the sessions pane | removed: the pane is a list, Chat is the only way to talk |
+| Streaming transcript drawer in the sessions pane | removed as an *interactive* drawer: the pane is a list, Chat is the only way to talk. The record itself is back as its own read-only bottom pane (N5) — it has no input, so nothing was reversed |
 | FIM prompt `<PRE> … <SUF> … <MID>` | `<fim_prefix>/<fim_suffix>/<fim_middle>`, endpoint configured separately (`pidux.fim.endpoint`) |
 | `src/vs` changes confined to `contrib/pidux/` | also `chat/`, `sessions/`, `api/common/` — every one behind a named `PIDUX_*` constant, guarded in CI |
 | `<spec is silent>` | added: `@pidux` chat participant + no-token model provider, Copilot strip + residue gate, child trust boundary (`childguard.go`), subagent guard, empty-state causality, hydration with backoff, hunk-level review UI, Monaco diff `View` |
