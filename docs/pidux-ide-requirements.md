@@ -257,7 +257,7 @@ regression (smoke, §Findings 5).
 | K11 | Bidirectional LSP URI rewrite tests | 🧪 TEST | `remoteLspBridge.test.ts` |
 | K12 | Playwright + headless Code - OSS | ✅ LIVE | **19 passed / 0 skipped** in ~3 min on the real box (`test/e2e/pidux.spec.ts`) |
 | K13 | Two independent daemons, multi-root across both | 🧪 TEST | e2e starts ≥2 `piduxd` instances and mounts both |
-| K14 | Cross-host search in e2e | ❌ GAP | no `remoteSearchProvider`; `rg` runs per daemon but nothing aggregates `vscode.findInFiles` across servers |
+| K14 | Cross-host search in e2e | ✅ LIVE | `extensions/pidux-hub/src/remoteSearch.ts` registers vscode's `TextSearchProvider` **and** `FileSearchProvider` on the `pidux://` scheme, answering from `POST /api/fs/search` (bounded `rg`, 20s — an expired search is an error, never a truncated list) and `/api/fs/find`. Two details the tests pin that a first pass gets wrong: Quick Open's pre-filter must be a **case-folded in-order glob** (`myctrl` → `**/*[mM]*[yY]*[cC]*[tT]*[rR]*[lL]*`, because rg's `--glob` is case-sensitive and Quick Open is not), and `options.excludes` arrive **folder-relative** while the daemon answers root-relative — compared without converting, a folder `sub` plus an exclude `sub/**` matches every hit and the pane renders a clean, believable "no results". e2e: *Find in Files searches the daemon, and the hit opens with the daemon's bytes* (the match position is read off the status bar — `Ln 3, Col 19, 14 selected` — so the selection is proven, not assumed) and *Quick Open finds a file typed out of order, and opens the daemon's copy* |
 | K15 | Remote LSP operations in e2e/smoke | ✅ LIVE | smoke checks (spawn, hover, definition) |
 | K16 | Dual-cursor presence test | ✅ LIVE | UI H1/H4 (injected peer surfaces in the pane) |
 | K17 | FIM round-trip latency < 250 ms | 📏 UNMEASURED | see I8 |
@@ -292,8 +292,8 @@ counted as gaps here.
 | M1 | Extension-authored components reach the client and fold into the store (`component`, `component_remove`) | 🧪 TEST | `missionControl/reducer.ts` cases + `reducer.test.ts`; the frame shape is documented against `docs/COMPONENTS.md` in `protocol.ts` |
 | M2 | …and are rendered as first-class UI in the IDE, the way the Android app renders them | ✅ LIVE | Mission Control renders every component the store holds: a row per component, `uiSurface.flattenComponent` walking the tree (headings, lists with `[x]`/`[ ]`, progress `n/max`, buttons) into indented lines under the session that published it, and a text node keeps the agent's own `style` (`title`/`muted`), which is the field the Android renderer reads. A button press goes to `POST /api/sessions/{id}/component_action` carrying the **verb the agent gave the button** — until this row flipped it went to the `/ui` *dialog* route with a component id in it, so the press was visible and the agent heard nothing; that is what this row's earlier "POST back through the same `/ui` route" was describing. Cards are re-fetched from `GET …/components` on hydrate, because the hub keeps no backlog and a window opened after a publish had no other way to learn of one, and that list is authoritative about **absences** as well as presences. **Flattened, not laid out** — no tables, no tabs-as-widgets, no per-type styling — because the pane is a list, and a second layout engine inside it would be a second toolkit to keep in step with the app. `test/pidux/unit/uiSurface.test.ts` + `missionControlStrip.test.ts`; e2e: a card published **before** the window opens is drawn (so no socket frame could have delivered it), its button empties the daemon's component listing — checked over HTTP, since dismissing is the one thing only the component route does — and a second card still renders afterwards, so "it disappeared" cannot pass on a pane that stopped drawing |
 | M3 | `session_ui` notify reaches the human as an IDE notification; `ui_resolved` clears the dialog | ✅ LIVE | notifications are rows under their session, `important` drawn in the warn tone and the list ordered newest-first (`uiSurface.pendingNotifications`). The e2e proves the clear: after a click the dialog row must go, which only happens when the daemon broadcasts `ui_resolved` |
-| M4 | Scheduled check-ins (cron) are visible from the IDE | ❌ GAP | the reducer folds `cron_changed`, and the daemon serves cron REST + `/cron`, but the IDE has no cron surface and never fetches the route |
-| M5 | Durable `/goal` state visible from the IDE | ❌ GAP | grepping `goal` across the workbench contribution and the hub extension returns nothing: not parsed, not stored, not rendered — unlike M1/M3/M4 this one has no protocol awareness at all |
+| M4 | Scheduled check-ins (cron) are visible from the IDE | ✅ LIVE | there is no cron widget in the client and none is wanted: the daemon renders the schedule as **its own component card** (`pidux:cron`, `publishCronComponent`) — a card per job with a status chip, the spec, `next in 19m`, and `run` / `off` / `rm` buttons — and `handleComponents` **republishes it from the database on every read**, so the card survives a daemon restart even though the component store is memory. The desktop's component hydrate therefore already draws it, and the card's buttons carry `action` + `value` (the job id) to `POST …/component_action`, which the daemon's cron handler acts on. e2e: seed a job through `POST …/cron`, the card renders the job name and its spec, pressing `rm` **deletes the job** (asserted over HTTP against `GET …/cron`, not against the DOM) and the card itself goes away with the last job — a pane that kept advertising a schedule that no longer exists is a pane nobody trusts. Mutation-checked: a card selector that cannot match, and a jobs-count flipped to the wrong number, each fail the test |
+| M5 | Durable `/goal` state visible from the IDE | ✅ LIVE | the row previously read "not parsed, not stored, not rendered", and the grep that produced that was looking for the word `goal` in the client — which is still absent, and still beside the point: goals arrive as the daemon-owned `pidux:goal` card (a `progress` `0/1 done` node plus a row per goal with a status chip and `done` / `rm` buttons), which the generic component surface draws. e2e: seed a goal through `POST …/goals`, the card renders its text, and pressing `done` **flips `done` in the database** (read back over HTTP from `GET …/goals`) — the same proof shape as the blocked-dialog row, where the assertion is the daemon's transcript rather than a screenshot. Adding goals from the desktop is still the phone's job: no client route for `POST …/goals` exists, deliberately, because the card is the interface |
 | M7 | A blocked agent can be answered from the IDE — select, confirm and free text — and resumes | ✅ LIVE | blocked questions are lifted to the top of Mission Control, oldest wait first, with option buttons / Yes·No / a text field (Enter sends) and always a Cancel, because an agent waiting forever must be defeatable. e2e: a hosted agent blocks on `extension_ui_request`, the click answers `POST /api/sessions/{id}/ui`, and the assertion reads the **daemon's** transcript for `answer=blue` — text that exists only if the value reached the child's stdin. A refused answer is reported rather than swallowed. The text field is seeded from `prefill` and a confirm's question is read from `message` as well as `prompt` — both are names pi writes and the desktop dropped, so one agent question offered its suggested answer on the phone and an empty box, or no question at all, on the laptop. 11 uiSurface + 6 strip unit tests, 3 reducer field tests |
 | M6 | File editing goes through the per-session route (`GET/POST /api/sessions/{id}/file`) | ⚠️ DEV | deliberate split: that route is the app's simple editor. The IDE edits through `/api/fs/*`, where the sha CAS is the point (C4, C5, C27) — a desktop editor without a conflict check would lose work |
 | M7 | Android roadmap items: APK size, system-one routing behind a flag, session-list scroll retention | — out of scope | BACKLOG items 6/7/8 are Kotlin; the subject of this document is the desktop client |
@@ -304,9 +304,12 @@ three, and the reducer tests proved the state was right — and **surface-empty*
 Someone reading the test suite alone would have concluded the declarative-UI feature worked on
 desktop; it did not appear on desktop at all, and nothing in the e2e or smoke harness touched a
 component, a cron row or a queued notification, so no test could tell the difference. Components,
-dialogs and notifications are now drawn, answered and asserted (M2, M3, M7); **cron (M4) and `/goal`
-(M5) remain surface-empty**, and are the two rows a reader should still not believe fixed without
-looking at the pane.
+dialogs and notifications are now drawn, answered and asserted (M2, M3, M7), and so are the two
+that were left: **cron (M4) and `/goal` (M5)** reach the pane as the daemon's own cards and their
+buttons act on the daemon. Those two rows were not gaps in the client at all — they were gaps in
+the *harness*: the daemon has published both cards for months, the reducer folded components, the
+hydrate read the list route, and no test had ever looked. That is the difference between
+"surface-empty" and "unproven", and from the sofa it is the same room.
 
 ## Findings
 
@@ -415,11 +418,16 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
    artifact and calls it a box.
 2. **The declarative-UI theme was folded and never shown** (M1–M4) — closed for components,
    dialogs and notifications (M2, M3, M7): they are rendered, answered, hydrated from the list
-   routes, and asserted from the daemon's side rather than the DOM's. **Cron (M4) and `/goal` (M5)
-   are still surface-empty** — the reducer knows about `cron_changed` and nothing reads it, so a
-   scheduled agent's next run is invisible on desktop while the phone shows it.
-3. **Cross-host search** (K14, spec `remoteSearchProvider.ts`) — no `TextSearchProvider` /
-   `FileSearchProvider` contribution, so Find-in-Files does not reach daemon roots.
+   routes, and asserted from the daemon's side rather than the DOM's — and the two that were left
+   open, **cron (M4)** and **`/goal` (M5)**, turned out to be the same finding one layer down rather
+   than missing features: the daemon has published both as its own component cards (`pidux:cron`,
+   `pidux:goal`) for months, with working `run`/`off`/`rm` and `done`/`rm` buttons, and no test had
+   ever looked. The reducer's unread `cron_changed` fold is redundancy, not a gap — the card arrives
+   as a `component` event like any other. **The correction is the habit**: a row that says ❌ GAP
+   because nobody could find the code should be re-checked against the *running daemon* before anyone
+   builds what it implies — that is F7's mistake, twice.
+3. **Cross-host search** (K14) — closed: `remoteSearch.ts` contributes both providers on the
+   `pidux://` scheme, and two e2e tests read Find-in-Files and Quick Open against a real daemon.
 4. **Slash commands in the palette** (G6) — the daemon already serves them.
 5. **Upstream terminal** (A7) — the current behaviour (a local shell that looks remote) is worse
    than none.
