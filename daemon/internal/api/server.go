@@ -173,6 +173,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("DELETE /api/cron/jobs/{id}", s.auth(s.handleCronDelete))
 	mux.Handle("GET /api/cron/jobs/{id}/runs", s.auth(s.handleCronRuns))
 	mux.Handle("GET /api/sessions/{id}/components", s.auth(s.handleComponents))
+	// A `session_ui` frame only reaches whoever is connected when it is sent; this is the
+	// record behind it, so a window that arrives later can still show what the agent is
+	// waiting on. See internal/api/routes_dialogs.go.
+	mux.Handle("GET /api/sessions/{id}/dialogs", s.auth(s.handleSessionDialogs))
 	mux.Handle("POST /api/sessions/{id}/component_action", s.auth(s.handleComponentAction))
 	mux.Handle("POST /api/sessions/{id}/component", s.auth(s.handleComponentPublish))
 	mux.Handle("POST /api/sessions/{id}/component_remove", s.auth(s.handleComponentRemove))
