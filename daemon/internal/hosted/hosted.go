@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +46,15 @@ type Manager struct {
 
 	mu    sync.Mutex
 	procs map[string]*Proc
+
+	// Dialogs the agent asked for and nobody has answered yet, keyed by session
+	// then by the dialog id the child used. They exist because the hub's delivery
+	// policy is "never drop; disconnect the slow client so it reconnects and
+	// re-hydrates from the daemon's records" — a promise this could not keep until
+	// now: `session_ui` was broadcast and remembered nowhere, so a window that was
+	// not listening at that moment never learns the agent is blocked, and the agent
+	// waits forever for an answer no window can offer. See GET /api/sessions/{id}/dialogs.
+	pendingDialogs map[string]map[string]json.RawMessage
 
 	// Prompts pi rejected because compaction was in progress, held here and
 	// retried (in send order) when the session frees up; see Prompt/flushQueued.
@@ -88,7 +98,7 @@ func NewManager(d *db.DB, h *hub.Hub, t *tail.Manager, sessionsDir, piBin string
 	}
 	return &Manager{db: d, hub: h, tails: t, sessionsDir: sessionsDir, piBin: piBin,
 		procs: map[string]*Proc{}, queued: map[string][]*queuedPrompt{}, compacting: map[string]bool{},
-		childTokens: map[string]string{}}
+		childTokens: map[string]string{}, pendingDialogs: map[string]map[string]json.RawMessage{}}
 }
 
 // queuedPrompt is a prompt the agent (pi) refused because compaction was
@@ -892,6 +902,11 @@ func (m *Manager) UiResponse(id string, resp map[string]any) error {
 	if _, err := p.stdin.Write(append(data, '\n')); err != nil {
 		return err
 	}
+	// The child has its answer; the record has to go with it, or the pane would keep
+	// offering a question that is already closed.
+	if id, ok := resp["id"].(string); ok {
+		m.forgetDialog(p.SessionID, id)
+	}
 	return nil
 }
 
@@ -901,6 +916,59 @@ func (m *Manager) Abort(id string) (*Response, error) {
 		m.setStatus(id, "idle")
 	}
 	return resp, err
+}
+
+/**
+ * rememberDialog keeps a copy of a pending ctx.ui request.
+ *
+ * The id is the child's own, and it is also what a client must echo back in
+ * extension_ui_response — so a record without one is a question nobody could answer
+ * even if they could see it. Those are still broadcast (a client may render it from
+ * the frame) but not stored, rather than stored under a key no response can name.
+ */
+func (m *Manager) rememberDialog(sessionID string, line []byte) {
+	var rec struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(line, &rec); err != nil || rec.ID == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pendingDialogs[sessionID] == nil {
+		m.pendingDialogs[sessionID] = map[string]json.RawMessage{}
+	}
+	m.pendingDialogs[sessionID][rec.ID] = json.RawMessage(append([]byte(nil), line...))
+}
+
+func (m *Manager) forgetDialog(sessionID, dialogID string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.pendingDialogs[sessionID], dialogID)
+	if len(m.pendingDialogs[sessionID]) == 0 {
+		delete(m.pendingDialogs, sessionID)
+	}
+}
+
+// PendingDialogs returns the ctx.ui requests this session asked for and has not been
+// answered — newest surface for a window that was not connected when the agent asked.
+func (m *Manager) PendingDialogs(sessionID string) []json.RawMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	byID := m.pendingDialogs[sessionID]
+	if len(byID) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids) // a stable order is what makes the route testable
+	out := make([]json.RawMessage, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, byID[id])
+	}
+	return out
 }
 
 // Stop requests an orderly shutdown (stdin EOF + SIGTERM) and stops tailing.
@@ -987,6 +1055,7 @@ func (m *Manager) readLoop(p *Proc) {
 			// clients can render ctx.ui dialogs; dialogs block until a client
 			// POSTs an extension_ui_response via UiResponse.
 			m.hub.Broadcast(hub.NewEvent("session_ui", p.SessionID, json.RawMessage(line)))
+			m.rememberDialog(p.SessionID, line)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -1006,6 +1075,9 @@ func (m *Manager) waitExit(p *Proc) {
 
 	m.mu.Lock()
 	delete(m.procs, p.SessionID)
+	// Nothing can answer a dialog whose child has exited, and a pane that still shows
+	// one would be offering a button that does nothing.
+	delete(m.pendingDialogs, p.SessionID)
 	m.mu.Unlock()
 	m.tails.Unwatch(p.SessionID)
 
