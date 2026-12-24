@@ -324,7 +324,15 @@ func (m *Manager) childEnv(childToken string) []string {
 			env = append(env, kv)
 		}
 	}
-	env = append(env, "PIDUX_HOSTED=1")
+	// Where pi puts its transcript is pi's choice, and the only knob it offers is this
+	// variable (pi --help: "Directory for session storage and lookup"). The daemon tails
+	// sessionsDir, so the child has to be pointed at exactly that directory: relying on the
+	// inherited environment let a daemon configured somewhere else watch an empty tree while
+	// pi wrote elsewhere — a hosted row that runs forever with no turns, and invisible to
+	// every test that spawns the scripted agent, which reads the name the tests invented.
+	env = append(env, "PIDUX_HOSTED=1",
+		"PI_CODING_AGENT_SESSION_DIR="+m.sessionsDir,
+		"PI_SESSIONS_DIR="+m.sessionsDir)
 	if m.selfURL != "" && os.Getenv("PIDUX_URL") == "" {
 		env = append(env, "PIDUX_URL="+m.selfURL)
 	}
@@ -476,12 +484,39 @@ func (m *Manager) WaitReady(id string, timeout time.Duration) error {
 	return fmt.Errorf("hosted %s not ready: %w", id, err)
 }
 
+// attachTailGrace bounds how long attachTail keeps looking. Generous on purpose: the cost
+// of looking is one glob every 250 ms, the cost of stopping early is a session that never
+// shows its turns.
+const attachTailGrace = 5 * time.Minute
+
 // attachTail waits for pi to create the session jsonl file and starts tailing it.
 func (m *Manager) attachTail(id, cwd string) {
-	glob := filepath.Join(m.sessionsDir, mangle(cwd), "*_"+id+".jsonl")
-	deadline := time.Now().Add(20 * time.Second)
+	// Two layouts, because pi has two. Its default (~/.pi/agent/sessions) is a root holding
+	// one directory per project; a directory handed to it as PI_CODING_AGENT_SESSION_DIR is
+	// pi's directory for *this* project, so the jsonl lands straight inside it. The id is a
+	// uuid, so an id-suffixed match cannot be ambiguous between the two.
+	globs := []string{
+		filepath.Join(m.sessionsDir, mangle(cwd), "*_"+id+".jsonl"),
+		filepath.Join(m.sessionsDir, "*_"+id+".jsonl"),
+	}
+	// How long pi takes to create the file is the model's business: it appears with the
+	// first written message, after pi has booted, loaded a model and been answered. A fixed
+	// 20 s grace put that on the wrong side of the deadline on a real box, and a session
+	// whose transcript landed late never streamed at all. So: keep looking while the child
+	// is alive — a dead child will not write it either way — and stop at a cap so a wedged
+	// child does not leave a goroutine polling for the rest of the daemon's life.
+	deadline := time.Now().Add(attachTailGrace)
 	for time.Now().Before(deadline) {
-		matches, _ := filepath.Glob(glob)
+		if !m.childAlive(id) {
+			log.Printf("hosted %s: child exited before writing a transcript", id)
+			return
+		}
+		var matches []string
+		for _, g := range globs {
+			if matches, _ = filepath.Glob(g); len(matches) > 0 {
+				break
+			}
+		}
 		if len(matches) > 0 {
 			// resume may leave several jsonl for the same id — watch the newest
 			for _, cand := range matches[1:] {
@@ -521,7 +556,17 @@ func (m *Manager) attachTail(id, cwd string) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	log.Printf("hosted %s: session file not found under %s", id, filepath.Dir(glob))
+	log.Printf("hosted %s: session file not found under %s", id, m.sessionsDir)
+}
+
+// childAlive reports whether the hosted child is still running. A proc that is not
+// registered yet counts as alive: attachTail can be started a hair before the proc is
+// recorded, and treating that as death would be the same bug in a different costume.
+func (m *Manager) childAlive(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.procs[id]
+	return p == nil || p.alive
 }
 
 func mangle(cwd string) string {
