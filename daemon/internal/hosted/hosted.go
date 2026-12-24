@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jbutlerdev/pidux/daemon/internal/changes"
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
@@ -81,6 +82,12 @@ type Proc struct {
 	pending   map[string]chan *Response
 	reqSeq    int
 	alive     bool
+	// childCwd/mode/strategy are what the child was actually launched with. Under
+	// involved+worktree the child works in an ephemeral worktree while the session row keeps
+	// the real cwd, and the residue check needs the child's directory, not the row's.
+	childCwd string
+	mode     string
+	strategy string
 }
 
 type Response struct {
@@ -445,7 +452,8 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 		return fmt.Errorf("record execution mode for %s: %w", id, err)
 	}
 
-	p := &Proc{SessionID: id, cmd: cmd, stdin: stdin, stdout: stdout, pending: map[string]chan *Response{}, alive: true}
+	p := &Proc{SessionID: id, cmd: cmd, stdin: stdin, stdout: stdout, pending: map[string]chan *Response{}, alive: true,
+		childCwd: childCwd, mode: mode, strategy: strategy}
 	m.mu.Lock()
 	m.procs[id] = p
 	m.mu.Unlock()
@@ -716,7 +724,77 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 func (m *Manager) setStatus(id, status string) {
 	m.db.SetSessionStatus(id, status)
 	m.hub.Broadcast(hub.NewEvent("status", id, map[string]string{"status": status}))
+	if status == "idle" {
+		m.proposeWorktreeResidue(id)
+	}
 }
+
+// proposeWorktreeResidue is the safety net behind the agent-side review gate. Under
+// involved+worktree the promise is that nothing reaches the repository until a person accepts
+// — but the gate that keeps that promise lives in the *child* (pi's extension posts the write
+// to us instead of performing it). A child that just writes its file breaks the promise
+// silently: the work lands in the worktree, the review queue stays empty and the pane claims
+// there is nothing to review. The real pi did exactly that twice on the beta laptop with no
+// log line to show for it. So when a turn settles, anything the worktree holds that nobody
+// proposed is proposed here. Accept is never an empty button with work sitting behind it.
+func (m *Manager) proposeWorktreeResidue(id string) {
+	m.mu.Lock()
+	p := m.procs[id]
+	m.mu.Unlock()
+	if p == nil || p.childCwd == "" || p.mode != "involved" || p.strategy != "worktree" {
+		return
+	}
+	out, err := exec.Command("git", "-C", p.childCwd, "status", "--porcelain").Output()
+	if err != nil {
+		return // not a git worktree we can read; nothing to catch
+	}
+	store := changes.NewStore(m.db)
+	list, _ := store.List(id)
+	seen := map[string]bool{}
+	for _, c := range list {
+		if c.Status == "pending" {
+			seen[c.Path] = true
+		}
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		st, path := line[:2], strings.TrimSpace(line[3:])
+		if path == "" || seen[path] {
+			continue
+		}
+		full := filepath.Join(p.childCwd, path)
+		req := changes.ProposeReq{Path: path}
+		switch {
+		case strings.HasPrefix(st, "??") || strings.Contains(st, "A"):
+			req.Op = "create"
+		case strings.Contains(st, "D"):
+			req.Op = "delete"
+		default:
+			req.Op = "edit"
+		}
+		if req.Op != "delete" {
+			data, err := os.ReadFile(full)
+			if err != nil || len(data) > maxResidueFileBytes {
+				continue
+			}
+			text := string(data)
+			req.Content = &text
+		}
+		c, err := store.Propose(id, full, req)
+		if err != nil {
+			log.Printf("hosted %s: could not propose %s left in the worktree: %v", id, path, err)
+			continue
+		}
+		log.Printf("hosted %s: proposed %s the agent wrote in the worktree without going through the gate", id, path)
+		m.hub.Broadcast(hub.NewEvent("proposed_change", id, c))
+	}
+}
+
+// maxResidueFileBytes bounds what the residue check will offer to apply. A file this size is
+// not something a reviewer inspects in a rail anyway; it belongs in a commit, not a proposal.
+const maxResidueFileBytes = 1 << 20
 
 // Disposition reports what pi did with an accepted prompt: "started",
 // "queued", or "handled" (an extension command consumed it).
