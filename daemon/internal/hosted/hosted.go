@@ -566,7 +566,16 @@ func (m *Manager) childAlive(id string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := m.procs[id]
-	return p == nil || p.alive
+	return p == nil || p.running()
+}
+
+// running reports whether the child is still with us. alive is guarded by the Proc's own
+// mutex — waitExit flips it there — so a read that skips the lock is a data race, latent
+// until something happens to look. attachTail started looking; the detector found the rest.
+func (p *Proc) running() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.alive
 }
 
 func mangle(cwd string) string {
@@ -578,7 +587,7 @@ func (m *Manager) get(id string) (*Proc, error) {
 	m.mu.Lock()
 	p := m.procs[id]
 	m.mu.Unlock()
-	if p == nil || !p.alive {
+	if p == nil || !p.running() {
 		return nil, errors.New("no hosted process for session " + id)
 	}
 	return p, nil
@@ -1026,7 +1035,7 @@ func (m *Manager) Stop(id string) error {
 	p.stdin.Close()
 	go func() {
 		time.Sleep(6 * time.Second)
-		if p.alive {
+		if p.running() {
 			p.cmd.Process.Kill()
 		}
 	}()
