@@ -198,6 +198,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerLSPRoutes(mux)
 	s.registerPresenceRoutes(mux)
 	s.registerChangeRoutes(mux)
+	s.registerBulkHydrateRoutes(mux)
 
 	mux.Handle("GET /ws", s.authWS(s.hub.AddClient))
 	mux.Handle("GET /ext/ws", s.authWS(s.handleExtWS))

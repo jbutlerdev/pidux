@@ -337,3 +337,24 @@ pidux-ide/
 ```
 
 The fork vendors this directory; nothing in the daemon may import from it.
+
+### Fleet-wide reads (`daemon/internal/api/routes_bulk.go`)
+
+| Route | Answers |
+| --- | --- |
+| `GET /api/changes` | every session's proposed changes, each with its `session_id` |
+| `GET /api/components` | every session's published component trees, each with its `session_id` |
+| `GET /api/dialogs` | every **hosted** session's blocked questions, each with its `session_id` |
+
+A pane paints from these, and the hub replays nothing, so the rule at the top of this
+document — every list must return enough to redraw the pane — is what put them here.
+They exist because the per-session routes are not enough at a real person's scale: the
+sweep adopts every pi session under `sessions_dir` as a `history` row, so a box with a
+few hundred terminal sessions made one window's first paint three sequential requests per
+session, and the panels stayed empty for minutes. The daemon holds all of it already, so
+it does that loop in-process and the client asks once.
+
+`[]` and no answer are different facts, as everywhere in this protocol: an empty list is
+the daemon holding nothing, which closes what the pane was showing; a refused or unanswered
+route must leave the screen alone. Attached sessions are absent from `/api/dialogs` because
+they answer their own prompts in the TUI they were started in.
