@@ -86,8 +86,11 @@ type Proc struct {
 	// involved+worktree the child works in an ephemeral worktree while the session row keeps
 	// the real cwd, and the residue check needs the child's directory, not the row's.
 	childCwd string
-	mode     string
-	strategy string
+	// sessionCwd is the directory the person has open — where Accept reads and writes, which
+	// under involved+worktree is not where the child was working.
+	sessionCwd string
+	mode       string
+	strategy   string
 }
 
 type Response struct {
@@ -453,7 +456,7 @@ func (m *Manager) launch(id, cwd, name, model, provider, prompt string, resume b
 	}
 
 	p := &Proc{SessionID: id, cmd: cmd, stdin: stdin, stdout: stdout, pending: map[string]chan *Response{}, alive: true,
-		childCwd: childCwd, mode: mode, strategy: strategy}
+		childCwd: childCwd, sessionCwd: cwd, mode: mode, strategy: strategy}
 	m.mu.Lock()
 	m.procs[id] = p
 	m.mu.Unlock()
@@ -764,7 +767,13 @@ func (m *Manager) proposeWorktreeResidue(id string) {
 		if path == "" || seen[path] {
 			continue
 		}
-		full := filepath.Join(p.childCwd, path)
+		// The agent's bytes come from its worktree copy; the base, the CAS hash and the place
+		// Accept writes are all the checkout the person is looking at. Proposing against
+		// `childCwd` measured both halves against a file that already held the agent's own
+		// write, so the change came out with no hunks and a base nobody could produce: the row
+		// sat in the rail and every Accept answered "stale".
+		full := filepath.Join(p.sessionCwd, path)
+		written := filepath.Join(p.childCwd, path)
 		req := changes.ProposeReq{Path: path}
 		switch {
 		case strings.HasPrefix(st, "??") || strings.Contains(st, "A"):
@@ -775,7 +784,7 @@ func (m *Manager) proposeWorktreeResidue(id string) {
 			req.Op = "edit"
 		}
 		if req.Op != "delete" {
-			data, err := os.ReadFile(full)
+			data, err := os.ReadFile(written)
 			if err != nil || len(data) > maxResidueFileBytes {
 				continue
 			}
