@@ -125,7 +125,6 @@ func (s *wsSock) pump() {
 	}
 }
 
-
 // nextFrame reads until a frame of the wanted type (and file, when wanted)
 // arrives. The hub pings every 30s with {"type":"ping"} — skipped.
 // announceUntilHeard publishes a presence frame until the given socket has
@@ -252,8 +251,14 @@ func TestPresenceUpdateFansOutToTwoClients(t *testing.T) {
 		t.Errorf("following must be echoed so peers can render it: %v", f["following"])
 	}
 	_ = a
-	// a newly joined actor also triggers a snapshot
+	// A newly joined actor triggers a snapshot to everyone already connected. It has to be a
+	// join that happens *now*: both clients above connected before this assertion could start
+	// reading, so the snapshot their joins produced was already in flight — whether it arrived
+	// before or after the read loop above decided the outcome, which is a 5 s timeout on a busy
+	// runner and a pass on a quiet one.
+	late := dialWS(t, srv)
 	nextFrame(t, b, "presence_state", "", 5*time.Second)
+	_ = late
 }
 
 func TestSocketCloseEvictsAndSnapshots(t *testing.T) {
