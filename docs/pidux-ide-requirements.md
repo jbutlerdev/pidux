@@ -504,6 +504,20 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
     harness — and it would **not** have found this bug, because a per-workspace view still resolves
     its own server id. If single-window tiling is ever wanted, that is the honest reason to ask for
     it, not isolation.
+16. **The Chat pane's slash commands never arrive** (N7) — `@pidux /history` and `@pidux /new` are
+    declared in the participant manifest (`extensions/pidux-hub/package.json`, names `history` and
+    `new`, constants matching them at `chatParticipant.ts:382`) and the handlers exist, but in the
+    packaged app the participant is never invoked with `request.command` set: the proof typed both,
+    the pane never showed the note `/new` ends with, and the message after `/new` was answered by the
+    same daemon session — so the only way out of a remembered agent is unreachable. Plain prose
+    reaches the same participant fine (it is `isDefault`), which is why everything else about the
+    chat is ✅ LIVE: first message answered, reload returned to the same agent, and the rail being
+    pointed elsewhere did not move the conversation. The `fresh` short-circuit that makes `/new`
+    ignore the remembered binding is merged and unit-tested; what is missing is the routing that
+    lets a person say it. Smallest next step: reproduce `request.command` being set at all — log it
+    in the participant handler and drive the input through the participant picker rather than typed
+    text — before touching the handlers. Until then `real-agent.mjs` records this as a `FAIL` row
+    rather than dropping the step.
 
 ## Re-verifying
 
