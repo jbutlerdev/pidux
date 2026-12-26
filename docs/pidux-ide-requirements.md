@@ -504,20 +504,33 @@ marked ✅ above; everything here is a promise from the RTF that the running sys
     harness — and it would **not** have found this bug, because a per-workspace view still resolves
     its own server id. If single-window tiling is ever wanted, that is the honest reason to ask for
     it, not isolation.
-16. **The Chat pane's slash commands never arrive** (N7) — `@pidux /history` and `@pidux /new` are
-    declared in the participant manifest (`extensions/pidux-hub/package.json`, names `history` and
-    `new`, constants matching them at `chatParticipant.ts:382`) and the handlers exist, but in the
-    packaged app the participant is never invoked with `request.command` set: the proof typed both,
-    the pane never showed the note `/new` ends with, and the message after `/new` was answered by the
-    same daemon session — so the only way out of a remembered agent is unreachable. Plain prose
-    reaches the same participant fine (it is `isDefault`), which is why everything else about the
-    chat is ✅ LIVE: first message answered, reload returned to the same agent, and the rail being
-    pointed elsewhere did not move the conversation. The `fresh` short-circuit that makes `/new`
-    ignore the remembered binding is merged and unit-tested; what is missing is the routing that
-    lets a person say it. Smallest next step: reproduce `request.command` being set at all — log it
-    in the participant handler and drive the input through the participant picker rather than typed
-    text — before touching the handlers. Until then `real-agent.mjs` records this as a `FAIL` row
-    rather than dropping the step.
+16. **The Chat pane's slash commands** (N7) — ✅ LIVE, and the cause was a manifest, not the send
+    path. `@pidux /history` and `@pidux /new` reached the handler and did nothing because vscode only
+    turns `@name` into a participant mention when the composer's current mode is listed in that
+    participant's `modes` (`chatRequestParser.ts:165`), and a mention that fails to parse takes the
+    `/command` with it: a subcommand is refused when any non-whitespace text precedes it (`:228`), and
+    the leftover `@pidux ` is exactly that text. The line then went out as prose to the default agent
+    — which in this fork is pidux anyway, so the pane answered and the command appeared to be ignored.
+    Declaring `isDefault` is what made it fragile: vscode then honours `modes` instead of granting all
+    three (`chatParticipant.contribution.ts:337` falls back to `[Ask]`), and the composer is routinely
+    in Edit in this build because the picker reports Agent while no tools agent exists. `pidux.agent`
+    now names `ask`, `agent` and `edit`, and a test fails the suite if `edit` is dropped
+    (`test/pidux/unit/participantManifest.test.ts`), because a manifest shape mismatch is invisible to
+    every other test in the repo.
+      Two things had to be true before this could be believed rather than asserted. The escape hatch
+    also needed a route a person can find without knowing a slash command exists, so `pidux: New Chat
+    Agent` is in the command palette; and its one-shot could not be keyed to a conversation it cannot
+    see — the palette is given no chat context, and after a crash the pane's history is blank, so the
+    key it can name is usually the previous turn's — hence `freshApplies` (`chatSessions.ts`), which
+    lets a window-local act apply to its own window while the slash command keeps the exact-key rule
+    that stops one tab's `/new` moving another tab's conversation. Both expire and are consumed by the
+    first real prompt; `/history` neither consumes nor records.
+      Proven by `test/pidux/real-agent.mjs` against a published build, real `piduxd` and the box's own
+    `pi`, on a warm pane and again after a `SIGKILL`: the record re-renders into the Chat pane, the
+    transcript panel holds the answer the agent gave before the window was killed, and the message
+    after `New Chat Agent` is answered by a different session. What that run also settled: the pane is
+    not a witness you can read casually — it virtualises, hides and scrolls, and four diagnoses were
+    wrong because of it (see the comments in the harness before trusting a pane count of your own).
 
 ## Re-verifying
 
