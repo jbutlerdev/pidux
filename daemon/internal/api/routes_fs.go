@@ -225,6 +225,13 @@ func (s *Server) handleFSRead(w http.ResponseWriter, r *http.Request) {
 		writeFSErr(w, statusFromErr(err), err.Error())
 		return
 	}
+	// ETag / If-None-Match: editor polls cheaply without re-transferring unchanged text.
+	etag := `"` + fb.Sha256 + `"`
+	w.Header().Set("ETag", etag)
+	if inm := r.Header.Get("If-None-Match"); inm != "" && matchETag(inm, fb.Sha256) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	writeJSON(w, 200, fb)
 }
 
@@ -546,4 +553,15 @@ func statusFromErr(err error) int {
 		return http.StatusRequestEntityTooLarge
 	}
 	return http.StatusInternalServerError
+}
+
+// matchETag normalises an If-None-Match token (strip W/, quotes, whitespace)
+// and compares to the blob sha.
+// shortcut: one token only; a comma list or "*" falls through to a 200 body, which is the safe
+// direction (a missed optimisation, never a wrong 304). Upgrade if a client ever sends lists.
+func matchETag(inm, sha string) bool {
+	t := strings.TrimSpace(inm)
+	t = strings.TrimPrefix(t, "W/")
+	t = strings.Trim(t, "\"")
+	return t == sha
 }
