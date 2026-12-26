@@ -3,14 +3,18 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/gorilla/websocket"
+	"github.com/jbutlerdev/pidux/daemon/internal/db"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/gorilla/websocket"
 )
 
 // ---------- helpers ----------
@@ -389,4 +393,307 @@ func TestTerminalReapsTheDetached(t *testing.T) {
 func cleanTTY(s string) string {
 	r := strings.NewReplacer("\r", "", "\x08", "", "\x07", "")
 	return r.Replace(s)
+}
+
+// --- findings from the review of the first cut -----------------------------
+//
+// Each of these exists because a reviewer found the behaviour missing, not because the happy
+// path was untested: the four tests above all passed while a stalled laptop could freeze a shell,
+// a replaced window stayed live, a reload scrambled output, and a session id walked around the
+// roots gate into a shell.
+
+// A window that stops reading must cost itself a terminal, never the shell. Without a write
+// deadline the pump blocks on the socket buffer, stops draining the pty, the kernel buffer fills
+// and the program blocks on write — every later window, and the shell itself, inherit a corpse.
+func TestTerminalStalledReaderCannotFreezeTheShell(t *testing.T) {
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+
+	// Attaches and never reads a single frame.
+	stalled := attachTerminal(t, ts, id)
+	defer stalled.Close()
+	if err := stalled.WriteMessage(websocket.TextMessage,
+		[]byte(`{"type":"input","data":"for i in $(seq 1 40000); do echo padding-$i; done\n"}`)); err != nil {
+		t.Fatalf("stalled input: %v", err)
+	}
+
+	// A second window takes the screen and behaves itself. It must see its own command's output
+	// even though a reader is wedged somewhere behind it.
+	live := attachTerminal(t, ts, id)
+	defer live.Close()
+	if err := live.WriteMessage(websocket.TextMessage,
+		[]byte(`{"type":"input","data":"echo STALL-FREE\n"}`)); err != nil {
+		t.Fatalf("live input: %v", err)
+	}
+	out, _ := readUntil(t, live, "STALL-FREE", 25*time.Second)
+	if !strings.Contains(out, "STALL-FREE") {
+		t.Fatalf("a stalled reader froze the shell: %q", cleanTTY(out))
+	}
+}
+
+// The replaced window must be hung up on, not left as a live input channel into a shell whose
+// output now goes elsewhere.
+func TestTerminalSecondAttachClosesTheFirst(t *testing.T) {
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+
+	first := attachTerminal(t, ts, id)
+	second := attachTerminal(t, ts, id)
+	defer second.Close()
+
+	// Drain, do not read one frame: the prompt was already queued to the first window before the
+	// reload, and a queued frame is not a live connection. What must end is the connection.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_ = first.SetReadDeadline(time.Now().Add(1 * time.Second))
+		if _, _, err := first.ReadMessage(); err != nil {
+			first.Close()
+			return // it ended, which is the requirement
+		}
+	}
+	first.Close()
+	t.Fatal("the replaced window is still open after 5s — its person is typing blind into a shell that answers someone else")
+}
+
+// Reloading mid-print is the thin client's whole point, and it is where replay races show: bytes
+// delivered live before the snapshot was written appear twice, or newer bytes arrive before older
+// ones and the scrollback reads like the shell stuttered.
+func TestTerminalReplayKeepsOrderUnderReload(t *testing.T) {
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+
+	first := attachTerminal(t, ts, id)
+	frame, _ := json.Marshal(map[string]any{"type": "input", "data": "for i in $(seq 1 400); do echo \"N$i\"; done\n"})
+	if err := first.WriteMessage(websocket.TextMessage, frame); err != nil {
+		first.Close()
+		t.Fatalf("input: %v", err)
+	}
+	// Reload only once the loop is demonstrably printing. Reload after the shell has finished and
+	// you test the replay but not the race, and the race is the defect.
+	if out, _ := readUntil(t, first, "N5", 25*time.Second); !strings.Contains(out, "N5") {
+		first.Close()
+		t.Fatalf("the sequence never started: %q", brief(cleanTTY(out)))
+	}
+	second := attachTerminal(t, ts, id)
+	defer second.Close()
+	first.Close()
+
+	out, _ := readUntil(t, second, "N400", 25*time.Second)
+	seen := map[int]bool{}
+	last := 0
+	for _, m := range numberTokenRe.FindAllStringSubmatch(cleanTTY(out), -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		if seen[n] {
+			t.Fatalf("line N%d was delivered twice to the reloaded window — replay and live output overlapped: %q", n, brief(cleanTTY(out)))
+		}
+		if n < last {
+			t.Fatalf("output went backwards after a reload: %d after %d", n, last)
+		}
+		seen[n], last = true, n
+	}
+	for n := 1; n <= 400; n++ {
+		if !seen[n] {
+			t.Fatalf("the reloaded window never received N%d — bytes printed during the replay were lost (saw %d of 400, first=%d last=%d)",
+				n, len(seen), lowestSeen(seen), last)
+		}
+	}
+}
+
+// lowestSeen reports the smallest sequence number the reloaded window actually received.
+func lowestSeen(seen map[int]bool) int {
+	for n := 1; n <= 400; n++ {
+		if seen[n] {
+			return n
+		}
+	}
+	return 0
+}
+
+var numberTokenRe = regexp.MustCompile(`N(\d{1,4})\b`)
+
+// brief keeps a failure message readable without dumping 60 KB of padding into the log.
+func brief(s string) string {
+	if len(s) > 400 {
+		return s[:400] + "…"
+	}
+	return s
+}
+
+// `session` is a door into a directory the daemon never agreed to serve. The file routes ask
+// FSRoots; resolveRoot's session branch answers from the database and does not, so the terminal —
+// the widest thing you can do with a directory — has to ask for itself.
+func TestTerminalSessionOutsideTheRootsIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	ts, srv := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	elsewhere := t.TempDir() // a directory nobody put in fs_roots
+	if err := os.WriteFile(filepath.Join(elsewhere, "history.txt"), []byte("old work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.db.UpsertSession(&db.Session{ID: "sess-outside", Cwd: elsewhere, Status: "stopped"}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	// Reads of that directory are deliberately ALLOWED through the session door: opening a
+	// session's transcript and files is why FSRoots was loosened at all, and a session adopted
+	// from history legitimately lives outside the roots. If this ever starts refusing, that is a
+	// product decision, not a security fix — and it strands history.
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/fs/read?session=sess-outside&path=history.txt", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer sekret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("fs read: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("a session's own files must stay openable (history would not read): got %d, %s", resp.StatusCode, body)
+	}
+
+	// The shell is the other half of that door, and it closes. `session` answers "where does that
+	// session live" from the database without consulting FSRoots; a terminal is the widest thing
+	// anybody can do with a directory, so it asks the roots question itself.
+	req, err = http.NewRequest(http.MethodPost, ts.URL+"/api/terminals", strings.NewReader(`{"session":"sess-outside"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer sekret")
+	got, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("terminal create: %v", err)
+	}
+	body, _ = io.ReadAll(got.Body)
+	got.Body.Close()
+	if got.StatusCode != http.StatusForbidden {
+		t.Fatalf("a shell opened in a directory the roots refuse: got %d, %s", got.StatusCode, body)
+	}
+
+	// And the same session inside the roots still works, so the guard is a boundary and not a wall.
+	if err := srv.db.UpsertSession(&db.Session{ID: "sess-inside", Cwd: dir, Status: "stopped"}); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	created := createTerminal(t, ts, map[string]any{"session": "sess-inside"})
+	if created["__status"] != 201 && created["__status"] != 200 {
+		t.Fatalf("a terminal in a served session cwd was refused: %v", created)
+	}
+}
+
+// The ceiling is only a ceiling if it fires.
+func TestTerminalCapRefusesInsteadOfAccumulating(t *testing.T) {
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	old := terminalCap
+	terminalCap = 2
+	defer func() { terminalCap = old }()
+
+	for i := 0; i < 2; i++ {
+		createTerminal(t, ts, map[string]any{"root": dir})
+	}
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/terminals", strings.NewReader(`{"root":"`+dir+`"}`))
+	req.Header.Set("Authorization", "Bearer sekret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("the 65th shell must be refused, not opened: got %d, %s", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "close one") {
+		t.Fatalf("a refusal nobody can act on is not a refusal: %s", body)
+	}
+}
+
+// --- keepalive -------------------------------------------------------------
+//
+// A laptop that lost its Wi-Fi mid-session holds a connection that is neither open nor closed.
+// Without a ping, its keystrokes go nowhere, its window never learns, the person types into a
+// terminal that stopped existing hours ago, and the daemon pins a pty and two goroutines open for
+// the whole read deadline. These two tests are the two halves: ask, and act on not being answered.
+
+// readIgnoringFrames drains a socket (ping/pong is answered inside ReadMessage) and reports the
+// first read error, which is how a test sees the daemon hang up.
+func readIgnoringFrames(conn *websocket.Conn, budget time.Duration) error {
+	deadline := time.Now().Add(budget)
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(1 * time.Second))
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestTerminalPingsItsWindow(t *testing.T) {
+	old := terminalPingInterval
+	terminalPingInterval = 150 * time.Millisecond
+	defer func() { terminalPingInterval = old }()
+
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+
+	conn := attachTerminal(t, ts, id)
+	defer conn.Close()
+
+	pinged := make(chan struct{}, 1)
+	conn.SetPingHandler(func(appData string) error {
+		select {
+		case pinged <- struct{}{}:
+		default:
+		}
+		return conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+	})
+	// Pings are only dispatched while something reads, so read in the background.
+	go func() { _ = readIgnoringFrames(conn, 5*time.Second) }()
+
+	select {
+	case <-pinged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the daemon never pinged its window — a half-open laptop would type into a dead terminal forever")
+	}
+}
+
+func TestTerminalDropsAPeerThatNeverPongs(t *testing.T) {
+	old := terminalPingInterval
+	terminalPingInterval = 150 * time.Millisecond
+	defer func() { terminalPingInterval = old }()
+
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+
+	conn := attachTerminal(t, ts, id)
+	defer conn.Close()
+	conn.SetPingHandler(func(string) error { return nil }) // be the dead laptop: never answer
+
+	if err := readIgnoringFrames(conn, 8*time.Second); err == nil {
+		t.Fatal("a peer that stopped answering pings kept its terminal: keystrokes would vanish silently, forever")
+	}
 }

@@ -220,7 +220,12 @@ func (m *Manager) upsert(c *hub.Client, f frame) {
 		// Absent is not zero: a cursor beat that carries no viewport must not
 		// blank the rect the peers are drawing, and a zeroed rect would look like
 		// the actor is reading the whole file.
-		if st.Viewport == nil {
+		//
+		// But a viewport belongs to a *file*. Carried across a file change it paints a
+		// rect in a document the actor never opened — lines 100-130 of b.ts because they
+		// were reading a.ts — which is precisely the kind of confident lie this feature
+		// exists to stop. Only the same file may inherit.
+		if st.Viewport == nil && st.File == e.State.File {
 			st.Viewport = e.Viewport
 		}
 		e.State = st

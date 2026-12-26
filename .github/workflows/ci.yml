@@ -22,6 +22,16 @@ jobs:
       - name: build
         working-directory: daemon
         run: go build ./...
+      - name: cross-build (darwin)
+        # Not because a release ships for macOS — none does — but because `//go:build !linux`
+        # files are never compiled by any other job here, so they rot silently. One did, today:
+        # the non-Linux pty stub was named wrong and `undefined: startTerminalChild` sat in the
+        # branch until a reviewer's Mac-minded question found it. The developers running the
+        # daemon on laptops are the users of that file.
+        # (windows is deliberately absent: internal/lsp uses Setpgid/Kill, unix-only, and that
+        # limitation predates this feature — teaching it to build there is its own task.)
+        working-directory: daemon
+        run: GOOS=darwin GOARCH=arm64 go build ./...
       - name: ripgrep
         # /api/fs/search and /find shell out to rg (contract §1), so the
         # daemon's own suite needs it — not just the integration job.

@@ -374,6 +374,29 @@ Inbound on the io socket is `{"type":"input","data":"…"}` (or `"data_base64"` 
 keystrokes, so a client that does not care about framing still works. Auth is the ordinary
 token, header or query param, as everywhere.
 
+**What the daemon guarantees about a shell.**
+
+- *One window is the screen.* Attaching a second socket closes the first. The replaced window left
+  open would stay a live input channel into a shell whose output now goes somewhere else, and its
+  person would type blind.
+- *A reload is ordered.* Bytes printed while the ring is being replayed are queued and delivered
+  after the snapshot — not dropped, not interleaved — so a sequence prints once each, in order.
+  Reloading a tab mid-build is the whole point of a thin client; it must not read like the shell
+  stuttered.
+- *A stalled reader loses its terminal, not the shell.* Writes carry a 5 s deadline. A client that
+  stops reading (lid closed, Wi-Fi dead, half-open TCP) is hung up on instead of sitting in a
+  blocked write while the pump stops draining the pty, the kernel buffer fills, and the program
+  blocks on write — which would freeze the shell for the next window too.
+- *A ceiling, not a leak.* Past 64 live terminals, `POST /api/terminals` answers 503 with a message
+  that says what to do about it. This daemon is meant to sit on a box for months.
+- *The directory question is asked twice, on purpose.* `root` goes through `resolveRoot`, which
+  checks `fs_roots`. `session` answers "where does that session live" from the database without
+  consulting them — for reads that is deliberate (opening a session's history is why `fs_roots` was
+  loosened, and sessions adopted from history legitimately live outside them), but a terminal asked
+  for such a session is refused with 403. A shell is the widest thing anyone can do with a
+  directory, so the terminal re-asks the roots question itself rather than inheriting the answer
+  written for reads.
+
 **Why the daemon owns the shell.** A `pidux://` folder is on another machine, and the one thing
 a thin client must never do is hand that folder a shell from the machine you are sitting at: it
 edits the wrong files while looking like the right one. So the pty is the daemon's child, the

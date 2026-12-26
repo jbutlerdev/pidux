@@ -17,4 +17,4 @@ func openPTY(int, int) (*os.File, string, error) { return nil, "", errTerminalPl
 
 func resizePTY(*os.File, int, int) error { return errTerminalPlatform }
 
-func startTerminalChild2(_, _, _ string) (*exec.Cmd, error) { return nil, errTerminalPlatform }
+func startTerminalChild(_, _, _ string) (*exec.Cmd, error) { return nil, errTerminalPlatform }

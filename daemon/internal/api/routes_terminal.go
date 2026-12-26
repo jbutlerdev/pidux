@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -58,6 +59,11 @@ type terminal struct {
 	exited     bool
 	exitCode   int
 	writeMu    sync.Mutex
+	// paused is set while an attach is replaying the ring, so the pump cannot slip a newer chunk
+	// in front of the older bytes still being written; pausedBytes counts what arrived meanwhile so
+	// finishReplay can deliver it after the snapshot instead of losing it.
+	paused      bool
+	pausedBytes int
 }
 
 type terminalManager struct {
@@ -112,9 +118,47 @@ type terminalCreateRequest struct {
 	Rows *int `json:"rows"`
 }
 
+// terminalCap is how many shells one daemon will own at once. Real use is a handful per person;
+// the number is generous so it only ever fires on a leak or an attack, and a refusal is printed in
+// the terminal rather than silently swallowed.
+// A var only so a test can prove the ceiling fires without opening 64 shells; nothing in
+// production ever writes it.
+var terminalCap = 64
+
+// terminalPingInterval is how often the daemon asks a window whether it is still there. A var for
+// the same reason as the cap: a test proves the timeout drops a silent peer without waiting a
+// minute and a half. Two missed intervals is the tolerance — one lost ping on a flaky link should
+// not cost anyone their terminal.
+var terminalPingInterval = 30 * time.Second
+
+// terminalDirAuthorized is the FSRoots question asked the way the filesystem routes ask it —
+// canonicalised on both sides, prefix or equal — so the two surfaces cannot drift on what "served"
+// means. Empty roots mean nothing is served, as everywhere else.
+func (s *Server) terminalDirAuthorized(dir string) bool {
+	if len(s.cfg.FSRoots) == 0 {
+		return false
+	}
+	canon, err := canonicalDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, allowed := range s.cfg.FSRoots {
+		ac, err := canonicalDir(allowed)
+		if err != nil {
+			continue
+		}
+		if canon == ac || strings.HasPrefix(canon, ac+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 	var body terminalCreateRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	// A cap, not a size: this route execs, and an authenticated 400 MB body should cost a read of
+	// a few bytes, not the daemon's memory. The fs routes do the same.
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json")
 		return
 	}
@@ -133,6 +177,23 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 	probe.URL.RawQuery = q.Encode()
 	dir, ok := s.resolveRoot(w, probe, body.Root)
 	if !ok {
+		return
+	}
+	// resolveRoot answers "where does that session live" from the database without consulting
+	// FSRoots — a door that predates terminals. A shell is the widest thing anybody can do with a
+	// directory, so the terminal asks the roots question itself rather than inheriting the one
+	// route that was written for reads. Without this, tightening FSRoots tightens files and leaves
+	// every adopted session's cwd shello-able, and protocol-v2 §6 would be describing a promise the
+	// code does not keep.
+	if !s.terminalDirAuthorized(dir) {
+		writeErr(w, http.StatusForbidden, "that directory is outside the configured roots")
+		return
+	}
+	// A ceiling, because this daemon is meant to sit on a box for months and every shell costs a
+	// pty, a process and a few goroutines. A buggy or hostile client that opens terminals and never
+	// closes them should run into a refusal, not into the machine.
+	if s.terminals.live() >= terminalCap {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Sprintf("this daemon already has %d terminals running — close one and try again", terminalCap))
 		return
 	}
 	shell, err := resolveShellName(body.Shell)
@@ -218,19 +279,15 @@ func (s *Server) handleTerminalIO(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	replay, ok := t.attach(conn)
-	if !ok {
+	if !t.attach(conn) {
 		// The shell already left; say so and hang up rather than holding a tab that can never
 		// produce another byte.
 		_ = t.sendControl(map[string]any{"type": "exit", "code": t.code()})
 		conn.Close()
 		return
 	}
-	for _, chunk := range replay {
-		if err := t.writeBinary(chunk); err != nil {
-			break
-		}
-	}
+	// The replay is written; the shell may keep printing now.
+	t.finishReplay(conn)
 	if exited := t.exitedNow(); exited {
 		_ = t.sendControl(map[string]any{"type": "exit", "code": t.code()})
 		conn.Close()
@@ -244,8 +301,39 @@ func (s *Server) handleTerminalIO(w http.ResponseWriter, r *http.Request) {
 	}()
 	// Inbound: JSON control frames (input, resize) and bare binary for raw keystrokes. Binary in
 	// both directions for keystrokes means a client that does not care about framing still works.
+	// Keepalive. A laptop whose Wi-Fi died mid-session holds a connection that is neither open nor
+	// closed: its keystrokes go nowhere, its window never finds out, and the person types into a
+	// terminal that stopped existing hours ago while the daemon pins a pty and a goroutine open for
+	// the 24 h read deadline. Ping, expect a pong, and let the read time out — the loop ends,
+	// detach runs, and the client's own reconnect path gets to do its job.
+	// Read the interval once: the handlers below outlive this function's stack frame, and a test
+	// (or a future reload path) may be assigning the global while they run — the race detector
+	// caught exactly that on the first cut.
+	interval := terminalPingInterval
+	_ = conn.SetReadDeadline(time.Now().Add(3 * interval))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(3 * interval))
+	})
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ticker.C:
+				// WriteControl, not WriteMessage: gorilla serialises control frames on its own and
+				// lets them go out alongside a data frame, so the ping does not queue behind (or
+				// corrupt) output. The deadline is the point — a peer that is not reading must not
+				// be able to park this goroutine either.
+				_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(terminalWriteTimeout))
+			}
+		}
+	}()
+
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(24 * time.Hour))
 		typ, data, err := conn.ReadMessage()
 		if err != nil {
 			return
@@ -364,6 +452,14 @@ func (m *terminalManager) stop(id string) {
 	}
 }
 
+// live counts the terminals that exist, exited ones included: the ceiling is about what the box is
+// holding, and a finished shell still owns a pty until someone deletes it.
+func (m *terminalManager) live() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.byID)
+}
+
 func (m *terminalManager) list() []map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -436,20 +532,70 @@ func (s *Server) startTerminalReaper() {
 
 // ---------- terminal ----------
 
-func (t *terminal) attach(conn *websocket.Conn) ([][]byte, bool) {
+func (t *terminal) attach(conn *websocket.Conn) bool {
+	// The write mutex is held across the whole replay: the pump takes the same mutex before the
+	// state lock, so nothing it reads can reach the socket while older bytes are still being
+	// written. Reload the window in the middle of a build and this is the difference between a
+	// shell that scrolls back in order and one that interleaves two moments.
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.exited {
-		return nil, false
+		t.mu.Unlock()
+		return false
 	}
-	var replay [][]byte
+	var replay []byte
 	if len(t.ring) > 0 {
-		b := append([]byte(nil), t.ring...)
-		replay = [][]byte{b}
+		replay = append([]byte(nil), t.ring...)
 	}
+	old := t.attached
 	t.attached = conn
+	t.paused = true
+	t.pausedBytes = 0
 	t.detachedAt = time.Time{}
-	return replay, true
+	t.mu.Unlock()
+	if old != nil && old != conn {
+		// The window before this one is no longer the screen. Left open, it stays a live input
+		// channel that shows nothing: its person types blind into a shell whose output went
+		// elsewhere, and its detach later no-ops because it is no longer the attached one.
+		_ = old.Close()
+	}
+	if len(replay) > 0 {
+		if err := writeNow(conn, websocket.BinaryMessage, replay); err != nil {
+			t.mu.Lock()
+			t.paused = false
+			t.mu.Unlock()
+		}
+	}
+	return true
+}
+
+// finishReplay releases the pump and delivers whatever the shell printed while the replay was
+// being written, so those bytes arrive after the snapshot rather than being lost or — worse,
+// because it reads like the shell repeated itself — arriving in front of it.
+func (t *terminal) finishReplay(conn *websocket.Conn) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	t.mu.Lock()
+	if t.attached != conn {
+		t.paused = false
+		t.mu.Unlock()
+		return
+	}
+	n := t.pausedBytes
+	t.pausedBytes = 0
+	t.paused = false
+	var tail []byte
+	if n > 0 && len(t.ring) > 0 {
+		if n > len(t.ring) {
+			n = len(t.ring)
+		}
+		tail = append([]byte(nil), t.ring[len(t.ring)-n:]...)
+	}
+	t.mu.Unlock()
+	if len(tail) > 0 {
+		_ = writeNow(conn, websocket.BinaryMessage, tail)
+	}
 }
 
 func (t *terminal) detach(conn *websocket.Conn) {
@@ -483,16 +629,53 @@ func (t *terminal) resize(cols, rows int) error {
 	return nil
 }
 
-func (t *terminal) writeBinary(data []byte) error {
+// terminalWriteTimeout bounds one frame's write. A client that stops reading must cost itself a
+// terminal, never cost the shell its ability to run: with no deadline, gorilla blocks on the
+// socket buffer, the pump stops draining the master, the kernel's pty buffer fills, and the
+// program blocks on write — a half-open laptop on Wi-Fi would freeze a shell for everyone,
+// including the window that attaches next. The filesystem watch socket already behaves this way.
+const terminalWriteTimeout = 5 * time.Second
+
+func writeNow(conn *websocket.Conn, kind int, data []byte) error {
+	_ = conn.SetWriteDeadline(time.Now().Add(terminalWriteTimeout))
+	return conn.WriteMessage(kind, data)
+}
+
+// deliver records the bytes and hands them to whoever is looking. writeMu is taken before the
+// state lock and held across both, which is the whole ordering guarantee: see attach.
+func (t *terminal) deliver(data []byte) {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	t.mu.Lock()
+	t.ring = append(t.ring, data...)
+	if len(t.ring) > terminalOutputRing {
+		t.ring = append([]byte(nil), t.ring[len(t.ring)-terminalOutputRing:]...)
+	}
+	if t.paused {
+		t.pausedBytes += len(data)
+		t.mu.Unlock()
+		return
+	}
 	conn := t.attached
 	t.mu.Unlock()
 	if conn == nil {
-		return nil
+		return
 	}
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-	return conn.WriteMessage(websocket.BinaryMessage, data)
+	if err := writeNow(conn, websocket.BinaryMessage, data); err != nil {
+		t.dropIfAttached(conn)
+	}
+}
+
+// dropIfAttached hangs up on a reader that could not take a frame, and only if it is still the
+// screen — a stale attach must not close whoever replaced it. Its read loop ends, detach runs,
+// the shell keeps running and the next window gets the ring.
+func (t *terminal) dropIfAttached(conn *websocket.Conn) {
+	t.mu.Lock()
+	mine := t.attached == conn
+	t.mu.Unlock()
+	if mine {
+		_ = conn.Close()
+	}
 }
 
 func (t *terminal) sendControl(m map[string]any) error {
@@ -512,7 +695,7 @@ func (t *terminal) sendControlTo(conn *websocket.Conn, m map[string]any) error {
 	}
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-	return conn.WriteMessage(websocket.TextMessage, b)
+	return writeNow(conn, websocket.TextMessage, b)
 }
 
 // pumpOutput reads the master for the terminal's whole life, not the connection's: output produced
@@ -523,13 +706,7 @@ func (t *terminal) pumpOutput() {
 	for {
 		n, err := t.master.Read(buf)
 		if n > 0 {
-			t.mu.Lock()
-			t.ring = append(t.ring, buf[:n]...)
-			if len(t.ring) > terminalOutputRing {
-				t.ring = append([]byte(nil), t.ring[len(t.ring)-terminalOutputRing:]...)
-			}
-			t.mu.Unlock()
-			_ = t.writeBinary(buf[:n])
+			t.deliver(buf[:n])
 		}
 		if err != nil {
 			return
