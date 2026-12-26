@@ -196,3 +196,48 @@ func TestViewportRidesTheHTTPSnapshot(t *testing.T) {
 		t.Errorf("snapshot viewport wrong: %+v", *got)
 	}
 }
+
+// A viewport is a rect in a *file*. The rule that keeps a stale rect from blanking a live one
+// ("absent leaves the previous rect alone") must not carry that rect into the next document:
+// someone scrolling b.ts while a colleague's last beat was in a.ts would otherwise see them
+// "reading" lines 100-130 of a file they never opened. That is the exact confident lie the
+// feature exists to remove, so the inheritance is file-scoped.
+func TestViewportDoesNotFollowTheActorIntoAnotherFile(t *testing.T) {
+	m := newMgr(t, testDB(t), hub.New())
+	m.SetClock(func() time.Time { return time.Unix(1000, 0) })
+	client := &hub.Client{ID: "c1"}
+	beats := func(file, viewport string) {
+		frame := `{"type":"presence","session_id":"s1","actor":{"id":"c1","name":"jacob","kind":"human"},"file":"` + file +
+			`","cursor":{"line":3,"character":0}`
+		if viewport != "" {
+			frame += `,"viewport":` + viewport
+		}
+		if !m.OnClient(client, []byte(frame+"}")) {
+			t.Fatal("presence frame was not handled")
+		}
+	}
+
+	// Reading a.ts, lines 100-130.
+	beats("a.ts", `{"start_line":100,"end_line":130}`)
+	if got := m.Snapshot("s1")[0].Viewport; got == nil || got.StartLine != 100 {
+		t.Fatalf("the rect was not stored: %+v", got)
+	}
+
+	// Then a cursor beat in b.ts that says nothing about a viewport.
+	beats("b.ts", "")
+	st := m.Snapshot("s1")
+	if st[0].File != "b.ts" {
+		t.Fatalf("the actor did not move: file=%q", st[0].File)
+	}
+	if st[0].Viewport != nil {
+		t.Fatalf("a.ts's reading position was carried into b.ts: %+v — a reader would be drawn in a document nobody opened", st[0].Viewport)
+	}
+
+	// Same file still inherits: that is the case the rule must not break, or every scroll-free
+	// beat would blink the colleague's rect out of existence.
+	beats("b.ts", `{"start_line":2,"end_line":9}`)
+	beats("b.ts", "")
+	if got := m.Snapshot("s1")[0].Viewport; got == nil || got.StartLine != 2 || got.EndLine != 9 {
+		t.Fatalf("a beat in the same file lost the rect: %+v", got)
+	}
+}
