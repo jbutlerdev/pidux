@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -733,8 +734,16 @@ func (pr *proc) rememberDiagnostics(params json.RawMessage) {
 		return // a server that spoke nonsense does not get to erase the last good answer
 	}
 	file := strings.TrimPrefix(p.URI, "file://")
-	// shortcut: URIs are taken literally (no percent-decoding); decode when a
-	// project path can contain escapes.
+	// Decode, do not take the URI literally. A project directory with a space in it — "My Project",
+	// half of all macOS checkouts — arrives as `My%20Project`, and the fold prints that string into
+	// the prompt as the file the error is in. The agent then reaches for a path that does not exist,
+	// and the shortening to the session cwd (which compares against the real path) silently fails,
+	// so the prompt pays for an absolute path too. PathUnescape, not QueryUnescape: a `+` in a path
+	// is a plus sign, not a space. A malformed escape leaves the value alone rather than dropping
+	// the diagnostics — a weird filename is not a reason to go quiet.
+	if decoded, err := url.PathUnescape(file); err == nil {
+		file = decoded
+	}
 
 	ds := make([]hosted.Diagnostic, 0, len(p.Diagnostics))
 	for _, d := range p.Diagnostics {
