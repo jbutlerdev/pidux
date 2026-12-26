@@ -241,3 +241,56 @@ func TestViewportDoesNotFollowTheActorIntoAnotherFile(t *testing.T) {
 		t.Fatalf("a beat in the same file lost the rect: %+v", got)
 	}
 }
+
+// Silence and null are different sentences and the old *Viewport field could not tell them apart.
+// The overlay publishes null for exactly one case — the actor has no active editor — and if that
+// reads as silence, a rect somebody reported can never be taken back: it stands on every peer's
+// screen while they scroll away, close the file, or walk off, kept alive by unrelated cursor beats.
+func TestExplicitNullClearsTheRect(t *testing.T) {
+	m := newMgr(t, testDB(t), hub.New())
+	m.SetClock(func() time.Time { return time.Unix(1000, 0) })
+	client := &hub.Client{ID: "c1"}
+	beats := func(viewport string) {
+		frame := `{"type":"presence","session_id":"s1","actor":{"id":"c1","name":"jacob","kind":"human"},"file":"a.ts","cursor":{"line":3,"character":0}`
+		if viewport != "" {
+			frame += `,"viewport":` + viewport
+		}
+		if !m.OnClient(client, []byte(frame+"}")) {
+			t.Fatal("presence frame was not handled")
+		}
+	}
+
+	beats(`{"start_line":100,"end_line":130}`)
+	if got := m.Snapshot("s1")[0].Viewport; got == nil {
+		t.Fatal("the rect was never stored")
+	}
+	// A cursor beat in the same file: silence, so the rect stays (that half must not regress).
+	beats("")
+	if got := m.Snapshot("s1")[0].Viewport; got == nil || got.StartLine != 100 {
+		t.Fatalf("silence lost the rect: %+v", got)
+	}
+	// Now the actor says they are not looking at anything. That is a claim, and it clears.
+	beats("null")
+	if got := m.Snapshot("s1")[0].Viewport; got != nil {
+		t.Fatalf("an explicit null was swallowed as silence — the rect would hang on peers' screens: %+v", got)
+	}
+}
+
+// Refusing nonsense must not also erase what was already good: a bogus rect is silence, not a claim.
+func TestNonsenseRectIsSilenceNotAClear(t *testing.T) {
+	m := newMgr(t, testDB(t), hub.New())
+	m.SetClock(func() time.Time { return time.Unix(1000, 0) })
+	client := &hub.Client{ID: "c1"}
+	beats := func(viewport string) {
+		frame := `{"type":"presence","session_id":"s1","actor":{"id":"c1","name":"jacob","kind":"human"},"file":"a.ts","cursor":{"line":3,"character":0}`
+		if viewport != "" {
+			frame += `,"viewport":` + viewport
+		}
+		m.OnClient(client, []byte(frame+"}"))
+	}
+	beats(`{"start_line":4,"end_line":9}`)
+	beats(`{"start_line":0,"end_line":0}`)
+	if got := m.Snapshot("s1")[0].Viewport; got == nil || got.StartLine != 4 {
+		t.Fatalf("a refused rect erased the good one instead of being ignored: %+v", got)
+	}
+}

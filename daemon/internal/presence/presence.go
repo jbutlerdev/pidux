@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -72,7 +73,12 @@ type frame struct {
 	Cursor    *Position  `json:"cursor"`
 	Selection *Selection `json:"selection"`
 	Following *string    `json:"following"`
-	Viewport  *Viewport  `json:"viewport"`
+	// Raw, deliberately. A *Viewport would fold "the client said nothing" and "the client said
+	// null" into the same nil, and those two mean opposite things to whoever draws this: keep
+	// painting what the actor was reading, versus they are not reading anything at all. The
+	// overlay sends null for exactly the second case (no active editor), so folding them made a
+	// reported rect impossible to take back — it stood on peers' screens until the TTL expired.
+	Viewport json.RawMessage `json:"viewport"`
 }
 
 type entry struct {
@@ -205,8 +211,9 @@ func (m *Manager) OnClosed(c *hub.Client) {
 }
 
 func (m *Manager) upsert(c *hub.Client, f frame) {
+	vp, claimed := readViewport(f.Viewport)
 	st := State{Actor: f.Actor, File: f.File, Cursor: f.Cursor, Selection: f.Selection,
-		Following: f.Following, Viewport: validViewport(f.Viewport)}
+		Following: f.Following, Viewport: vp}
 	m.mu.Lock()
 	table := m.bySession[f.SessionID]
 	if table == nil {
@@ -225,7 +232,7 @@ func (m *Manager) upsert(c *hub.Client, f frame) {
 		// rect in a document the actor never opened — lines 100-130 of b.ts because they
 		// were reading a.ts — which is precisely the kind of confident lie this feature
 		// exists to stop. Only the same file may inherit.
-		if st.Viewport == nil && st.File == e.State.File {
+		if !claimed && st.File == e.State.File {
 			st.Viewport = e.Viewport
 		}
 		e.State = st
@@ -248,6 +255,29 @@ func (m *Manager) upsert(c *hub.Client, f frame) {
 // validViewport refuses nonsense rather than inventing a range from it: the
 // document's length is not checked because the daemon has no file here — the
 // client clamps against the model it is painting.
+// readViewport separates the three things a frame can say about a viewport: silence, a claim of
+// "nothing visible" (null), and a rect. Only silence inherits; a claim — including null — replaces
+// what is there. A nonsense rect counts as silence rather than a claim, because refusing nonsense
+// must not also erase the last good rect (the storage table pins that behaviour).
+func readViewport(raw json.RawMessage) (*Viewport, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return nil, false
+	}
+	if s == "null" {
+		return nil, true
+	}
+	var candidate Viewport
+	if json.Unmarshal([]byte(s), &candidate) != nil {
+		return nil, false
+	}
+	vp := validViewport(&candidate)
+	if vp == nil {
+		return nil, false
+	}
+	return vp, true
+}
+
 func validViewport(v *Viewport) *Viewport {
 	if v == nil || v.StartLine < 1 || v.EndLine < v.StartLine {
 		return nil
