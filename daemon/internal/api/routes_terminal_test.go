@@ -882,3 +882,74 @@ func TestTerminalResizeAfterExitIsRefused(t *testing.T) {
 	t.Fatalf("the live terminal never reported the new geometry, last seen %v — the guard must "+
 		"refuse finished shells only", last)
 }
+
+// A finished shell owns no pty and no process; it must neither block a new one forever nor sit in
+// the list until the daemon is restarted. Before this, the reaper skipped exited terminals
+// (`!t.exited`) while the cap counted them, so enough crashed windows produced a permanent 503
+// telling the person to close a terminal they could not see.
+func TestTerminalFinishedShellsDoNotPileUp(t *testing.T) {
+	dir := t.TempDir()
+	ts, srv := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+	conn := attachTerminal(t, ts, id)
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"exit\n"}`)); err != nil {
+		t.Fatalf("input: %v", err)
+	}
+	_, controls := readUntilExit(t, conn, "", 25*time.Second, true)
+	conn.Close()
+	sawExit := false
+	for _, c := range controls {
+		if c["type"] == "exit" {
+			sawExit = true
+		}
+	}
+	if !sawExit {
+		t.Fatal("the shell never reported its exit — the rest of this test would be theatre")
+	}
+	// Still listed for now: reattaching to a finished shell is how a reload learns the exit code.
+	if !terminalListed(t, ts, id) {
+		t.Fatalf("the finished shell vanished immediately — a reload can no longer tell you how it ended")
+	}
+	// A second shell is not held hostage by the corpse of the first.
+	old := terminalCap
+	terminalCap = 1
+	defer func() { terminalCap = old }()
+	second := createTerminal(t, ts, map[string]any{"root": dir})
+	if st, _ := second["__status"].(int); st != 201 && st != 200 {
+		t.Fatalf("a finished shell consumed a slot: %v", second)
+	}
+	// And once nobody has looked at the finished one for the idle window, the reaper forgets it.
+	srv.terminals.reap(time.Now().Add(31*time.Minute), 30*time.Minute)
+	if terminalListed(t, ts, id) {
+		t.Fatal("the finished shell is immortal — its list entry and ring outlive every reason to keep them")
+	}
+}
+func terminalListed(t *testing.T, ts *httptest.Server, id string) bool {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/terminals", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer sekret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Terminals []struct {
+			ID string `json:"id"`
+		} `json:"terminals"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	for _, x := range body.Terminals {
+		if x.ID == id {
+			return true
+		}
+	}
+	return false
+}

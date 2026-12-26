@@ -461,16 +461,27 @@ func (m *terminalManager) stop(id string) {
 	}
 }
 
-// live counts the terminals that exist, exited ones included: the ceiling is about what the box is
-// holding, and a finished shell still owns a pty until someone deletes it.
 // errTerminalGone is the difference between a 409 the client can explain and a 500 that makes
 // the daemon look broken for something the person did themselves.
 var errTerminalGone = errors.New("this terminal has already finished")
 
+// live counts the shells that are actually running. An exited one owns neither a pty nor a process
+// — `wait` closed the master — so it must not consume a slot: the ceiling exists to stop the box
+// being buried in live shells, not to punish a person for a week of closed tabs. Finished shells
+// are forgotten by the reaper on the idle clock.
 func (m *terminalManager) live() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.byID)
+	n := 0
+	for _, t := range m.byID {
+		t.mu.Lock()
+		running := !t.exited
+		t.mu.Unlock()
+		if running {
+			n++
+		}
+	}
+	return n
 }
 
 func (m *terminalManager) list() []map[string]any {
@@ -500,7 +511,13 @@ func (m *terminalManager) reap(now time.Time, idle time.Duration) {
 	var doomed []*terminal
 	for id, t := range m.byID {
 		t.mu.Lock()
-		gone := t.attached == nil && !t.exited && !t.detachedAt.IsZero() && now.Sub(t.detachedAt) >= idle
+		// A finished shell is reaped on the same clock as a detached one — `wait` stamps
+		// detachedAt when the child leaves — because the ring and the list entry are the only
+		// things it still owns (the pty and the process are gone), and "nobody has looked at it for
+		// 30 minutes" is exactly the right moment to let them go. Skipping exited terminals instead
+		// made them immortal: after enough crashed windows the cap refused every new shell with
+		// "close one", while the list the person could see looked empty.
+		gone := t.attached == nil && !t.detachedAt.IsZero() && now.Sub(t.detachedAt) >= idle
 		t.mu.Unlock()
 		if gone {
 			doomed = append(doomed, t)
