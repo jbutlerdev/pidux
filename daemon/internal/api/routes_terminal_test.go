@@ -55,6 +55,11 @@ func readUntil(t *testing.T, conn *websocket.Conn, marker string, budget time.Du
 	return readUntilExit(t, conn, marker, budget, false)
 }
 
+// The budgets are generous (25 s, 20 s for the reaper) because they only bind when something is
+// wrong: a green run returns the moment the marker appears, so the only cost of a wide budget is
+// a slower failure — and a suite that flakes on a loaded runner teaches people to re-run it rather
+// than read it.
+//
 // readUntilExit also waits for the shell to leave. Stopping at the marker alone would report "no
 // exit frame" for a terminal that sent it a moment later — a test that races its own subject.
 func readUntilExit(t *testing.T, conn *websocket.Conn, marker string, budget time.Duration, wantExit bool) (string, []map[string]any) {
@@ -117,7 +122,7 @@ func TestTerminalRunsOnTheDaemonHost(t *testing.T) {
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"echo ppid_$PPID\n"}`)); err != nil {
 		t.Fatalf("input: %v", err)
 	}
-	out, _ := readUntil(t, conn, want, 10*time.Second)
+	out, _ := readUntil(t, conn, want, 25*time.Second)
 	if !strings.Contains(out, want) {
 		t.Fatalf("the shell is not the daemon's child: output %q, daemon pid %d — a shell spawned by the client would fail exactly here",
 			cleanTTY(out), os.Getpid())
@@ -140,7 +145,7 @@ func TestTerminalRoundTripAndExit(t *testing.T) {
 	if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"echo pidux-term-ok\nexit\n"}`)); err != nil {
 		t.Fatalf("input: %v", err)
 	}
-	out, controls := readUntilExit(t, conn, "pidux-term-ok", 10*time.Second, true)
+	out, controls := readUntilExit(t, conn, "pidux-term-ok", 25*time.Second, true)
 	if !strings.Contains(out, "pidux-term-ok") {
 		t.Fatalf("no output: %q", cleanTTY(out))
 	}
@@ -273,7 +278,7 @@ func TestTerminalReattachSeesRecentOutput(t *testing.T) {
 	if err := first.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"echo before-the-reload\n"}`)); err != nil {
 		t.Fatalf("input: %v", err)
 	}
-	out, _ := readUntil(t, first, "before-the-reload", 10*time.Second)
+	out, _ := readUntil(t, first, "before-the-reload", 25*time.Second)
 	if !strings.Contains(out, "before-the-reload") {
 		t.Fatalf("first attach saw %q", cleanTTY(out))
 	}
@@ -283,7 +288,7 @@ func TestTerminalReattachSeesRecentOutput(t *testing.T) {
 	second := attachTerminal(t, ts, id)
 	defer second.Close()
 	_ = second.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"echo after\n"}`))
-	out2, _ := readUntil(t, second, "after", 10*time.Second)
+	out2, _ := readUntil(t, second, "after", 25*time.Second)
 	if !strings.Contains(out2, "before-the-reload") {
 		t.Fatalf("the second attach lost what the first typed — a reload would blank the shell: %q", cleanTTY(out2))
 	}
@@ -305,7 +310,7 @@ func TestTerminalResizeReachesTheTty(t *testing.T) {
 		t.Fatalf("resize: %v", err)
 	}
 	_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"stty size\n"}`))
-	out, _ := readUntil(t, conn, "43 132", 10*time.Second)
+	out, _ := readUntil(t, conn, "43 132", 25*time.Second)
 	if !strings.Contains(out, "43 132") {
 		t.Fatalf("the tty still has the old geometry: %q", cleanTTY(out))
 	}
@@ -368,7 +373,7 @@ func TestTerminalReapsTheDetached(t *testing.T) {
 	readUntil(t, conn, "\n", 1*time.Second)
 	conn.Close() // the person closed the tab; nobody will come back
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if s.terminals.lookup(id) == nil {
 			return // reaped
