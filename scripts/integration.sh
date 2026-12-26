@@ -46,7 +46,13 @@ run() { # name dir cmd...
     printf '%s\n' "$reds" | sed '/^$/d; s/^/      /'
     record "$name" PASS "$reds"
   else
-    echo "    FAIL (exit $rc) — tail:"
+    # A Go failure interleaves its own output with the daemon's request logging, so the tail of the
+    # log is usually somebody else's GET line — a FAIL report that cannot name the test is not a
+    # report. Print the lines that do (the test name, the file:line, the message, a race), then the
+    # tail for context.
+    echo "    FAIL (exit $rc) — what failed:"
+    grep -E '^\s*--- FAIL:|^--- FAIL:|^\s+[^ ]+_test\.go:[0-9]+:|^(panic|fatal error|WARNING: DATA RACE)' "$log" | head -n 60 | sed 's/^/      /'
+    echo "    …tail:"
     tail -n 25 "$log" | sed 's/^/      /'
     printf '%s\n' "$reds" | sed '/^$/d; s/^/      /'
     record "$name" FAIL "$(printf '%s\n%s' "$reds" "$(tail -n 5 "$log" | tr '\n' ' ')")"
