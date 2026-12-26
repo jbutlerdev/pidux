@@ -697,3 +697,188 @@ func TestTerminalDropsAPeerThatNeverPongs(t *testing.T) {
 		t.Fatal("a peer that stopped answering pings kept its terminal: keystrokes would vanish silently, forever")
 	}
 }
+
+// Reloading a tab on a shell that already ended must say so. On that path `attach` refuses to make
+// the socket the screen, so the generic sendControl — which writes to `t.attached`, nil here —
+// dropped the frame and the socket just closed: "the shell ended with code 1" and "the network
+// dropped" looked identical, and one of them is a message while the other is a mystery.
+func TestTerminalReattachToFinishedShellSaysHowItEnded(t *testing.T) {
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+
+	first := attachTerminal(t, ts, id)
+	if err := first.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"exit 3\n"}`)); err != nil {
+		t.Fatalf("input: %v", err)
+	}
+	readUntilExit(t, first, "", 25*time.Second, true)
+	first.Close()
+
+	late := attachTerminal(t, ts, id)
+	defer late.Close()
+	_ = late.SetReadDeadline(time.Now().Add(10 * time.Second))
+	code := any(nil)
+	for code == nil {
+		typ, data, err := late.ReadMessage()
+		if err != nil {
+			t.Fatalf("the window that reopened a finished shell was hung up on with no explanation: %v", err)
+		}
+		if typ != websocket.TextMessage {
+			continue
+		}
+		var frame map[string]any
+		if json.Unmarshal(data, &frame) == nil && frame["type"] == "exit" {
+			code = frame["code"]
+		}
+	}
+	if fmt.Sprint(code) != "3" {
+		t.Fatalf("the exit code did not survive the reload: got %v", code)
+	}
+}
+
+// The shell inherits the daemon's environment so it can find PATH and HOME — and nothing the
+// daemon keeps secret. config.go reads PIDUX_TOKEN from the environment, so in a great many
+// deployments os.Environ() alone put a full daemon credential (fs writes, exec, sessions) in reach
+// of one `env` command inside any remote shell, straight into the transcript.
+func TestTerminalShellCannotReadTheDaemonToken(t *testing.T) {
+	t.Setenv("PIDUX_TOKEN", "leaked-canary")
+	t.Setenv("PIDUX_KEEP_ME", "") // the namespace goes; ordinary inheritance must not
+
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	created := createTerminal(t, ts, map[string]any{"root": dir})
+	id, _ := created["id"].(string)
+	conn := attachTerminal(t, ts, id)
+	defer conn.Close()
+
+	if err := conn.WriteMessage(websocket.TextMessage,
+		[]byte(`{"type":"input","data":"echo token=[${PIDUX_TOKEN}]; echo term=[$TERM]; E=ENV-; echo ${E}DONE\n"}`)); err != nil {
+		t.Fatalf("input: %v", err)
+	}
+	// Two traps, both stepped in: the marker must not be a prefix of what we then assert (stopping
+	// at "term=[" failed the test on its own read), and it must not appear literally in the command
+	// we type — the tty echoes the command line, so a bare ENV-DONE satisfied readUntil before the
+	// shell ever ran. And it must survive being JSON: the first attempt built its sentinel with ""
+	// inside the frame's string value, which made the whole input frame invalid JSON that the daemon
+	// correctly dropped — a silent test, which is the worst kind.
+	out, _ := readUntil(t, conn, "ENV-DONE", 25*time.Second)
+	cleaned := cleanTTY(out)
+	if strings.Contains(cleaned, "leaked-canary") {
+		t.Fatalf("the daemon's token is readable from a remote shell: %q", brief(cleaned))
+	}
+	if !strings.Contains(cleaned, "token=[]") {
+		t.Fatalf("PIDUX_TOKEN was not removed, just renamed: %q", brief(cleaned))
+	}
+	// The other half of the contract: a shell that cannot find its binaries is not a feature.
+	if !strings.Contains(cleaned, "term=[xterm-256color]") {
+		t.Fatalf("the strip took the shell's own environment with it: %q", brief(cleaned))
+	}
+}
+
+// TestTerminalResizeAfterExitIsRefused is about a descriptor number, not a status code.
+//
+// `wait` closes the pty master, and os.File.Fd() on a closed file returns 0. A resize issued
+// against that value talks to the daemon's own stdin - and once that descriptor number has been
+// recycled by an unrelated open, it talks to some OTHER terminal's master, so a window silently
+// gets someone else's geometry. Nothing on the client could ever explain that, which is why the
+// daemon refuses rather than issue an ioctl it cannot aim.
+func TestTerminalResizeAfterExitIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	idOf := func(name string) string {
+		created := createTerminal(t, ts, map[string]any{"root": dir, "name": name})
+		id, _ := created["id"].(string)
+		if id == "" {
+			t.Fatalf("no terminal id: %v", created)
+		}
+		return id
+	}
+	live, dead := idOf("live"), idOf("dead")
+
+	// Take one shell to the end of its life so `wait` has closed the master. This is the state the
+	// guard exists for, so it has to be produced rather than assumed.
+	ws := attachTerminal(t, ts, dead)
+	if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"exit 0\r"}`)); err != nil {
+		t.Fatal(err)
+	}
+	readUntilExit(t, ws, "", 25*time.Second, true)
+	ws.Close()
+
+	resize := func(id string) (int, string) {
+		b, _ := json.Marshal(map[string]any{"cols": 100, "rows": 30})
+		req, err := http.NewRequest("POST", ts.URL+"/api/terminals/"+id+"/resize", strings.NewReader(string(b)))
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer sekret")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post: %v", err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(out)
+	}
+
+	code, body := resize(dead)
+	if code != http.StatusConflict {
+		t.Fatalf("resizing a finished terminal: got %d, want 409 - %s", code, body)
+	}
+	if !strings.Contains(body, "finished") {
+		t.Errorf("the client has to be able to tell the person what happened: %s", body)
+	}
+
+	// A live terminal must still resize, or this guard is only "resizing is broken". The WS path
+	// deliberately answers nothing on success, so the observable is what the person would actually
+	// see: the geometry the daemon reports for that terminal. If the guard refused too much, the
+	// row would stay at its default size and this would go red.
+	//
+	// Polled, not read once: the resize is a frame the daemon has not necessarily processed by the
+	// time the next GET lands, and a test that loses that race is a flake, not a finding.
+	other := attachTerminal(t, ts, live)
+	defer other.Close()
+	if err := other.WriteMessage(websocket.TextMessage, []byte(`{"type":"resize","cols":77,"rows":21}`)); err != nil {
+		t.Fatal(err)
+	}
+	last := map[string]any{}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		req, err := http.NewRequest("GET", ts.URL+"/api/terminals", nil)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer sekret")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		var page struct {
+			Terminals []map[string]any `json:"terminals"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&page)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		for _, row := range page.Terminals {
+			if row["id"] != live {
+				continue
+			}
+			last = row
+			if row["cols"] == float64(77) && row["rows"] == float64(21) {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("the live terminal never reported the new geometry, last seen %v — the guard must "+
+		"refuse finished shells only", last)
+}

@@ -259,6 +259,10 @@ func (s *Server) handleTerminalResize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := t.resize(body.Cols, body.Rows); err != nil {
+		if errors.Is(err, errTerminalGone) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -282,14 +286,19 @@ func (s *Server) handleTerminalIO(w http.ResponseWriter, r *http.Request) {
 	if !t.attach(conn) {
 		// The shell already left; say so and hang up rather than holding a tab that can never
 		// produce another byte.
-		_ = t.sendControl(map[string]any{"type": "exit", "code": t.code()})
+		// sendControlTo, not sendControl: this is the path where `attach` refused to make conn
+		// the screen, so `t.attached` is nil (and `wait` nil'd it when the child left). The
+		// generic sender no-ops on nil and the frame vanishes — the socket closes silently and
+		// the person reloading a dead tab cannot tell "the shell ended with code 1" from "the
+		// network dropped". That is the difference between a message and a mystery.
+		_ = t.sendControlTo(conn, map[string]any{"type": "exit", "code": t.code()})
 		conn.Close()
 		return
 	}
 	// The replay is written; the shell may keep printing now.
 	t.finishReplay(conn)
 	if exited := t.exitedNow(); exited {
-		_ = t.sendControl(map[string]any{"type": "exit", "code": t.code()})
+		_ = t.sendControlTo(conn, map[string]any{"type": "exit", "code": t.code()})
 		conn.Close()
 		t.detach(conn)
 		return
@@ -454,6 +463,10 @@ func (m *terminalManager) stop(id string) {
 
 // live counts the terminals that exist, exited ones included: the ceiling is about what the box is
 // holding, and a finished shell still owns a pty until someone deletes it.
+// errTerminalGone is the difference between a 409 the client can explain and a 500 that makes
+// the daemon look broken for something the person did themselves.
+var errTerminalGone = errors.New("this terminal has already finished")
+
 func (m *terminalManager) live() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -620,6 +633,16 @@ func (t *terminal) code() int {
 }
 
 func (t *terminal) resize(cols, rows int) error {
+	// Refuse once the child is gone. `wait` closed the master, and os.File.Fd() on a closed file
+	// returns 0 - so the ioctl below lands on the daemon's own stdin, and once that descriptor
+	// number has been recycled by an unrelated open, on some other terminal's master. A resize
+	// that silently changes a DIFFERENT window's geometry is untraceable from the client.
+	t.mu.Lock()
+	gone := t.exited
+	t.mu.Unlock()
+	if gone {
+		return errTerminalGone
+	}
 	if err := resizePTY(t.master, cols, rows); err != nil {
 		return err
 	}
