@@ -51,7 +51,8 @@ func TestHostedChildIsToldWherePiWritesItsSessions(t *testing.T) {
 	defer d.Close()
 
 	m := NewManager(d, hub.New(), tail.NewManager(d, hub.New()), sessions, pi)
-	id, err := m.Start(cwd, "env probe", "", "", "", "", ""); if err != nil {
+	id, err := m.Start(cwd, "env probe", "", "", "", "", "")
+	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 

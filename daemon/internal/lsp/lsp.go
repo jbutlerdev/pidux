@@ -151,12 +151,14 @@ func (p *Pool) Ensure(cmd string, args []string, cwd string, languages []string)
 		pool:    p,
 		id:      hosted.NewUUID(),
 		key:     key,
+		cwd:     absCwd,
 		cmd:     c,
 		stdin:   stdin,
 		alive:   true,
 		clients: map[*client]bool{},
 		routes:  map[string]*route{},
 		srvReqs: map[string]*srvReq{},
+		diags:   map[string][]hosted.Diagnostic{},
 	}
 	p.procs[key] = pr
 	log.Printf("lsp: started %s (id %s) in %s", absCmd, pr.id, absCwd)
@@ -282,6 +284,7 @@ type proc struct {
 	pool  *Pool
 	id    string
 	key   string
+	cwd   string // the canonical cwd this server serves — the prompt fold's lookup key
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
 
@@ -300,8 +303,13 @@ type proc struct {
 	initResult   json.RawMessage
 	initInflight bool
 	initPending  []pendingInit
-	wmu          sync.Mutex // serialises writes to the child's stdin
-	dieOnce      sync.Once
+	// diags retains the last publishDiagnostics per file (see rememberDiagnostics).
+	// It lives on the proc, not the pool, on purpose: a language server that dies
+	// must stop having its last-known errors folded into prompts, and the pool
+	// entry is dropped with the process.
+	diags   map[string][]hosted.Diagnostic
+	wmu     sync.Mutex // serialises writes to the child's stdin
+	dieOnce sync.Once
 }
 
 func (pr *proc) isAlive() bool {
@@ -549,6 +557,17 @@ func (pr *proc) dispatchChild(body []byte) {
 	idRaw, hasID := m["id"]
 	_, hasMethod := m["method"]
 
+	// Retained on the way past, for the prompt fold (requirements I6): this is the
+	// one place every notification the child sends passes. Done before the lock
+	// below because rememberDiagnostics takes pr.mu itself.
+	if !hasID && hasMethod {
+		var meth string
+		_ = json.Unmarshal(m["method"], &meth)
+		if meth == "textDocument/publishDiagnostics" {
+			pr.rememberDiagnostics(m["params"])
+		}
+	}
+
 	type dest struct {
 		cl *client
 		b  []byte
@@ -685,6 +704,94 @@ func (pr *proc) died() {
 			cl.closeSend()
 		}
 	})
+}
+
+// rememberDiagnostics retains one textDocument/publishDiagnostics params
+// object. WHY the multiplexer keeps anything at all: publishDiagnostics is
+// otherwise just another notification to relay, and the pool is stateless — but
+// the hosted prompt fold (requirements I6) asks "what does the language server
+// believe is wrong in this project?" long after that frame was broadcast, from
+// a path with no client socket to read from. Replacing per file and deleting an
+// empty list is exactly LSP's own model (a server says a file is clean by
+// publishing []), so the store is one map and a server that never publishes
+// costs nothing.
+func (pr *proc) rememberDiagnostics(params json.RawMessage) {
+	var p struct {
+		URI         string `json:"uri"`
+		Diagnostics []struct {
+			Range struct {
+				Start struct {
+					Line      int `json:"line"`
+					Character int `json:"character"`
+				} `json:"start"`
+			} `json:"range"`
+			Severity *int   `json:"severity"`
+			Message  string `json:"message"`
+		} `json:"diagnostics"`
+	}
+	if json.Unmarshal(params, &p) != nil || p.URI == "" {
+		return // a server that spoke nonsense does not get to erase the last good answer
+	}
+	file := strings.TrimPrefix(p.URI, "file://")
+	// shortcut: URIs are taken literally (no percent-decoding); decode when a
+	// project path can contain escapes.
+
+	ds := make([]hosted.Diagnostic, 0, len(p.Diagnostics))
+	for _, d := range p.Diagnostics {
+		sev := 4
+		if d.Severity != nil {
+			sev = *d.Severity
+		}
+		// WHY 4 for an absent severity: LSP leaves the field optional, and
+		// guessing "error" would let an unlabelled note outrank real ones and eat
+		// the fold's cap. The least severe is the safe assumption.
+		ds = append(ds, hosted.Diagnostic{
+			File: file,
+			// LSP counts lines and columns from 0; the fold prints what an editor
+			// shows, so the conversion happens at the door and everything past
+			// here speaks 1-based.
+			Line:     d.Range.Start.Line + 1,
+			Col:      d.Range.Start.Character + 1,
+			Severity: sev,
+			Message:  d.Message,
+		})
+	}
+	pr.mu.Lock()
+	if len(ds) == 0 {
+		delete(pr.diags, file)
+	} else {
+		pr.diags[file] = ds
+	}
+	pr.mu.Unlock()
+}
+
+// Asserted here so the one-line wiring in api/server.go cannot arrive broken.
+var _ hosted.DiagnosticsSource = (*Pool)(nil)
+
+// DiagnosticsForCwd answers hosted.Manager's prompt fold: the diagnostics every
+// pooled language server serving this cwd currently holds, in no particular
+// order (the fold sorts). An unknown or unreadable cwd is "nothing", not an
+// error worth a prompt; the error is returned so the caller can log it, never
+// to fail the prompt.
+func (p *Pool) DiagnosticsForCwd(cwd string) ([]hosted.Diagnostic, error) {
+	abs, err := canonicalDir(cwd)
+	if err != nil {
+		return nil, err
+	}
+	var out []hosted.Diagnostic
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pr := range p.procs {
+		if pr.cwd != abs {
+			continue
+		}
+		pr.mu.Lock()
+		for _, ds := range pr.diags {
+			out = append(out, ds...)
+		}
+		pr.mu.Unlock()
+	}
+	return out, nil
 }
 
 func unquoteID(raw json.RawMessage) string {

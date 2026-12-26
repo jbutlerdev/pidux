@@ -63,6 +63,12 @@ type Manager struct {
 	queued     map[string][]*queuedPrompt
 	compacting map[string]bool // sessions with an in-flight /compact (queue prompts preemptively)
 
+	// diags is the LSP pool's retained publishDiagnostics, folded into a
+	// person's prompt before it reaches the child (requirements I6). Nil until
+	// something calls SetDiagnosticsSource; every prompt path treats a nil or
+	// failing lookup as "nothing to add".
+	diags DiagnosticsSource
+
 	// OnTurnSettled, if set, runs on a goroutine each time a hosted
 	// session's agent settles (turn complete). The server uses it to
 	// prefetch TTS audio server-side so every device hears it instantly.
@@ -669,6 +675,7 @@ type ImageContent struct {
 const PromptCommandTimeout = 2 * time.Minute
 
 func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*Response, error) {
+	text = m.enrichPrompt(id, text)
 	cmd := map[string]any{"type": "prompt", "message": text}
 	if deliverAs != "" {
 		cmd["streamingBehavior"] = deliverAs
@@ -718,6 +725,57 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 		m.setStatus(id, "idle")
 	}
 	return resp, nil
+}
+
+// enrichPrompt folds the session's current LSP diagnostics into a person's
+// prompt (requirements I6). It is deliberately incapable of failing or slowing
+// a prompt: no source wired, an unknown cwd, a lookup that errors or a store
+// that holds nothing for this session's directory all return the text
+// untouched, so the prompt goes out exactly as it does today.
+//
+// Slash commands are left alone — Prompt's own contract is that pi runs
+// extension commands, templates and skills on text passed through verbatim, and
+// a diagnostics block after "/skill:name" would land in its arguments.
+func (m *Manager) enrichPrompt(id, text string) string {
+	if m.diags == nil || isSlashCommand(text) {
+		return text
+	}
+	cwd := m.promptCwd(id)
+	if cwd == "" {
+		return text
+	}
+	diags, err := m.diags.DiagnosticsForCwd(cwd)
+	if err != nil {
+		// The prompt is what the person asked for; a broken diagnostics store is
+		// a journal line, never a lost message.
+		log.Printf("hosted %s: lsp diagnostics lookup: %v", id, err)
+		return text
+	}
+	return foldDiagnostics(text, cwd, diags)
+}
+
+func isSlashCommand(text string) bool {
+	return strings.HasPrefix(strings.TrimSpace(text), "/")
+}
+
+// promptCwd is the directory the person has open for this session — the key the
+// LSP pool is indexed by, which under involved+worktree is the checkout rather
+// than the child's worktree (the language server watches the real project).
+// Empty when neither a live child nor a row knows.
+func (m *Manager) promptCwd(id string) string {
+	m.mu.Lock()
+	p := m.procs[id]
+	m.mu.Unlock()
+	if p != nil && p.sessionCwd != "" {
+		return p.sessionCwd
+	}
+	if m.db == nil {
+		return ""
+	}
+	if s, _ := m.db.GetSession(id); s != nil {
+		return s.Cwd
+	}
+	return ""
 }
 
 // setStatus is the only way a hosted session's status leaves this package: the
