@@ -77,6 +77,10 @@ type Server struct {
 
 	// ttsS is the server-side speech engine (config, cache, prefetch worker).
 	ttsS *tts.Service
+
+	// Remote terminals (requirements A7): the daemon owns the ptys so a window on a `pidux://`
+	// folder gets that machine's shell, and the reaper gives back the ones nobody came back for.
+	terminals *terminalManager
 }
 
 type promptStamp struct {
@@ -129,6 +133,14 @@ func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.M
 	srv.ttsS = tts.New(filepath.Join(dataDir, "tts.json"), filepath.Join(dataDir, "tts-cache"))
 	// Hosted turns: warm the audio cache when the agent settles.
 	hm.OnTurnSettled = srv.ttsPrefetchLast
+	// The agent is told what the language server already knows about the session's project, so it
+	// does not rediscover a missing semicolon by running the build (requirements I6). Left unset,
+	// prompts go out exactly as they always did — which is what happened until this line existed:
+	// the fold had its tests and the product never called it.
+	hm.SetDiagnosticsSource(srv.lspP)
+
+	srv.terminals = newTerminalManager()
+	srv.startTerminalReaper()
 	return srv
 }
 
@@ -195,6 +207,7 @@ func (s *Server) Handler() http.Handler {
 	// protocol-v2 surfaces (docs/protocol-v2.md). Each lives in its own
 	// routes_*.go with its own tests; server.go is the only place they meet.
 	s.registerFSRoutes(mux)
+	s.registerTerminalRoutes(mux)
 	s.registerLSPRoutes(mux)
 	s.registerPresenceRoutes(mux)
 	s.registerChangeRoutes(mux)

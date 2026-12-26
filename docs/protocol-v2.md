@@ -358,3 +358,45 @@ it does that loop in-process and the client asks once.
 the daemon holding nothing, which closes what the pane was showing; a refused or unanswered
 route must leave the screen alone. Attached sessions are absent from `/api/dialogs` because
 they answer their own prompts in the TUI they were started in.
+
+## 6. Remote terminals (`daemon/internal/api/routes_terminal.go`, pty in `api/pty_linux.go`)
+
+| Route | Answers |
+| --- | --- |
+| `POST /api/terminals` | `{id, cwd, shell, cols, rows}` — starts a shell in a pty the daemon owns |
+| `GET /api/terminals` | `{terminals: [{id, cwd, shell, cols, rows, exited, attached}]}` |
+| `GET /api/terminals/{id}/io` | websocket: **binary** = pty bytes, **text** = `{"type":"exit","code":n}`, `{"type":"error","error":…}`, `{"type":"pong"}` |
+| `POST /api/terminals/{id}/resize` | `{ok, cols, rows}` — the ioctl `stty size` reads back |
+| `DELETE /api/terminals/{id}` | `{ok:true}` — kills the child and gives the pty back |
+
+Inbound on the io socket is `{"type":"input","data":"…"}` (or `"data_base64"` for bytes),
+`{"type":"resize","cols":N,"rows":M}` and `{"type":"ping"}`; bare binary is accepted as raw
+keystrokes, so a client that does not care about framing still works. Auth is the ordinary
+token, header or query param, as everywhere.
+
+**Why the daemon owns the shell.** A `pidux://` folder is on another machine, and the one thing
+a thin client must never do is hand that folder a shell from the machine you are sitting at: it
+edits the wrong files while looking like the right one. So the pty is the daemon's child, the
+client only draws, and the claim is checkable from inside — `echo $PPID` in that shell reports
+the daemon's pid, which no locally spawned shell can produce. `test/pidux/real-agent.mjs` asserts
+exactly that, because "a terminal opened" is a test a local shell would also pass.
+
+Three rules the surface enforces, each because the request crosses a network:
+
+- **The shell is an allow-list, not a path.** Only `sh`, `bash`, `zsh`, `fish`, resolved by the
+  daemon. A client that sends `/bin/sh`, `../sh` or `rm -rf /` is refused with 400 — an absolute
+  path is not "the same shell, spelled differently" here, it is a request to exec anything.
+- **The directory is the filesystem's own guard.** `POST /api/terminals` routes `root`/`session`
+  through the same `resolveRoot` that gates every `/api/fs/*` read, so a terminal cannot be
+  started somewhere the daemon has not agreed to serve. Reusing that gate rather than writing a
+  second one is the point: two gates drift.
+- **Geometry is bounds-checked before the ioctl**, because a client with a broken window should not
+  be able to ask for a 4-billion-column terminal. An absent `cols` means the daemon's default
+  (120×30); an explicit `0` is a refusal — the two are indistinguishable to a plain `int`, which is
+  why the request fields are pointers.
+
+**Output outlives the connection.** The daemon reads the master for the terminal's whole life and
+keeps the last 64 KB, replaying it to whoever attaches next: a window reload must not blank a
+shell that has been building an answer, which is the same promise the rest of the product makes
+about disposable windows. A terminal nobody has reattached to for `terminalIdleLimit` (30 min) is
+killed and its pty released, so a daemon left running on a box does not quietly accumulate shells.
