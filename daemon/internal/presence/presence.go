@@ -36,6 +36,13 @@ type Selection struct {
 	End   Position `json:"end"`
 }
 
+// Viewport is the visible line range of the actor's active editor, 1-based and
+// inclusive on both ends, so a one-line window is {1,1}.
+type Viewport struct {
+	StartLine int `json:"start_line"`
+	EndLine   int `json:"end_line"`
+}
+
 type Actor struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
@@ -50,6 +57,10 @@ type State struct {
 	Cursor    *Position  `json:"cursor,omitempty"`
 	Selection *Selection `json:"selection,omitempty"`
 	Following *string    `json:"following,omitempty"`
+	// Viewport is what the actor can see, not where the caret is: the drawer
+	// paints it as a rect so a peer tells "reading line 40" from "idle at the
+	// top of the file".
+	Viewport *Viewport `json:"viewport,omitempty"`
 }
 
 // frame is the client→server wire shape (§3).
@@ -61,6 +72,7 @@ type frame struct {
 	Cursor    *Position  `json:"cursor"`
 	Selection *Selection `json:"selection"`
 	Following *string    `json:"following"`
+	Viewport  *Viewport  `json:"viewport"`
 }
 
 type entry struct {
@@ -193,7 +205,8 @@ func (m *Manager) OnClosed(c *hub.Client) {
 }
 
 func (m *Manager) upsert(c *hub.Client, f frame) {
-	st := State{Actor: f.Actor, File: f.File, Cursor: f.Cursor, Selection: f.Selection, Following: f.Following}
+	st := State{Actor: f.Actor, File: f.File, Cursor: f.Cursor, Selection: f.Selection,
+		Following: f.Following, Viewport: validViewport(f.Viewport)}
 	m.mu.Lock()
 	table := m.bySession[f.SessionID]
 	if table == nil {
@@ -204,6 +217,12 @@ func (m *Manager) upsert(c *hub.Client, f frame) {
 	if !existed {
 		table[f.Actor.ID] = &entry{State: st, lastSeen: m.nowFunc()}
 	} else {
+		// Absent is not zero: a cursor beat that carries no viewport must not
+		// blank the rect the peers are drawing, and a zeroed rect would look like
+		// the actor is reading the whole file.
+		if st.Viewport == nil {
+			st.Viewport = e.Viewport
+		}
 		e.State = st
 		e.lastSeen = m.nowFunc()
 	}
@@ -219,6 +238,16 @@ func (m *Manager) upsert(c *hub.Client, f frame) {
 	if !existed {
 		m.broadcastState(f.SessionID) // join → snapshot
 	}
+}
+
+// validViewport refuses nonsense rather than inventing a range from it: the
+// document's length is not checked because the daemon has no file here — the
+// client clamps against the model it is painting.
+func validViewport(v *Viewport) *Viewport {
+	if v == nil || v.StartLine < 1 || v.EndLine < v.StartLine {
+		return nil
+	}
+	return v
 }
 
 // Sweep evicts actors that have been silent past their TTL. Called by the
@@ -285,6 +314,7 @@ func (m *Manager) broadcastUpdate(sessionID string, st State) {
 		"type": "presence_update", "session_id": sessionID,
 		"actor": st.Actor, "file": st.File, "cursor": st.Cursor,
 		"selection": st.Selection, "following": st.Following,
+		"viewport": st.Viewport,
 	})
 	if err != nil {
 		return
