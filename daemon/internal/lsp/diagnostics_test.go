@@ -231,3 +231,40 @@ func TestDiagnosticsAreRetainedFromTheChildAndFoundByCwd(t *testing.T) {
 		return len(got) == 0
 	})
 }
+
+// A URI is not a path. Half of real checkouts live under a directory with a space in it, and the
+// fold prints this string to the model as the place the error is — so an undecoded value hands the
+// agent a file it cannot open, and quietly defeats the shortening to the session cwd as well.
+func TestRememberDiagnosticsDecodesTheURI(t *testing.T) {
+	pr := &proc{diags: map[string][]hosted.Diagnostic{}}
+	pr.rememberDiagnostics(json.RawMessage(`{"uri":"file:///repo/My%20Project/a.ts","diagnostics":[` +
+		`{"range":{"start":{"line":11,"character":3}},"severity":1,"message":"boom"}]}`))
+
+	pr.mu.Lock()
+	ds, ok := pr.diags["/repo/My Project/a.ts"]
+	keys := make([]string, 0, len(pr.diags))
+	for k := range pr.diags {
+		keys = append(keys, k)
+	}
+	pr.mu.Unlock()
+
+	if !ok {
+		t.Fatalf("the store is keyed by the percent-encoded path; the agent would be told to open a file that does not exist. keys=%v", keys)
+	}
+	if len(ds) != 1 || ds[0].Line != 12 || ds[0].Col != 4 || ds[0].Severity != 1 || ds[0].Message != "boom" {
+		t.Fatalf("the diagnostic itself changed on the way through the door: %+v", ds)
+	}
+}
+
+// A malformed escape is a weird filename, not a reason to stop reporting: keep the bytes we got.
+func TestRememberDiagnosticsKeepsAnUndecodableURI(t *testing.T) {
+	pr := &proc{diags: map[string][]hosted.Diagnostic{}}
+	pr.rememberDiagnostics(json.RawMessage(`{"uri":"file:///repo/100%zz/a.ts","diagnostics":[` +
+		`{"range":{"start":{"line":0,"character":0}},"message":"hmm"}]}`))
+	pr.mu.Lock()
+	_, ok := pr.diags["/repo/100%zz/a.ts"]
+	pr.mu.Unlock()
+	if !ok {
+		t.Fatal("a filename the decoder disliked lost its diagnostics entirely")
+	}
+}
