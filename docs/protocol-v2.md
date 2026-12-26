@@ -392,6 +392,12 @@ token, header or query param, as everywhere.
   shells count for nothing — `wait` closed the pty and the process is reaped — and are themselves
   forgotten once the idle window passes with nobody reattaching, so a week of crashed windows
   cannot end in a permanent refusal that tells you to close a terminal you cannot see.
+- *The table is bounded too.* "Running" is the right thing to cap for a person, but a finished
+  shell still holds a row and its replay ring until the reaper gets there, so the running-only cap
+  alone would let a `create → exit` loop grow the daemon without limit while its list looked nearly
+  empty. Past 512 records of any state, `POST /api/terminals` first forgets the oldest finished
+  shells — the same set the reaper would collect in half an hour, just early and under pressure —
+  and only answers 503 if what fills the table is shells that are genuinely still running.
 - *The directory question is asked twice, on purpose.* `root` goes through `resolveRoot`, which
   checks `fs_roots`. `session` answers "where does that session live" from the database without
   consulting them — for reads that is deliberate (opening a session's history is why `fs_roots` was

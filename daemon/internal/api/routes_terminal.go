@@ -125,6 +125,15 @@ type terminalCreateRequest struct {
 // production ever writes it.
 var terminalCap = 64
 
+// terminalMaxTracked bounds how many terminal RECORDS the table holds at once, running or not.
+// The running-only cap above is what a person deserves — a closed tab must not cost a slot — but
+// on its own it leaves len(byID) unbounded until the 30-minute idle reaper gets there, and every
+// corpse keeps its replay ring. A client stuck in a create→exit loop could therefore grow the
+// daemon without limit while its terminal list looked nearly empty, which is the opposite of what
+// a ceiling is for. Generous enough that nobody meets it by opening tabs; it exists to be hit by
+// a loop, not a workflow. A var like terminalCap so a test can drive it low.
+var terminalMaxTracked = 512
+
 // terminalPingInterval is how often the daemon asks a window whether it is still there. A var for
 // the same reason as the cap: a test proves the timeout drops a silent peer without waiting a
 // minute and a half. Two missed intervals is the tolerance — one lost ping on a flaky link should
@@ -187,6 +196,18 @@ func (s *Server) handleTerminalCreate(w http.ResponseWriter, r *http.Request) {
 	// code does not keep.
 	if !s.terminalDirAuthorized(dir) {
 		writeErr(w, http.StatusForbidden, "that directory is outside the configured roots")
+		return
+	}
+	// First the table, then the slots: a finished shell owns no pty and no process, so it must not
+	// deny anybody a working terminal — but it must not be free forever either. Make room by
+	// forgetting the corpses the reaper would forget in half an hour anyway, oldest death first, and
+	// only refuse if even that is not enough (a daemon full of shells that are still RUNNING).
+	if n := s.terminals.tracked(); n >= terminalMaxTracked {
+		s.terminals.forgetFinished(n - terminalMaxTracked + 1)
+	}
+	if n := s.terminals.tracked(); n >= terminalMaxTracked {
+		writeErr(w, http.StatusServiceUnavailable, fmt.Sprintf(
+			"this daemon is still holding %d finished terminals; close a tab or wait for them to be forgotten", n))
 		return
 	}
 	// A ceiling, because this daemon is meant to sit on a box for months and every shell costs a
@@ -503,6 +524,48 @@ func (m *terminalManager) list() []map[string]any {
 // detachment only — a terminal whose window is minimised for the limit is killed too, which is the
 // right trade against a daemon that quietly accumulates shells on somebody's box. Upgrade when a
 // liveness ping from the client can tell "minimised" from "gone".
+// tracked counts every record the table holds, running or finished. The cap on live shells is not
+// a bound on memory: a finished shell is no longer counted there but still keeps its row and its
+// replay ring until the reaper collects it.
+func (m *terminalManager) tracked() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.byID)
+}
+
+// forgetFinished drops the n oldest shells that have exited and have nobody watching, oldest
+// death first — the same set, and the same m.mu→t.mu order, the reaper uses, just early and under
+// pressure. What it costs the person is the scrollback of a tab they already closed: a finished
+// shell cannot be typed into, and its exit code was delivered the moment it left.
+func (m *terminalManager) forgetFinished(n int) {
+	if n <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for n > 0 {
+		var oldest *terminal
+		var oldestID string
+		for id, t := range m.byID {
+			t.mu.Lock()
+			eligible := t.exited && t.attached == nil
+			detached := t.detachedAt
+			t.mu.Unlock()
+			if !eligible {
+				continue
+			}
+			if oldest == nil || detached.Before(oldest.detachedAt) {
+				oldest, oldestID = t, id
+			}
+		}
+		if oldest == nil {
+			return // nothing finished left to forget; the caller decides whether to refuse
+		}
+		delete(m.byID, oldestID)
+		n--
+	}
+}
+
 func (m *terminalManager) reap(now time.Time, idle time.Duration) {
 	if idle <= 0 {
 		idle = 30 * time.Minute

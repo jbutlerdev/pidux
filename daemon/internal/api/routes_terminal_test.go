@@ -953,3 +953,67 @@ func terminalListed(t *testing.T, ts *httptest.Server, id string) bool {
 	}
 	return false
 }
+
+// TestTerminalCreateExitLoopCannotGrowTheTableForever is the other half of a running-only cap.
+//
+// Counting only RUNNING shells is right for the person — a closed tab must not cost a slot — but
+// the record stays in the table for up to the reaper's 30 minutes, still holding its replay ring.
+// Reviewing the cap change surfaced exactly that: 60 create/exit cycles all answered 201 while
+// len(byID) climbed without bound, so the daemon's memory grew while its terminal list looked
+// almost empty. A ceiling that a loop can walk past is not a ceiling; this drives one.
+func TestTerminalCreateExitLoopCannotGrowTheTableForever(t *testing.T) {
+	prevCap, prevTracked := terminalCap, terminalMaxTracked
+	terminalCap, terminalMaxTracked = 2, 6
+	defer func() { terminalCap, terminalMaxTracked = prevCap, prevTracked }()
+
+	dir := t.TempDir()
+	ts, _ := newFSTestServer(t, []string{dir})
+	defer ts.Close()
+
+	listCount := func() int {
+		req, err := http.NewRequest("GET", ts.URL+"/api/terminals", nil)
+		if err != nil {
+			t.Fatalf("request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer sekret")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("list: %v", err)
+		}
+		defer resp.Body.Close()
+		var page struct {
+			Terminals []map[string]any `json:"terminals"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+			t.Fatalf("decode list: %v", err)
+		}
+		return len(page.Terminals)
+	}
+
+	for i := 0; i < 30; i++ {
+		created := createTerminal(t, ts, map[string]any{"root": dir, "name": fmt.Sprintf("loop-%d", i)})
+		// (a) The person must never be locked out by corpses they cannot see. Refusing here would be
+		// the bug wearing a straight face: the slots are free, only the table is full. Asserted as
+		// "not refused" rather than a literal 201 — this route answers 200 today, and the point of
+		// the line is that no 503 came back, not which 2xx did.
+		if code, _ := created["__status"].(int); code < 200 || code >= 300 {
+			t.Fatalf("cycle %d: create refused (%d) while only finished shells were held: %v", i, code, created)
+		}
+		id, _ := created["id"].(string)
+
+		ws := attachTerminal(t, ts, id)
+		if err := ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"input","data":"exit 0\r"}`)); err != nil {
+			ws.Close()
+			t.Fatalf("cycle %d: input: %v", i, err)
+		}
+		readUntilExit(t, ws, "", 25*time.Second, true)
+		ws.Close()
+
+		// (b) And the table must stay bounded. This is the observable the person would use — the
+		// list the daemon itself serves — not an internal counter the code could fudge.
+		if n := listCount(); n > terminalMaxTracked {
+			t.Fatalf("cycle %d: the daemon is holding %d records, over its ceiling of %d — "+
+				"finished shells must be forgotten under pressure", i, n, terminalMaxTracked)
+		}
+	}
+}
