@@ -387,8 +387,11 @@ token, header or query param, as everywhere.
   stops reading (lid closed, Wi-Fi dead, half-open TCP) is hung up on instead of sitting in a
   blocked write while the pump stops draining the pty, the kernel buffer fills, and the program
   blocks on write — which would freeze the shell for the next window too.
-- *A ceiling, not a leak.* Past 64 live terminals, `POST /api/terminals` answers 503 with a message
-  that says what to do about it. This daemon is meant to sit on a box for months.
+- *A ceiling, not a leak.* Past 64 **running** shells, `POST /api/terminals` answers 503 with a
+  message that says what to do about it. This daemon is meant to sit on a box for months. Finished
+  shells count for nothing — `wait` closed the pty and the process is reaped — and are themselves
+  forgotten once the idle window passes with nobody reattaching, so a week of crashed windows
+  cannot end in a permanent refusal that tells you to close a terminal you cannot see.
 - *The directory question is asked twice, on purpose.* `root` goes through `resolveRoot`, which
   checks `fs_roots`. `session` answers "where does that session live" from the database without
   consulting them — for reads that is deliberate (opening a session's history is why `fs_roots` was
