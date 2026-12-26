@@ -53,7 +53,7 @@ regression (smoke, §Findings 5).
 | A4 | All file operations upstream | ✅ LIVE | probe4 C1–C23; `ui-probe3` A4 (explorer + editor read from the daemon host); smoke "a remote file opens in the real editor" |
 | A5 | All language servers upstream | ✅ LIVE | D1: `ensure` spawned `node …/fakels.mjs` **on the daemon host**; smoke: "completions come from a server the daemon spawned" |
 | A6 | All subagent processes upstream | ✅ LIVE | probe1 A6: pi wrote `agent-presence-….txt` on the daemon host; abort test G5b stopped a child **by pid** on that host |
-| A7 | Terminals run upstream | ❌ GAP | no terminal transport exists. Measured rather than assumed (`real-agent.mjs` opens a terminal on the `pidux://` folder and records what a person gets): **no shell opens at all**, so the failure mode that would be worse than absent — a local shell wearing the remote folder's clothes — is not what ships. The step fails if one ever appears |
+| A7 | Terminals run upstream | ✅ | the daemon owns the pty (`api/routes_terminal.go`, `api/pty_linux.go`, protocol-v2 §6) and the client only draws it: F1 → **pidux: Open a terminal on the remote folder**, plus a terminal profile. The proof asserts the one claim that separates it from a local shell wearing the folder's clothes — `echo $PPID` inside that shell is the **daemon's** pid, which no client-spawned shell can produce (`real-agent.mjs`). `Ctrl+\`` still opens a shell here, and the window says which is which. The shell is an allow-list (sh/bash/zsh/fish) and the directory goes through the same `resolveRoot` that gates every `/api/fs` read |
 | A8 | N daemons aggregated into one workbench | 🧪 TEST | e2e "panels" specs run two `piduxd` instances in one window (`openWorkbench([a, b])`); today's live window had one server |
 | A9 | LAN / Tailscale / Cloudflare edge transports | 🧪 TEST + 📖 CODE | LAN: everything in this audit. CF-Access service tokens sent by the client (`hubManager.ts:174`); Tailscale is the same HTTP path |
 | A10 | `src/vs/*` edits confined to `contrib/pidux/` for rebase parity | ⚠️ DEV | the fork now patches `chat/`, `sessions/`, `api/common/extHostLanguageModels.ts` and others — all gated behind named `PIDUX_*` constants, and `scripts/pidux-no-microsoft-junk.sh` fails CI if upstream re-adds what we removed |
@@ -78,7 +78,7 @@ regression (smoke, §Findings 5).
 | C1 | `stat` returns type, size, mtime, sha256 | ✅ LIVE | probe4 C1 |
 | C2 | `readdir` lists entries; `"."` is the root sentinel | ✅ LIVE | C2, C2b |
 | C3 | `read` returns text + sha256 of the bytes | ✅ LIVE | C3 (hash equals an independently computed content hash) |
-| C3b | `read` also carries `ETag: "<sha>"` | ❌ GAP | spec drew an ETag header; the build returns the hash in the body only. The client's CAS uses the body field, so behaviour is unaffected |
+| C3b | `read` also carries `ETag: "<sha>"` | ✅ | the sha the daemon computes for every read anyway *is* the ETag, and `If-None-Match` answers 304. The client revalidates from a bounded cache keyed server+root+path and stores the **post**-write sha, so a 304 cannot hand back bytes the person just overwrote; a `304` whose entry vanished mid-flight refetches rather than serving nothing |
 | C4 | Atomic write: temp file + `rename`, never truncate in place | ✅ LIVE + 🧪 TEST | C4 (200 + bytes on disk); `fsx.go` single write path, Go tests |
 | C5 | Stale `sha256` → `409 {"error":"conflict", sha256, mtime}` | ✅ LIVE | C5 — body carries the current hash **and** mtime, so the client can re-base |
 | C5b | No sha on an existing file is refused, never a blind overwrite | ✅ LIVE | C5b → `409` |
@@ -192,7 +192,7 @@ regression (smoke, §Findings 5).
 | G3 | Mode switch toggle in the strip | ✅ LIVE | palette "pidux: Switch a session between auto and involved"; 24 `.pidux-btn-mode` buttons showing the current mode; e2e "the mode switch reaches the daemon…" asserts the **daemon row** became `involved` |
 | G4 | Inline steering input submits corrective instructions | ✅ LIVE | F15 (steer) and the Chat composer; `buildSteerRequest` |
 | G5 | Abort → `SIGINT` to the agent subprocess | ✅ LIVE | UI G5/G5b: `.pidux-btn-abort` rendered **while** the agent ran (`status=running`), clicking it drove the daemon row to `idle`; REST `POST …/abort` also `200` |
-| G6 | Slash commands from `GET …/commands` in the command palette | ❌ GAP | daemon answers `200 {"commands":[{"name":"reload",…}]}`; **nothing in the IDE ever fetches it**. The chat participant advertises `/involved` and `/auto` instead |
+| G6 | Slash commands from `GET …/commands` in the command palette | ✅ | the hub asks (the daemon answered for a while and nobody did), and the answer becomes commands that send exactly the bytes typing `/name` in Chat sends, re-aimed at the session at click time. F1 → **pidux: Run a slash command from the agent…** lists them with the daemon's own descriptions — a listing rather than one palette row each, because the ext host's `registerCommand` drops the options argument and this fork's `ChatParticipant` has no assignable `commands` (they live on the contribution point) |
 | G7 | Streaming transcript drawer (stdout/stderr/model output) | ⚠️ DEV | removed on the operator's instruction: the Sessions pane is a list, Chat is the only place to talk. Proven by UI J7 (no composer/transcript classes in the pane) |
 | G8 | Server → root → session → **subagent** tree | ⚠️ DEV | sessions are listed flat with meta; `pidux-extensions/subagent.ts` publishes subagent state and the reducer folds it, but no nested sub-session tree is rendered |
 | G9 | Start a session from the IDE | ✅ LIVE | UI G9b: palette command took the daemon from 22 → 23 sessions; e2e asserts the daemon started it in the open folder |
@@ -211,7 +211,7 @@ regression (smoke, §Findings 5).
 | H3 | Explorer badges for files peers/agents are in | 📖 CODE | `groupByFile()` feeds badges; no live assertion today |
 | H4 | Presence rows in the pane | ✅ LIVE | UI H4: `.pidux-row-presence` present |
 | H5 | Follow-mode camera lock; local move disengages | 🧪 TEST | `follow.ts` (`startFollowing`, `stopFollowing`, `notePointerMove`, `isBroken`, `computeFollowScroll`) is unit-tested; the live click changed no observable state in my probe, so the *wiring* is not proven |
-| H6 | Viewport bounding boxes synchronised | ❌ GAP | not on the wire: the frame carries file/cursor/selection/following only |
+| H6 | Viewport bounding boxes synchronised | ✅ | on the wire and drawn: the frame carries the actor's visible line range (`presence.go`, `presenceOverlay/presenceViewport.ts`), with the protocol's rule that absent is not zero — a beat with no viewport leaves the last one standing rather than collapsing a drawer to a line nobody asked for |
 
 ## I. FIM inline completion (spec §4.7)
 
@@ -222,7 +222,7 @@ regression (smoke, §Findings 5).
 | I3 | `AbortController` cancels in-flight on new keystrokes | 🧪 TEST | `fimCompletion.test.ts` + `isAbortError` matching on `name` |
 | I4 | Prefix/suffix extraction from the cursor | ✅ LIVE | smoke round trip (stub sees the prompt it was promised) |
 | I5 | Cross-file / open-tab context enrichment | 📖 CODE | `buildPrompt(prefix, suffix, workspaceContext)` |
-| I6 | LSP diagnostics folded into the prompt | ❌ GAP | the spec's `<PRE> … // Diagnostics: … <SUF>` enrichment is not implemented |
+| I6 | LSP diagnostics folded into the prompt | ✅ | `hosted.Manager` folds the session's current diagnostics into the prompt as the spec's comment block, capped at the worst 40 with a count of what was left out, and leaves slash commands entirely alone (a block after `/skill:name` would land in its arguments). Line numbers are converted at the door so the model quotes the line the person sees. **The wiring is tested, not assumed**: the fold passed its own tests while nothing had ever called it |
 | I7 | OpenAI-compatible `/v1/completions`, streaming, FIM-encoded prompt | ✅ LIVE | stub endpoint; prompt uses `<fim_prefix>/<fim_suffix>/<fim_middle>` (⚠️ different tag names than the spec's `<PRE>/<SUF>/<MID>`, same idea). Deliberately **not** the daemon — `piduxd` has no completions route, by contract |
 | I8 | 250 ms first-token budget | 📏 UNMEASURED | no latency assertion exists anywhere. The stub returns instantly, so smoke proves the path, not the budget |
 
