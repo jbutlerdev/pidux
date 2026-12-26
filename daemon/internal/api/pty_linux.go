@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -71,7 +72,18 @@ func startTerminalChild(shell, cwd, slavePath string) (*exec.Cmd, error) {
 	cmd := exec.Command(shell)
 	cmd.Dir = cwd
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "PIDUX=1")
+	// The shell inherits the daemon's environment minus anything the daemon itself keeps secret.
+	// `os.Environ()` alone would hand every remote shell the operator's PIDUX_TOKEN (config.go
+	// reads it from the environment, so plenty of deployments set it) — one `env` command and the
+	// full daemon credential is in the transcript, which is exactly what a thin-client shell must
+	// not do. PATH, HOME and locale still come through: a shell that cannot find its binaries is
+	// not usable.
+	//
+	// shortcut: only the PIDUX_* namespace is stripped. Anything else the operator left in the
+	// daemon's environment (a cloud key, a git token) still travels to the shell; upgrade when the
+	// daemon owns a documented env contract for shells — an allow-list of keys, or a
+	// `shell_env` config block — rather than subtracting from whatever the process happens to hold.
+	cmd.Env = append(childBaseEnv(os.Environ()), "TERM=xterm-256color", "PIDUX=1")
 	// All three, not two: Setsid alone gives the child a session with no controlling terminal, and
 	// Ctty is only read when Setctty is set. Without it `sh` prints "can't access tty", job control
 	// dies, and Ctrl-C goes nowhere — the terminal looks fine until the first thing a person does
@@ -83,4 +95,17 @@ func startTerminalChild(shell, cwd, slavePath string) (*exec.Cmd, error) {
 	}
 	slave.Close()
 	return cmd, nil
+}
+
+// childBaseEnv is the daemon's environment with the daemon's own secrets removed. Case-insensitive
+// on the prefix because the point is to survive an operator who wrote pidux_token.
+func childBaseEnv(env []string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if len(kv) >= 6 && strings.EqualFold(kv[:6], "PIDUX_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }
