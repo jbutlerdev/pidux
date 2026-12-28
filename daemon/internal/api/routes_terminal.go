@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -181,15 +182,40 @@ type terminalTicket struct {
 // Note this route accepts NOTHING but a ticket: not `?token=`, not an Authorization header. No
 // fallback can be reintroduced quietly, because a fallback reopens the exact leak this closes.
 // (/ws and /ext/ws still accept `?token=` — see the note on authWS in server.go.)
+//
+// Two refusals live here and only one of them is a wrong secret. A dial that presents no ticket at
+// all — with or without the old `?token=` — is the URL shape of every pidux-ide packaged before the
+// ticket client: it has never heard of io-ticket, so "bad token" would send a person regenerating a
+// credential that was never the problem. That gets ioUpgradeRequired at 409 (the house "your request
+// is well formed, this daemon's state refuses it", as in the resize refusal). A dial that does
+// present a ticket and gets it wrong — forged, expired, spent, minted for another terminal — is the
+// genuine wrong-secret case and stays a plain 401.
 func (s *Server) authTicket(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !s.terminals.redeemTicket(r.URL.Query().Get("ticket"), r.PathValue("id")) {
+		ticket := r.URL.Query().Get("ticket")
+		if ticket == "" {
+			// Which old shape is dialing, for whoever is deciding when the skew is over. Never the
+			// token value and never the query string: the daemon's journal must not carry a secret,
+			// which is why logMiddleware logs path.Clean(r.URL.Path) instead of r.URL.
+			shape := "no ticket at all"
+			if r.URL.Query().Get("token") != "" {
+				shape = "?token= (pre-ticket client)"
+			}
+			log.Printf("terminal io refused for %s: dialed %s — an updated pidux-ide is required", r.PathValue("id"), shape)
+			writeErr(w, http.StatusConflict, ioUpgradeRequired)
+			return
+		}
+		if !s.terminals.redeemTicket(ticket, r.PathValue("id")) {
 			writeErr(w, http.StatusUnauthorized, "attach requires a fresh ?ticket= from POST /api/terminals/{id}/io-ticket")
 			return
 		}
 		h(w, r)
 	})
 }
+
+// ioUpgradeRequired names the fix in the client's own terms, because a bare 401 here read as "your
+// token is wrong" while the token was fine — what was missing was a client that asks for a ticket.
+const ioUpgradeRequired = "this daemon needs an updated pidux-ide to open a remote terminal: the io socket opens with a one-shot ?ticket= from POST /api/terminals/{id}/io-ticket and no longer accepts ?token= — update pidux-ide to a build that mints an io ticket"
 
 func (s *Server) handleTerminalIOTicket(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")

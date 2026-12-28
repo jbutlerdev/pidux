@@ -52,11 +52,14 @@ func TestTerminalIORequiresATicket(t *testing.T) {
 	defer ts.Close()
 	id := mustCreateTerminal(t, ts, dir)
 
-	if code := dialIO(t, ts, "/api/terminals/"+id+"/io", nil); code != 401 {
-		t.Errorf("ticketless attach got %d, want 401", code)
+	if code := dialIO(t, ts, "/api/terminals/"+id+"/io", nil); code != 409 {
+		// 409, not 401: a dial with no ticket is the pre-ticket client's shape and gets the upgrade
+		// sentence (see TestTerminalIOPreTicketClientIsToldToUpdate). Still a refusal — that is what
+		// this test is for.
+		t.Errorf("ticketless attach got %d, want 409", code)
 	}
-	if code := dialIO(t, ts, "/api/terminals/"+id+"/io", http.Header{"Authorization": []string{"Bearer sekret"}}); code != 401 {
-		t.Errorf("Authorization-header attach got %d, want 401 — the ticket is the only key this door takes", code)
+	if code := dialIO(t, ts, "/api/terminals/"+id+"/io", http.Header{"Authorization": []string{"Bearer sekret"}}); code != 409 {
+		t.Errorf("Authorization-header attach got %d, want 409 — the ticket is the only key this door takes", code)
 	}
 	if code := dialIO(t, ts, "/api/terminals/"+id+"/io?ticket=0000000000000000000000000000000000000000000000000000000000000000", nil); code != 401 {
 		t.Errorf("forged-ticket attach got %d, want 401", code)
@@ -68,15 +71,17 @@ func TestTerminalIORequiresATicket(t *testing.T) {
 
 // [Test] ?token= on /io is refused even when it is the real daemon token. This is the exact URL
 // shape that used to leak the full credential into proxy access logs; accepting it again — by
-// deleting the ticket check or by re-adding the old authWS wrapper — must fail here.
+// deleting the ticket check or by re-adding the old authWS wrapper — must fail here. The status is
+// the upgrade refusal rather than a plain 401 (that distinction is the next test's job); what this
+// one guards is that the token never opens the door: anything other than 101 is a refusal.
 func TestTerminalIORefusesTokenInQuery(t *testing.T) {
 	dir := t.TempDir()
 	ts, _ := newFSTestServer(t, []string{dir})
 	defer ts.Close()
 	id := mustCreateTerminal(t, ts, dir)
 
-	if code := dialIO(t, ts, "/api/terminals/"+id+"/io?token=sekret", nil); code != 401 {
-		t.Errorf("attach with the real bearer token in the query got %d, want 401 — the token must never open this door", code)
+	if code := dialIO(t, ts, "/api/terminals/"+id+"/io?token=sekret", nil); code != 409 {
+		t.Errorf("attach with the real bearer token in the query got %d, want 409 — the token must never open this door", code)
 	}
 }
 
