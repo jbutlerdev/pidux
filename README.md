@@ -98,8 +98,50 @@ piduxd token                  # print the API token
 ```
 
 Config lives in `~/.config/pidux/config.json`
-(`bind_addr`, `token`, `db_path`, `sessions_dir`). Environment overrides:
-`PIDUX_ADDR`, `PIDUX_TOKEN`, `PIDUX_DB`, `PI_SESSIONS_DIR`, `PIDUX_PI_BIN`.
+(`bind_addr`, `token`, `db_path`, `sessions_dir`, `pi_bin`, `attachments_dir`,
+`fs_roots`). Environment overrides: `PIDUX_ADDR`, `PIDUX_TOKEN`, `PIDUX_DB`,
+`PI_SESSIONS_DIR`, `PIDUX_PI_BIN`, `PIDUX_ATTACHMENTS_DIR`, `PIDUX_FS_ROOTS`.
+The env value always wins: a non-empty `PIDUX_FS_ROOTS` **replaces** the file's
+`fs_roots` list, it does not extend it (an empty value means unset).
+
+#### Which directories the daemon serves (`fs_roots`)
+
+`/api/fs/*` — the file surface the IDE browses — is **opt-in**. With no roots
+configured a client can only reach directories a session was already opened in;
+this is the step that bites, and it is the one setting that has to be set before
+anything looks like it works:
+
+```sh
+# $XDG_CONFIG_HOME/pidux/config.json when XDG_CONFIG_HOME is set, else this:
+mkdir -p ~/.config/pidux
+cat > ~/.config/pidux/config.json <<'EOF'
+{ "fs_roots": ["/home/you/src/myrepo"] }
+EOF
+```
+
+If the file already exists (the daemon writes one with a generated token on
+first start), add the key to it. Either way **restart `piduxd` afterwards** —
+the config is read once, at startup, and never re-read. Or name the roots where
+the daemon is started, which is the only way an env-only spawn gets any:
+`Environment=PIDUX_FS_ROOTS=/srv/a:/srv/b` in the unit (`:` on Linux, `;` on
+Windows). `piduxd` logs the active roots and which of the two sources decided
+them at startup.
+
+What a missing `fs_roots` looks like, so you recognise it instead of blaming the
+app: the folder in the Explorer carries a `!` badge and lists nothing, search
+finds nothing, and opening a file fails — while `/api/health`, login and the
+session list all work. The daemon simply answers `{"roots":[]}` and every
+`/api/fs/*` read behind it is refused. So confirm, on the daemon's own machine:
+
+```sh
+curl -s -H "authorization: Bearer $PIDUX_TOKEN" http://127.0.0.1:8790/api/fs/roots
+# {"roots":[]}                                          → config not read: wrong path, wrong key, or no restart
+# {"roots":[{"path":"/home/you/src/myrepo","name":"myrepo"}]}  → the folder will mount
+```
+
+Entries are absolute (a relative one resolves against the daemon's working
+directory, which is a trap worth avoiding), and a path is served by the longest
+root that contains it, so exporting both a project and a subtree of it works.
 
 ### Network binding
 

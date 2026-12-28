@@ -105,6 +105,16 @@ func main() {
 	if problem := cfg.SessionsDirProblem(); problem != "" {
 		log.Printf("warning: %s", problem)
 	}
+	// The same silent failure on the file surface, which is the one onboarding
+	// trips over: no roots means every /api/fs/* read is a 403, the Explorer
+	// carries a `!` badge and searches find nothing — while /api/health, login
+	// and the session list all work, so nothing looks broken. Name the source
+	// that decided, because there are two of them and the env one wins.
+	if len(cfg.FSRoots) == 0 {
+		log.Printf("warning: no filesystem roots (fs_roots in %s, or PIDUX_FS_ROOTS) — every /api/fs/* read is refused and the Explorer lists nothing; only directories a session was opened in are reachable. Confirm with GET /api/fs/roots", cfg.FSRootsSource)
+	} else {
+		log.Printf("filesystem roots from %s: %s", cfg.FSRootsSource, strings.Join(cfg.FSRoots, ", "))
+	}
 
 	hm := hosted.NewManager(d, h, tails, cfg.SessionsDir, piBin)
 	// Children run the review gate, which must be able to ask this daemon what

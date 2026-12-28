@@ -36,6 +36,15 @@ func newFSTestServer(t *testing.T, fsRoots []string) (*httptest.Server, *Server)
 		BindAddr:    "127.0.0.1:0",
 		FSRoots:     fsRoots,
 	}
+	return newFSTestServerWithCfg(t, cfg)
+}
+
+// Split out of newFSTestServer so a test can hand the server a config that came
+// out of config.Load() rather than a literal — the only way to prove an
+// environment-supplied fs_roots entry actually reaches the authorization check
+// instead of just landing in the struct.
+func newFSTestServerWithCfg(t *testing.T, cfg *config.Config) (*httptest.Server, *Server) {
+	t.Helper()
 	d, err := db.Open(cfg.DBPath)
 	if err != nil {
 		t.Fatal(err)
