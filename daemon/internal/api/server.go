@@ -245,6 +245,13 @@ func (s *Server) auth(h http.HandlerFunc) http.Handler {
 }
 
 func (s *Server) authWS(h http.HandlerFunc) http.Handler {
+	// Why /ws and /ext/ws still accept ?token= while the terminal io socket does not: these two are
+	// dialed by packaged apps already in the field — the shipped hubManager (`/ws?token=…`), the
+	// webui, the Android app — whose builds the daemon cannot reach, and no ticket endpoint exists
+	// for them to migrate to. Cutting them over here would silently break working clients. The io
+	// socket was cut because it has exactly one client, in this repo, migrating in the same release
+	// train. Upgrading /ws means shipping a ticket route plus updated clients FIRST, then deleting
+	// the query fallback from s.token here — not before.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.token(r) {
 			writeErr(w, http.StatusUnauthorized, "bad token")

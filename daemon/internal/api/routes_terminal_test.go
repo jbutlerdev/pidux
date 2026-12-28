@@ -41,11 +41,39 @@ func createTerminal(t *testing.T, ts *httptest.Server, body map[string]any) map[
 	return out
 }
 
-// attachTerminal opens the io websocket and returns the connection.
+// ioTicket mints a fresh attach ticket for a terminal the normal way — the Authorization header.
+func ioTicket(t *testing.T, ts *httptest.Server, id string) string {
+	t.Helper()
+	req, err := http.NewRequest("POST", ts.URL+"/api/terminals/"+id+"/io-ticket", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer sekret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("ticket: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("ticket mint refused: %d", resp.StatusCode)
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("ticket decode: %v", err)
+	}
+	ticket, _ := out["ticket"].(string)
+	if ticket == "" {
+		t.Fatalf("no ticket in %v", out)
+	}
+	return ticket
+}
+
+// attachTerminal opens the io websocket and returns the connection. Tickets are single-use, so
+// every attach mints its own — the helper cannot cache one and reuse it.
 func attachTerminal(t *testing.T, ts *httptest.Server, id string) *websocket.Conn {
 	t.Helper()
-	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/terminals/" + id + "/io"
-	conn, resp, err := websocket.DefaultDialer.Dial(url, http.Header{"Authorization": []string{"Bearer sekret"}})
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/terminals/" + id + "/io?ticket=" + ioTicket(t, ts, id)
+	conn, resp, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
 		t.Fatalf("attach %s: %v (%v)", id, err, resp)
 	}
