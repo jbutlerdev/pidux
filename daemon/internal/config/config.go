@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
 
 // Build information, stamped at link time by the release build:
@@ -21,7 +22,8 @@ var (
 )
 
 // Config is the daemon configuration, loaded from ~/.config/pidux/config.json
-// with environment overrides (PIDUX_ADDR, PIDUX_TOKEN, PIDUX_DB, PI_SESSIONS_DIR).
+// with environment overrides (PIDUX_ADDR, PIDUX_TOKEN, PIDUX_DB, PI_SESSIONS_DIR,
+// PIDUX_PI_BIN, PIDUX_ATTACHMENTS_DIR, PIDUX_FS_ROOTS).
 type Config struct {
 	// BindAddr is the host:port the daemon listens on.
 	BindAddr string `json:"bind_addr"`
@@ -40,7 +42,14 @@ type Config struct {
 	// FSRoots are the directories the /api/fs* surfaces may serve in addition
 	// to session cwds. Empty by default: an IDE can only see folders someone
 	// opened a session in until an admin opts a path in (protocol-v2 §roots).
+	// Set them in config.json under "fs_roots", or in PIDUX_FS_ROOTS (see Load:
+	// a non-empty PIDUX_FS_ROOTS REPLACES the file's list).
 	FSRoots []string `json:"fs_roots,omitempty"`
+	// FSRootsSource names where FSRoots came from — "PIDUX_FS_ROOTS" or the
+	// config.json path — so the startup log can name the source that decided.
+	// Provenance, not a setting: never serialised, or config.json would gain a
+	// key nobody reads back.
+	FSRootsSource string `json:"-"`
 }
 
 func home() string {
@@ -119,6 +128,41 @@ func Load() (*Config, error) {
 		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
 			return nil, err
 		}
+	}
+
+	// PIDUX_FS_ROOTS is the env source for fs_roots: the same values, the same
+	// rules. Precedence: **env wins — a non-empty PIDUX_FS_ROOTS replaces the
+	// config file's list, it does not extend it** (the same rule as every other
+	// PIDUX_* override here, and an operator who names the roots on the command
+	// line means exactly those, not those plus whatever a stale config.json
+	// exports — a file they may not be able to read). An empty value means unset,
+	// not "serve nothing".
+	//
+	// This changes only where the list comes from. Every check stays where it is
+	// — api.resolveRoot/canonicalDir, per request — so `..`, symlinks, plain
+	// files and missing directories are refused exactly as they are for a
+	// config-file entry. Adding a check here, or dropping one, moves the trust
+	// boundary.
+	//
+	// Applied after the write-back above on purpose: baking env-supplied roots
+	// into a first-start config.json would make one
+	// `PIDUX_FS_ROOTS=/tmp/x piduxd` export /tmp/x forever, with nothing to unset.
+	if v := os.Getenv("PIDUX_FS_ROOTS"); v != "" {
+		roots := make([]string, 0, 4)
+		for _, r := range filepath.SplitList(v) { // os.PathListSeparator: ':' / ';'
+			// An empty field must never reach FSRoots: canonicalDir("") resolves
+			// it to the daemon's cwd, so a trailing ":" would quietly export
+			// wherever piduxd happens to be running.
+			if r = strings.TrimSpace(r); r != "" {
+				roots = append(roots, r)
+			}
+		}
+		cfg.FSRoots = roots
+		cfg.FSRootsSource = "PIDUX_FS_ROOTS"
+	} else {
+		// No env list: the file decided — even when it decided nothing, which is
+		// the case the startup warning has to name a path for.
+		cfg.FSRootsSource = cfgPath
 	}
 	if err := os.MkdirAll(filepath.Dir(cfg.DBPath), 0o700); err != nil {
 		return nil, err
