@@ -60,8 +60,11 @@ func TestEnvOnlyFSRootsAuthorizeARead(t *testing.T) {
 	sep := string(filepath.ListSeparator)
 
 	// First: with nothing configured the same request is the 403 onboarding
-	// mistook for a broken IDE. Delete the no-roots branch in resolveRoot and
-	// this first half goes red (the read would succeed with no roots at all).
+	// mistook for a broken IDE. Two guards keep this shut, and this half only goes
+	// red if both are removed — the empty allow-list below does the refusing, the
+	// `no filesystem roots configured` branch above it only picks the message
+	// (measured: drop either one alone and it still answers 403). The second half
+	// goes red on its own the moment config.Load stops reading PIDUX_FS_ROOTS.
 	closed := loadFSCfg(t, "", "")
 	hsClosed, _ := newFSTestServerWithCfg(t, closed)
 	if len(closed.FSRoots) != 0 {
