@@ -1,7 +1,9 @@
 package api
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -71,6 +73,11 @@ type terminalManager struct {
 	byID      map[string]*terminal
 	reaperGen int
 
+	// ioTickets maps a minted ticket to the terminal it opens. Its own lock: a dial asks the ticket
+	// question, not the table question, and the two must not queue behind each other.
+	ticketMu  sync.Mutex
+	ioTickets map[string]terminalTicket
+
 	// The reaper's knobs live behind their own lock rather than on Server, because the sweep reads
 	// them on a timer and a test (or a future settings route) writes them. Untyped fields read
 	// across goroutines is a data race, and `go test -race` said so the first time.
@@ -81,10 +88,52 @@ type terminalManager struct {
 
 func newTerminalManager() *terminalManager {
 	return &terminalManager{
-		byID:     map[string]*terminal{},
-		idle:     30 * time.Minute,
-		interval: 15 * time.Second,
+		byID:      map[string]*terminal{},
+		ioTickets: map[string]terminalTicket{},
+		idle:      30 * time.Minute,
+		interval:  15 * time.Second,
 	}
+}
+
+// mintTicket hands out a random, terminal-scoped key for one io handshake. crypto/rand, because a
+// guessable ticket is the bearer token back again through a side door.
+func (tm *terminalManager) mintTicket(terminalID string) (string, time.Time, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", time.Time{}, err
+	}
+	ticket := hex.EncodeToString(buf)
+	expires := time.Now().Add(terminalTicketTTL)
+	tm.ticketMu.Lock()
+	tm.ioTickets[ticket] = terminalTicket{terminalID: terminalID, expires: expires}
+	tm.ticketMu.Unlock()
+	return ticket, expires, nil
+}
+
+// redeemTicket consumes a ticket: the first successful validation deletes it, so a second dial
+// with the same string — someone who lifted it off a proxy log mid-handshake — is refused. A wrong
+// ticket (unknown, expired, or minted for another terminal) is refused the same way, and a ticket
+// redeemed against the wrong terminal is consumed anyway rather than left for a retry.
+func (tm *terminalManager) redeemTicket(ticket, terminalID string) bool {
+	if ticket == "" {
+		return false
+	}
+	now := time.Now()
+	tm.ticketMu.Lock()
+	defer tm.ticketMu.Unlock()
+	// Expired entries die on redemption as well as at mint: a daemon that mints once and never
+	// again must not keep a dead ticket — or, read the other way, keep honouring one.
+	for k, v := range tm.ioTickets {
+		if now.After(v.expires) {
+			delete(tm.ioTickets, k)
+		}
+	}
+	t, ok := tm.ioTickets[ticket]
+	if !ok {
+		return false
+	}
+	delete(tm.ioTickets, ticket)
+	return t.terminalID == terminalID && now.Before(t.expires)
 }
 
 // setTerminalReapTiming changes when detached shells are given back, and restarts the sweep so the
@@ -104,7 +153,56 @@ func (s *Server) registerTerminalRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/terminals", s.auth(s.handleTerminalList))
 	mux.Handle("DELETE /api/terminals/{id}", s.auth(s.handleTerminalDelete))
 	mux.Handle("POST /api/terminals/{id}/resize", s.auth(s.handleTerminalResize))
-	mux.Handle("GET /api/terminals/{id}/io", s.authWS(s.handleTerminalIO))
+	mux.Handle("POST /api/terminals/{id}/io-ticket", s.auth(s.handleTerminalIOTicket))
+	mux.Handle("GET /api/terminals/{id}/io", s.authTicket(s.handleTerminalIO))
+}
+
+// ---------- io tickets ----------
+
+// terminalTicketTTL is how long a minted io ticket stays valid. Its whole job is one WebSocket
+// handshake — the client POSTs for a ticket and dials immediately — so fifteen seconds is many
+// times a normal round trip, while a ticket that leaked into a proxy access log is worthless to
+// whoever reads that log a minute later. A var for the same reason as terminalCap: a test proves
+// expiry fires without sleeping a production lifetime.
+var terminalTicketTTL = 15 * time.Second
+
+type terminalTicket struct {
+	terminalID string
+	expires    time.Time
+}
+
+// authTicket guards the io websocket with a short-lived, single-use, terminal-scoped ticket from
+// POST /api/terminals/{id}/io-ticket rather than the daemon's bearer token.
+//
+// This is the closed version of the shortcut that used to put the full daemon credential in a URL
+// query: a browser WebSocket cannot set Authorization, so the token rode in `?token=`, onto the
+// request line that nginx-on-NPM and Cloudflare Access write to their access logs. The ticket is
+// scoped to one terminal, dies in seconds, and works once — a logged one buys an attacker nothing.
+// Note this route accepts NOTHING but a ticket: not `?token=`, not an Authorization header. No
+// fallback can be reintroduced quietly, because a fallback reopens the exact leak this closes.
+// (/ws and /ext/ws still accept `?token=` — see the note on authWS in server.go.)
+func (s *Server) authTicket(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !s.terminals.redeemTicket(r.URL.Query().Get("ticket"), r.PathValue("id")) {
+			writeErr(w, http.StatusUnauthorized, "attach requires a fresh ?ticket= from POST /api/terminals/{id}/io-ticket")
+			return
+		}
+		h(w, r)
+	})
+}
+
+func (s *Server) handleTerminalIOTicket(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.terminals.lookup(id) == nil {
+		writeErr(w, http.StatusNotFound, "terminal not found")
+		return
+	}
+	ticket, expires, err := s.terminals.mintTicket(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "could not mint an io ticket")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ticket": ticket, "expires_at": expires.UTC().Format(time.RFC3339Nano)})
 }
 
 type terminalCreateRequest struct {
