@@ -40,6 +40,7 @@ import dev.pidux.ui.SessionListScreen
 import dev.pidux.ui.SettingsScreen
 import dev.pidux.ui.DisplayScreen
 import dev.pidux.ui.VoiceScreen
+import dev.pidux.ui.SubagentsScreen
 import dev.pidux.ui.EditorScreen
 import dev.pidux.svc.PiduxService
 import kotlinx.coroutines.flow.first
@@ -369,9 +370,11 @@ class MainActivity : ComponentActivity() {
                                         onBack = { overlay = null },
                                         onDisplay = { overlay = "display" },
                                         onVoice = { overlay = "voice" },
+                                        onSubagents = { overlay = "subagents" },
                                     )
                                     "display" -> DisplayScreen(onBack = { overlay = "settings" })
                                     "voice" -> VoiceScreen(onBack = { overlay = "settings" })
+                                    "subagents" -> SubagentsScreen(onBack = { overlay = "settings" })
                                     "new" -> NewSessionScreen(
                                         onBack = { overlay = null },
                                         onCreated = { sid, id -> detail = sid to id; overlay = null },
@@ -465,13 +468,17 @@ class MainActivity : ComponentActivity() {
                                     }
                                 }, onBack = { nav.popBackStack() },
                                    onDisplay = { nav.navigate("display") },
-                                   onVoice = { nav.navigate("voice") })
+                                   onVoice = { nav.navigate("voice") },
+                                   onSubagents = { nav.navigate("subagents") })
                             }
                             composable("display") {
                                 DisplayScreen(onBack = { nav.popBackStack() })
                             }
                             composable("voice") {
                                 VoiceScreen(onBack = { nav.popBackStack() })
+                            }
+                            composable("subagents") {
+                                SubagentsScreen(onBack = { nav.popBackStack() })
                             }
                             composable(
                                 "call/{sid}?sessionId={sessionId}&cwd={cwd}",

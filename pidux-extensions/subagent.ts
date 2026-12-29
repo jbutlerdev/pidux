@@ -42,19 +42,31 @@ const COMPONENT_ID = "subagent";
 const MAX_RUNNING = 8; // runaway-model guard, not a tuning knob
 const KEEP_FINISHED = 4; // finished rows kept on the card
 const MAX_TASK = 4000; // chars of task text accepted
-const MAX_OUTPUT = 8000; // chars of subagent output handed back to the model
+// No output cap: the report is handed back whole. Truncating it threw away
+// exactly the context a subagent exists to fetch, and the file-handoff path
+// (name a file in the task) covers the outputs that would swamp a session.
 const UPDATE_MS = 1500; // card repaint throttle
 
 export interface AgentDef {
   /** One line for the model and the card. */
   about: string;
-  /** "provider/modelId"; omit to inherit the dispatching session's model. */
-  model?: string;
+  /** Built-in default profile ("default" | "quick" | ...). The daemon's
+   *  mapping can override it per agent; an explicit `model` at dispatch
+   *  beats both. Omit to use "default". */
+  profile?: string;
   thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
   prompt: string;
   /** Replace pi's system prompt (lean) instead of appending to it. */
   replace?: boolean;
 }
+
+/** Fallback model mapping, used only when the daemon cannot be reached
+ *  (a plain pi terminal with no daemon). The daemon's /api/subagents/config
+ *  is authoritative whenever it answers. */
+export const DEFAULT_PROFILES: Record<string, string> = {
+  default: "spark/qwen3.8-sglang",
+  quick: "glimmer/muse-glimmer-1.5-30b",
+};
 
 // Specialists differ only by prompt. Every child gets pi's full toolset —
 // read, bash, write, edit, skills, repo context files; nothing here limits
@@ -63,6 +75,7 @@ export interface AgentDef {
 export const AGENTS: Record<string, AgentDef> = {
   scout: {
     about: "fast recon: finds code, files and call sites, reports compressed context",
+    profile: "quick",
     thinking: "off",
     replace: true,
     prompt:
@@ -100,9 +113,8 @@ export const AGENTS: Record<string, AgentDef> = {
       "- `ARTIFACT: <absolute path>` as the first line\n" +
       "- 5-10 bullets answering the question, each ending with its source URL\n" +
       "- `GAPS:` what you could not establish, and `CONFIDENCE: high|medium|low`\n" +
-      "Your reply is capped at ~8000 chars and your caller sees ONLY that reply — anything not " +
-      "written to the artifact file is lost. Put the substance in the file: exact numbers, quotes, " +
-      "comparison tables, the full annotated source list.",
+      "Your reply is the only part your caller sees, so keep it to that summary; put the substance " +
+      "in the file: exact numbers, quotes, comparison tables, the full annotated source list.",
   },
   reviewer: {
     about: "code review of a diff or files: correctness, safety, load, missing tests",
@@ -224,10 +236,7 @@ export function applyEvent(r: Run, ev: any): void {
       if (b && (b.type === "toolCall" || b.type === "toolUse") && b.name) r.last = b.name;
     }
     const t = textOf(m).trim();
-    // Cap what the report can inject into the parent's context: a scout that
-    // dumps files must not blow up the session that dispatched it. Its prompt
-    // asks for the answer up front, so the head is the valuable part.
-    if (t) r.answer = t.length > MAX_OUTPUT ? t.slice(0, MAX_OUTPUT) + "\n\n(subagent output truncated)" : t;
+    if (t) r.answer = t; // whole answer, untruncated — see the MAX_OUTPUT note above
     if (m.stopReason === "error" && m.errorMessage) r.error = m.errorMessage;
   } else if (m.role === "toolResult") {
     r.last = "result";
@@ -298,6 +307,85 @@ export function childArgs(def: AgentDef, modelSpec = ""): string[] {
   if (def.thinking) args.push("--thinking", def.thinking);
   args.push(def.replace ? "--system-prompt" : "--append-system-prompt", def.prompt);
   return args;
+}
+
+export interface SubagentConfig {
+  profiles: Record<string, string>;
+  agents: Record<string, string>;
+}
+
+export const BUILTIN_CONFIG: SubagentConfig = {
+  profiles: { ...DEFAULT_PROFILES },
+  agents: { scout: "quick", reviewer: "default", researcher: "default" },
+};
+
+/**
+ * The daemon's model mapping (GET /api/subagents/config), cached for a
+ * minute so a burst of dispatches does not hammer it. Any failure — no
+ * daemon, no token, a 404 on an old build — falls back to the last good
+ * copy, then to BUILTIN_CONFIG. A subagent must still dispatch when the
+ * daemon is down; it just runs on the built-in mapping.
+ */
+let cfgCache: { at: number; cfg: SubagentConfig } | undefined;
+export async function fetchSubagentConfig(): Promise<SubagentConfig> {
+  if (cfgCache && Date.now() - cfgCache.at < 60_000) return cfgCache.cfg;
+  try {
+    const base = (process.env.PIDUX_URL || "http://127.0.0.1:8790").replace(/\/+$/, "");
+    const token = process.env.PIDUX_TOKEN || daemonToken();
+    if (!token) throw new Error("no daemon token");
+    const res = await fetch(`${base}/api/subagents/config`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) throw new Error(`daemon answered ${res.status}`);
+    const body = (await res.json()) as Partial<SubagentConfig>;
+    const cfg: SubagentConfig = {
+      profiles: body.profiles ?? {},
+      agents: body.agents ?? {},
+    };
+    cfgCache = { at: Date.now(), cfg };
+    return cfg;
+  } catch {
+    return cfgCache?.cfg ?? BUILTIN_CONFIG;
+  }
+}
+
+/** Token from ~/.config/pidux/config.json, the same place pidux.ts looks
+ *  for attached sessions. */
+function daemonToken(): string | undefined {
+  try {
+    const dir = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+    return JSON.parse(fs.readFileSync(path.join(dir, "pidux", "config.json"), "utf8"))?.token;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve what model a dispatch runs on. Order: an explicit `model` at
+ * dispatch (a profile name, or a raw "provider/model"); the daemon's
+ * per-agent profile; the agent's built-in profile; then "default"; then
+ * the dispatching session's own model. An explicit name that matches
+ * neither a profile nor a provider/model spec is an error, not a silent
+ * fallback — a typo there would run the wrong model with no sign of it.
+ * A missing *agent* profile (config mid-edit) degrades gracefully instead.
+ */
+export function resolveModelSpec(
+  agent: string,
+  def: AgentDef,
+  explicit: string,
+  cfg: SubagentConfig,
+  inherit: string,
+): string | { error: string } {
+  if (explicit) {
+    if (cfg.profiles[explicit]) return cfg.profiles[explicit];
+    if (explicit.includes("/")) return explicit;
+    return { error: `pidux_subagent: unknown model profile "${explicit}" (available: ${Object.keys(cfg.profiles).join(", ") || "none"}; or pass a provider/model spec)` };
+  }
+  const profile = cfg.agents[agent] || def.profile || "default";
+  if (cfg.profiles[profile]) return cfg.profiles[profile];
+  if (profile !== "default" && cfg.profiles.default) return cfg.profiles.default;
+  return inherit;
 }
 
 /** One stdin command for the child (rpc mode is newline-delimited JSON). */
@@ -580,9 +668,8 @@ export default function (pi: ExtensionAPI) {
     return { command: "pi", args };
   }
 
-  function start(r: Run, def: AgentDef, ctx: ExtensionContext) {
-    const spec = def.model || (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "");
-    const inv = piInvocation(childArgs(def, spec));
+  function start(r: Run, def: AgentDef, modelSpec: string) {
+    const inv = piInvocation(childArgs(def, modelSpec));
     let proc: ChildProcess;
     try {
       proc = spawn(inv.command, inv.args, {
@@ -639,9 +726,11 @@ export default function (pi: ExtensionAPI) {
       "own pi process (no session file, no chat) while you keep working; when it finishes, its " +
       "report arrives as a new user message that wakes you up. It has pi's full toolset — bash, " +
       "write, edit, skills — so for context too large for a reply, name a file in the task for it " +
-      "to write and cite. While it runs you can steer it: action=steer {id, message} queues an " +
-      "instruction that reaches it after its current tool batch, and action=abort {id} stops the " +
-      "run but still brings back what it found. Never wait for, poll, or re-run " +
+      "to write and cite. Which model runs it is a profile: pass model as a profile name (quick, " +
+      "default, deep, ...) or a raw provider/model spec; omit it and the agent's profile from " +
+      "Settings → Subagents applies. While it runs you can steer it: action=steer {id, message} " +
+      "queues an instruction that reaches it after its current tool batch, and action=abort {id} " +
+      "stops the run but still brings back what it found. Never wait for, poll, or re-run " +
       "the tool to check on it. Use it when the work would flood your context or take minutes. " +
       "Agents: " +
       Object.entries(AGENTS)
@@ -655,6 +744,7 @@ export default function (pi: ExtensionAPI) {
       cwd: Type.Optional(Type.String({ description: "working directory for the subagent (start; default: this session's cwd)" })),
       id: Type.Optional(Type.String({ description: "run id (steer | abort | kill)" })),
       message: Type.Optional(Type.String({ description: "the instruction to inject (steer)" })),
+      model: Type.Optional(Type.String({ description: "profile name (quick, default, ...) or a raw provider/model spec — overrides the agent's profile (start)" })),
     }),
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       lastCtx = ctx;
@@ -728,6 +818,9 @@ export default function (pi: ExtensionAPI) {
           isError: true,
         };
       }
+      const inherit = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : "";
+      const resolved = resolveModelSpec(name, def, String(params?.model ?? "").trim(), await fetchSubagentConfig(), inherit);
+      if (typeof resolved !== "string") return err(resolved.error);
 
       const r: Run = {
         id: `sa_${++seq}`,
@@ -751,12 +844,12 @@ export default function (pi: ExtensionAPI) {
           if (old.status !== "running") runs.delete(id);
         }
       }
-      start(r, def, ctx);
+      start(r, def, resolved);
       paint(true);
 
       return text(
-        `${r.id}: ${name} running in the background. Its response arrives later as a user message; ` +
-          `keep working and do not poll for it.`,
+        `${r.id}: ${name} running in the background${resolved ? ` on ${resolved}` : ""}. ` +
+          `Its response arrives later as a user message; keep working and do not poll for it.`,
       );
     },
   });

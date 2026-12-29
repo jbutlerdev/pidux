@@ -62,6 +62,7 @@ fun SettingsScreen(
     onBack: (() -> Unit)? = null,
     onDisplay: (() -> Unit)? = null,
     onVoice: (() -> Unit)? = null,
+    onSubagents: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -483,6 +484,18 @@ fun SettingsScreen(
                 trailingContent = { Text("›", style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant) },
                 modifier = Modifier.clickable { onVoice?.invoke() },
+            )
+
+            // ---------------- subagents (own page) ----------------
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(8.dp))
+            ListItem(
+                headlineContent = { Text("Subagents") },
+                supportingContent = { Text("which model each background subagent runs on") },
+                trailingContent = { Text("›", style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                modifier = Modifier.clickable { onSubagents?.invoke() },
             )
 
             Text("Notifications", style = MaterialTheme.typography.titleMedium)
@@ -1040,6 +1053,147 @@ fun VoiceScreen(onBack: () -> Unit) {
                     }) { Text("Test voice") }
                 }
             }
+        }
+    }
+}
+
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+@Composable
+fun SubagentsScreen(onBack: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val servers by PiduxRepo.serverConfigs.collectAsState()
+    val serverId = remember { mutableStateOf(servers.firstOrNull { it.usable }?.id) }
+    if (serverId.value == null) serverId.value = servers.firstOrNull { it.usable }?.id
+    val server = servers.firstOrNull { it.id == serverId.value }
+
+    // The mapping is server-owned (GET/PUT /api/subagents/config): one table
+    // for every device and every pi process dispatching children.
+    data class ProfileRow(val name: String, val spec: String)
+    var saved by remember { mutableStateOf<dev.pidux.api.SubagentCfg?>(null) }
+    var rows by remember { mutableStateOf<List<ProfileRow>>(emptyList()) }
+    var agentSel by remember { mutableStateOf<Map<String, String>>(emptyMap()) } // "" = built-in default
+    var saving by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(serverId.value) {
+        val s = server ?: return@LaunchedEffect
+        val c = PiduxRepo.apiFor(s.id).subagentConfig() ?: return@LaunchedEffect
+        saved = c
+        rows = c.profiles.entries.sortedBy { it.key }.map { ProfileRow(it.key, it.value) }
+        agentSel = c.agents
+        status = null
+    }
+
+    Scaffold(topBar = {
+        TopAppBar(title = { Text("Subagents") }, navigationIcon = {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+        })
+    }) { pad ->
+        Column(
+            Modifier.fillMaxSize().padding(pad).padding(24.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                "Which model each kind of background subagent runs on. A profile is a name " +
+                    "(quick, default, deep, ...) mapped to a provider/model spec. Dispatch with " +
+                    "model=\"quick\" to override per run.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Text("Profiles", style = MaterialTheme.typography.titleMedium)
+            rows.forEachIndexed { i, row ->
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = row.name, singleLine = true, label = { Text("name") },
+                        modifier = Modifier.weight(0.8f),
+                        onValueChange = { rows = rows.mapIndexed { j, r -> if (j == i) r.copy(name = it) else r } },
+                    )
+                    OutlinedTextField(
+                        value = row.spec, singleLine = true, label = { Text("provider/model") },
+                        modifier = Modifier.weight(1.6f),
+                        onValueChange = { rows = rows.mapIndexed { j, r -> if (j == i) r.copy(spec = it) else r } },
+                    )
+                    IconButton(onClick = { rows = rows.filterIndexed { j, _ -> j != i } }) {
+                        Icon(Icons.Default.Delete, "Remove profile")
+                    }
+                }
+            }
+            TextButton(onClick = { rows = rows + ProfileRow("new-profile", "") }) {
+                Icon(Icons.Default.Add, null); Text("Add profile")
+            }
+
+            Text("Default profile per agent", style = MaterialTheme.typography.titleMedium)
+            listOf("scout", "reviewer", "researcher").forEach { agent ->
+                var menu by remember(agent) { mutableStateOf(false) }
+                val sel = agentSel[agent] ?: ""
+                val resolved = rows.firstOrNull { it.name == sel }?.spec
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(agent, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+                        Box {
+                            TextButton(onClick = { menu = true }) {
+                                Text(if (sel.isBlank()) "built-in default" else sel + "  ▾")
+                            }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text("built-in default") }, onClick = {
+                                    agentSel = agentSel + (agent to ""); menu = false
+                                })
+                                rows.filter { it.name.isNotBlank() }.forEach { r ->
+                                    DropdownMenuItem(text = { Text(r.name) }, onClick = {
+                                        agentSel = agentSel + (agent to r.name); menu = false
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        if (resolved.isNullOrBlank()) "falls back to the built-in profile, then your model"
+                        else "runs on $resolved",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            status?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            Button(
+                onClick = {
+                    val s = server ?: return@Button
+                    val bad = rows.firstOrNull { it.name.isBlank() || it.spec.isBlank() || !it.spec.contains('/') }
+                    if (bad != null) {
+                        status = "Every profile needs a name and a provider/model spec, e.g. spark/qwen3.8-sglang."
+                        return@Button
+                    }
+                    saving = true; status = null
+                    scope.launch {
+                        val newProfiles = rows.associate { it.name to it.spec }
+                        val old = saved
+                        fun diff(new: Map<String, String>, oldMap: Map<String, String>): Map<String, String> =
+                            (new.keys + oldMap.keys).toSortedSet().associateWith { k ->
+                                when {
+                                    new[k] == oldMap[k] -> return@associateWith null
+                                    k in new -> new[k]!!
+                                    else -> ""
+                                }
+                            }.filterValues { it != null }.mapValues { it.value!! }
+                        val result = PiduxRepo.apiFor(s.id).subagentConfigSet(
+                            profiles = diff(newProfiles, old?.profiles ?: emptyMap()),
+                            agents = diff(agentSel.filterValues { it.isNotBlank() }, old?.agents ?: emptyMap()),
+                        )
+                        saving = false
+                        if (result != null) {
+                            saved = result
+                            rows = result.profiles.entries.sortedBy { it.key }.map { ProfileRow(it.key, it.value) }
+                            agentSel = result.agents
+                            status = "Saved. New subagents pick this up immediately."
+                        } else {
+                            status = "Save failed — check the daemon is reachable."
+                        }
+                    }
+                },
+                enabled = !saving && saved != null,
+            ) { Text(if (saving) "Saving…" else "Save") }
         }
     }
 }

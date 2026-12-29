@@ -13,6 +13,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import subagentDefault, {
   AGENTS,
+  BUILTIN_CONFIG,
+  resolveModelSpec,
   applyEvent,
   cardTree,
   childArgs,
@@ -123,12 +125,14 @@ test("cardTree gives every row a plain-text fallback the app can degrade to", ()
   assert.match(tree.children[1].text, /1m01s/);
 });
 
-test("a huge subagent answer is capped before it can flood the parent session", () => {
+test("a huge subagent answer is handed back whole", () => {
+  // No cap: truncating the report throws away the context a subagent exists
+  // to fetch. A dump that big belongs in a file the task names, but if the
+  // child writes it in the reply, the parent gets all of it.
   const r = run();
   applyEvent(r, assistant("x".repeat(50_000)));
-  assert.ok((r.answer || "").length < 9000, `answer not capped: ${r.answer?.length}`);
-  assert.match(r.answer, /truncated/);
-  assert.ok(reportText(r).length < 12_000, "the wake-up message must stay bounded");
+  assert.equal((r.answer || "").length, 50_000);
+  assert.ok(reportText(r).includes("x".repeat(49_000)));
 });
 
 test("the report gives the parent only the response — never the task it sent", () => {
@@ -248,6 +252,35 @@ test("a child is marked, and a marked child registers nothing with anything", ()
     delete process.env.PIDUX_SUBAGENT_CHILD;
   }
   assert.deepStrictEqual(touched, [], "a subagent's extensions touched the pi API: " + touched.length);
+});
+
+test("model resolution: explicit profile, raw spec, agent default, fallbacks", () => {
+  const cfg = {
+    profiles: { quick: "glimmer/muse-glimmer-1.5-30b", default: "spark/qwen3.8-sglang", deep: "proxy/fireworks/x" },
+    agents: { scout: "quick", reviewer: "default", researcher: "deep" },
+  };
+  const inherit = "anthropic/claude-opus-5";
+  // explicit beats everything
+  assert.equal(resolveModelSpec("scout", AGENTS.scout, "deep", cfg, inherit), "proxy/fireworks/x");
+  assert.equal(resolveModelSpec("scout", AGENTS.scout, "custom/model", cfg, inherit), "custom/model");
+  // a typo'd profile name is an error, not a silent fallback to the parent model
+  const bad = resolveModelSpec("scout", AGENTS.scout, "quik", cfg, inherit);
+  assert.ok(typeof bad !== "string" && /unknown model profile/.test(bad.error));
+  // daemon per-agent profile wins over the built-in one
+  assert.equal(resolveModelSpec("researcher", AGENTS.researcher, "", cfg, inherit), "proxy/fireworks/x");
+  // built-in agent profile, then "default", then the parent's model
+  assert.equal(resolveModelSpec("scout", { ...AGENTS.scout }, "", { profiles: cfg.profiles, agents: {} }, inherit), "glimmer/muse-glimmer-1.5-30b");
+  assert.equal(resolveModelSpec("reviewer", { ...AGENTS.reviewer }, "", { profiles: cfg.profiles, agents: {} }, inherit), "spark/qwen3.8-sglang");
+  assert.equal(resolveModelSpec("reviewer", { ...AGENTS.reviewer }, "", { profiles: {}, agents: {} }, inherit), inherit);
+  // a missing agent profile (config mid-edit) degrades to "default", not to nothing
+  assert.equal(resolveModelSpec("scout", { ...AGENTS.scout }, "", { profiles: { default: "spark/qwen3.8-sglang" }, agents: { scout: "gone" } }, inherit), "spark/qwen3.8-sglang");
+});
+
+test("built-in config seeds quick and default, and no deep", () => {
+  assert.equal(BUILTIN_CONFIG.profiles.quick, "glimmer/muse-glimmer-1.5-30b");
+  assert.equal(BUILTIN_CONFIG.profiles.default, "spark/qwen3.8-sglang");
+  assert.ok(!("deep" in BUILTIN_CONFIG.profiles), "deep is user-configured, not seeded with a guess");
+  assert.equal(BUILTIN_CONFIG.agents.scout, "quick");
 });
 
 test("the card is closable only when nothing is running", () => {

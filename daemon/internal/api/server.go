@@ -28,6 +28,7 @@ import (
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
 	"github.com/jbutlerdev/pidux/daemon/internal/goals"
 	"github.com/jbutlerdev/pidux/daemon/internal/hosted"
+	"github.com/jbutlerdev/pidux/daemon/internal/subagents"
 	"github.com/jbutlerdev/pidux/daemon/internal/hub"
 	"github.com/jbutlerdev/pidux/daemon/internal/ingest"
 	"github.com/jbutlerdev/pidux/daemon/internal/lsp"
@@ -77,6 +78,9 @@ type Server struct {
 
 	// ttsS is the server-side speech engine (config, cache, prefetch worker).
 	ttsS *tts.Service
+
+	// subagents is the pidux_subagent model mapping (Settings → Subagents).
+	subagents *subagents.Service
 
 	// Remote terminals (requirements A7): the daemon owns the ptys so a window on a `pidux://`
 	// folder gets that machine's shell, and the reaper gives back the ones nobody came back for.
@@ -131,6 +135,9 @@ func New(cfg *config.Config, d *db.DB, h *hub.Hub, t *tail.Manager, hm *hosted.M
 	// ~/.local/share/pidux by default.
 	dataDir := filepath.Dir(cfg.DBPath)
 	srv.ttsS = tts.New(filepath.Join(dataDir, "tts.json"), filepath.Join(dataDir, "tts-cache"))
+	// The subagent model mapping lives next to the TTS config, so a mapping
+	// edited from the phone reaches every pi process dispatching children.
+	srv.subagents = subagents.New(filepath.Join(dataDir, "subagents.json"))
 	// Hosted turns: warm the audio cache when the agent settles.
 	hm.OnTurnSettled = srv.ttsPrefetchLast
 	// The agent is told what the language server already knows about the session's project, so it
@@ -180,6 +187,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/tts/rewrite", s.auth(s.handleTtsRewrite))
 	mux.Handle("GET /api/tts/config", s.auth(s.handleTtsConfigGet))
 	mux.Handle("PUT /api/tts/config", s.auth(s.handleTtsConfigPut))
+	mux.Handle("GET /api/subagents/config", s.auth(s.handleSubagentsConfigGet))
+	mux.Handle("PUT /api/subagents/config", s.auth(s.handleSubagentsConfigPut))
 	mux.Handle("POST /api/tts/speak", s.auth(s.handleTtsSpeak))
 	mux.Handle("POST /api/cron/jobs/{id}/enable", s.auth(s.handleCronEnable))
 	mux.Handle("DELETE /api/cron/jobs/{id}", s.auth(s.handleCronDelete))
