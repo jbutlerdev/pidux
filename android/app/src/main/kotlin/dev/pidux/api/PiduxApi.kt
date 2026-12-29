@@ -94,6 +94,7 @@ class PiduxApi(
             .header("User-Agent", "pidux-android/${dev.pidux.BuildConfig.VERSION_NAME}")
         withAccess(rb)
         when {
+            body != null && method != null -> rb.method(method, body.toRequestBody(JSON))
             body != null -> rb.post(body.toRequestBody(JSON))
             method != null -> rb.method(method, null)
             else -> rb.get()
@@ -302,6 +303,30 @@ class PiduxApi(
         }
     }
 
+    /** The daemon's subagent model mapping: profile name -> "provider/model",
+     *  and agent kind (scout/reviewer/researcher) -> profile name. */
+    suspend fun subagentConfig(): SubagentCfg? = call {
+        runCatching { json.decodeFromString(SubagentCfg.serializer(), execute(req("/api/subagents/config"))) }.getOrNull()
+    }
+
+    /** Partial update of the mapping, merged per key by the daemon: a key
+     *  present with a value replaces it, "" deletes it, absent keys are left
+     *  alone. Returns the full stored config on success. */
+    suspend fun subagentConfigSet(
+        profiles: Map<String, String> = emptyMap(),
+        agents: Map<String, String> = emptyMap(),
+    ): SubagentCfg? = call {
+        try {
+            val parts = mutableListOf<String>()
+            if (profiles.isNotEmpty()) parts += "\"profiles\":" + profiles.entries.joinToString(",", "{", "}") { (k, v) -> js(k) + ":" + js(v) }
+            if (agents.isNotEmpty()) parts += "\"agents\":" + agents.entries.joinToString(",", "{", "}") { (k, v) -> js(k) + ":" + js(v) }
+            json.decodeFromString(SubagentCfg.serializer(),
+                execute(req("/api/subagents/config", parts.joinToString(",", "{", "}"), method = "PUT")))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     /** Ask the daemon's pi to rewrite [text] into natural spoken narration.
      *  Blocks on a model call (tens of seconds) — long client. [prompt]
      *  overrides the daemon's narration instructions when non-blank.
@@ -421,6 +446,14 @@ class PiduxApi(
         Unit
     }
 }
+
+/** Daemon subagent model mapping (GET/PUT /api/subagents/config): profile
+ *  name -> "provider/model", and agent kind -> profile name. */
+@Serializable
+data class SubagentCfg(
+    val profiles: Map<String, String> = emptyMap(),
+    val agents: Map<String, String> = emptyMap(),
+)
 
 /** Daemon TTS config (GET/PUT /api/tts/config). Token is write-only: GET
  *  reports tokenSet; PUT with a blank/absent token keeps the stored one.
