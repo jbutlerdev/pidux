@@ -71,7 +71,9 @@ class PiduxService : Service() {
                 // ForegroundServiceDidNotStopInTimeException; a persistent socket hub is
                 // exactly what specialUse exists for (no timeout).
                 Build.VERSION.SDK_INT >= 34 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                // manifest declares specialUse only; the subset check applies on
+                // API 30-33 too, so DATA_SYNC crashed service start on Android 11-13
+                Build.VERSION.SDK_INT >= 29 -> ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                 else -> 0
             }
         )
