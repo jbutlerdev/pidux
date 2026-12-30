@@ -126,6 +126,10 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
     }
     val seen = remember { mutableSetOf<String>() }
     var streaming by remember { mutableStateOf<String?>(null) }
+    // what the agent is doing while status==running, from the daemon's
+    // "activity" events: "Thinking…" vs "Running bash · ls -la…" (null
+    // falls back to the generic "working…")
+    var activityLabel by remember(sessionId) { mutableStateOf<String?>(null) }
     var input by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     var loadingOlder by remember { mutableStateOf(false) }
@@ -496,8 +500,19 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                 "status" -> {
                     val st = (ev.data as? JsonObject)?.get("status")?.jsonPrimitive?.contentOrNull ?: return@collect
                     session = session?.copy(status = st)
+                    activityLabel = if (st == "running") "Thinking…" else null
                 }
-                "agent_settled" -> streaming = null
+                "activity" -> {
+                    val o = ev.data as? JsonObject ?: return@collect
+                    fun field(k: String) = o[k]?.jsonPrimitive?.contentOrNull
+                    activityLabel = when (field("kind")) {
+                        "tool" -> (listOfNotNull(field("name") ?: "tool", field("detail")?.takeIf { it.isNotBlank() })
+                            .joinToString(" · ")) + "…"
+                        "thinking" -> "Thinking…"
+                        else -> null
+                    }
+                }
+                "agent_settled" -> { streaming = null; activityLabel = null }
                 "session_ui" -> {
                     // extension ctx.ui interactions relayed by the daemon:
                     // dialogs block the pi child until answered via /ui,
@@ -668,7 +683,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                             if (live) WorkingDots(color = MaterialTheme.colorScheme.primary)
                             Text(
                                 listOfNotNull(
-                                    if (live) "working…" else session?.status,
+                                    if (live) activityLabel ?: "working…" else session?.status,
                                     session?.model,
                                     session?.cwd?.substringAfterLast('/')?.ifBlank { session!!.cwd }
                                 ).joinToString(" · "),
@@ -868,7 +883,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
             ) {
                 // declared first = rendered lowest (bottom) in reverseLayout
                 if ((live && streaming == null) || runningCommand != null) item(key = "working") {
-                    WorkingBubble(runningCommand?.let { "Running $it…" })
+                    WorkingBubble(runningCommand?.let { "Running $it…" } ?: activityLabel)
                 }
                 streaming?.let { s ->
                     item(key = "stream") { Bubble(role = "assistant", text = s, streaming = true, maxWidth = bubbleMax) }
