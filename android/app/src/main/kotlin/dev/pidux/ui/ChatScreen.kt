@@ -1534,7 +1534,7 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
         shown = shown.lines().filterNot { it.trim() == "⟨image⟩" }.joinToString("\n").trim()
     }
     if (shown.isBlank() && !streaming && calls.isEmpty() && images.isEmpty() && files.isEmpty()) return
-    var viewer by remember { mutableStateOf<ImageBitmap?>(null) }
+    var viewer by remember { mutableStateOf<Pair<ImageBitmap, MsgImage>?>(null) }
     val decoded = remember { mutableMapOf<String, ImageBitmap>() }
     val user = role == "user"
     val ttsCfg by PiduxRepo.tts.collectAsState()
@@ -1633,10 +1633,10 @@ private fun Bubble(role: String, text: String, streaming: Boolean = false,
                             val key = im.url ?: ("b64:" + (im.data?.hashCode() ?: 0))
                             AttachedImage(im, api,
                                 onDecoded = { decoded[key] = it },
-                                onClick = { decoded[key]?.let { viewer = it } })
+                                onClick = { decoded[key]?.let { viewer = it to im } })
                         }
                     }
-                    viewer?.let { v -> ImageViewer(v) { viewer = null } }
+                    viewer?.let { (b, im) -> ImageViewer(b, { viewer = null }, im, api) }
                 }
                 calls.forEach { ToolCallChip(it) }
                 if (streaming) {
@@ -1779,7 +1779,7 @@ private fun ToolBubble(m: ChatMessage, api: PiduxApi? = null) {
     // to the daemon's attachment store). Show a small thumbnail inline so
     // the person can actually see what the agent saw; tap opens full size.
     val imgs = if (api != null && !failed) imagesOf(m.entry) else emptyList()
-    var viewer by remember(m.entryId) { mutableStateOf<ImageBitmap?>(null) }
+    var viewer by remember(m.entryId) { mutableStateOf<Pair<ImageBitmap, MsgImage>?>(null) }
     val decoded = remember(m.entryId) { mutableMapOf<String, ImageBitmap>() }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -1840,11 +1840,11 @@ private fun ToolBubble(m: ChatMessage, api: PiduxApi? = null) {
                             val key = (im.url ?: "") + ":" + i
                             AttachedImage(im, api!!,
                                 onDecoded = { decoded[key] = it },
-                                onClick = { decoded[key]?.let { viewer = it } },
+                                onClick = { decoded[key]?.let { viewer = it to im } },
                                 w = 140.dp, h = 100.dp)
                         }
                     }
-                    viewer?.let { v -> ImageViewer(v) { viewer = null } }
+                    viewer?.let { (b, im) -> ImageViewer(b, { viewer = null }, im, api) }
                 }
                 val clock = fmtClock(m.ts)
                 if (clock.isNotBlank()) {
