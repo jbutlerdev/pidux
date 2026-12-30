@@ -1396,6 +1396,8 @@ type extMsg struct {
 	Pid         int             `json:"pid"`
 	Status      string          `json:"status"`
 	Event       string          `json:"event"`
+	ToolName    string          `json:"tool_name"`
+	Args        json.RawMessage `json:"args"`
 	Text        string          `json:"text"`
 	ReqID       string          `json:"req_id"`
 	Urgency     string          `json:"urgency"`
@@ -1488,6 +1490,13 @@ func (s *Server) handleExtWS(w http.ResponseWriter, r *http.Request) {
 				// hosted turns receive.
 				id := m.SessionID
 				go s.ttsPrefetchLast(id)
+			case "tool_execution_start":
+				// attached sessions: the extension forwards tool lifecycle
+				// (hosted sessions get it straight from the RPC stream)
+				s.hub.Broadcast(hub.NewEvent("activity", m.SessionID, &hosted.Activity{
+					Kind: "tool", Name: m.ToolName, Detail: hosted.ToolDetail(m.Args)}))
+			case "tool_execution_end":
+				s.hub.Broadcast(hub.NewEvent("activity", m.SessionID, &hosted.Activity{Kind: "thinking"}))
 			case "session_info_changed":
 				if m.Name != "" {
 					s.db.SetSessionName(m.SessionID, m.Name)

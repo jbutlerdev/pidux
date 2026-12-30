@@ -97,6 +97,9 @@ type Proc struct {
 	sessionCwd string
 	mode       string
 	strategy   string
+	// activity is the last broadcast working-state (thinking vs tool); nil
+	// when the turn is settled. Guarded by mu, see activity.go.
+	activity *Activity
 }
 
 type Response struct {
@@ -1207,6 +1210,9 @@ func (m *Manager) readLoop(p *Proc) {
 			ID     string `json:"id"`
 			Delta  string `json:"delta"`
 			Source string `json:"source"`
+			// tool_execution_* (activity states) — see activity.go
+			ToolName string          `json:"toolName"`
+			Args     json.RawMessage `json:"args"`
 		}
 		if err := json.Unmarshal(line, &rec); err != nil {
 			continue
@@ -1237,10 +1243,14 @@ func (m *Manager) readLoop(p *Proc) {
 				m.hub.Broadcast(hub.NewEvent("delta", p.SessionID,
 					map[string]string{"text": upd.AssistantMessageEvent.Delta}))
 			}
+		case "tool_execution_start", "tool_execution_end":
+			m.noteActivity(p, activityFor(rec.Type, rec.ToolName, rec.Args))
 		case "agent_start":
 			m.setStatus(p.SessionID, "running")
+			m.noteActivity(p, activityFor("agent_start", "", nil))
 		case "agent_settled":
 			m.setStatus(p.SessionID, "idle")
+			m.clearActivity(p)
 			m.hub.Broadcast(hub.NewEvent("agent_settled", p.SessionID, nil))
 			if m.OnTurnSettled != nil {
 				id := p.SessionID

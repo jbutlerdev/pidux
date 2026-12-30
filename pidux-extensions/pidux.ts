@@ -843,6 +843,22 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_start", async (_e, ctx) => reportStatus(ctx, "agent_start"));
   pi.on("agent_settled", async (_e, ctx) => reportStatus(ctx, "agent_settled"));
 
+  // Attached sessions have no RPC event stream, so the app's working
+  // bubble gets its thinking-vs-tool split from these forwarded tool
+  // lifecycle events (the daemon maps them onto activity states).
+  pi.on("tool_execution_start", async (event: any, ctx) => {
+    send({
+      type: "event",
+      event: "tool_execution_start",
+      session_id: ctx.sessionManager.getSessionId(),
+      tool_name: event?.toolName,
+      args: event?.args,
+    });
+  });
+  pi.on("tool_execution_end", async (_e, ctx) => {
+    send({ type: "event", event: "tool_execution_end", session_id: ctx.sessionManager.getSessionId() });
+  });
+
   // keep the daemon's session row (and remote clients) in sync when the
   // model changes locally via /model, Ctrl+P cycling, or a remote set_model
   pi.on("model_select", async (event: any, ctx) => {
