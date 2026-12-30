@@ -29,6 +29,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.ContentScale
 import android.content.Intent
 import androidx.compose.material.icons.filled.Close
@@ -1090,6 +1096,24 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                 }
             }
             var addMenu by remember { mutableStateOf(false) }
+            // Shared by the send button and Ctrl+Enter (external keyboards);
+            // Enter alone stays "newline" because the composer is multi-line.
+            fun sendComposer() {
+                val text = input.trim()
+                val imgs = pendingImages
+                val fls = pendingFiles
+                if ((text.isEmpty() && imgs.isEmpty() && fls.isEmpty()) || sending) return
+                input = ""
+                pendingImages = emptyList()
+                pendingFiles = emptyList()
+                submit(
+                    text, fromComposer = true,
+                    images = imgs.map { PiduxApi.PromptImage(it.mime, it.b64) },
+                    files = fls.map { PiduxApi.PromptFile(it.name, it.b64) },
+                    restoreDraft = imgs,
+                    restoreFiles = fls,
+                )
+            }
             Row(
                 Modifier.align(Alignment.CenterHorizontally).widthIn(max = colWidth).fillMaxWidth()
                     .padding(8.dp),
@@ -1143,6 +1167,12 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                     onValueChange = { input = it },
                     modifier = Modifier.weight(1f).onFocusEvent { state ->
                         if (state.hasFocus && nearBottom) scope.launch { listState.animateScrollToItem(0) }
+                    }.onPreviewKeyEvent { e ->
+                        // external keyboards: Ctrl+Enter sends (the IME's own
+                        // Enter must still insert newlines here)
+                        if (e.type == KeyEventType.KeyDown && e.key == Key.Enter && e.isCtrlPressed) {
+                            sendComposer(); true
+                        } else false
                     },
                     placeholder = {
                         Text(heard ?: if (live) "Steer the agent…" else "Message…", maxLines = 1)
@@ -1165,22 +1195,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                 Spacer(Modifier.width(4.dp))
                 FilledIconButton(
                     enabled = !sending,
-                    onClick = {
-                        val text = input.trim()
-                        val imgs = pendingImages
-                        val fls = pendingFiles
-                        if ((text.isEmpty() && imgs.isEmpty() && fls.isEmpty()) || sending) return@FilledIconButton
-                        input = ""
-                        pendingImages = emptyList()
-                        pendingFiles = emptyList()
-                        submit(
-                            text, fromComposer = true,
-                            images = imgs.map { PiduxApi.PromptImage(it.mime, it.b64) },
-                            files = fls.map { PiduxApi.PromptFile(it.name, it.b64) },
-                            restoreDraft = imgs,
-                            restoreFiles = fls,
-                        )
-                    },
+                    onClick = { sendComposer() },
                 ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
             }
             error?.let {
