@@ -39,7 +39,8 @@ import kotlinx.coroutines.withContext
  * (older daemons). Tap opens the full-screen viewer.
  */
 @Composable
-fun AttachedImage(img: MsgImage, api: PiduxApi, onDecoded: (ImageBitmap) -> Unit = {}, onClick: () -> Unit) {
+fun AttachedImage(img: MsgImage, api: PiduxApi, onDecoded: (ImageBitmap) -> Unit = {}, onClick: () -> Unit,
+                  w: androidx.compose.ui.unit.Dp = 240.dp, h: androidx.compose.ui.unit.Dp = 170.dp) {
     var bmp by remember(img) { mutableStateOf<ImageBitmap?>(null) }
     var failed by remember(img) { mutableStateOf(false) }
     LaunchedEffect(img) {
@@ -52,8 +53,8 @@ fun AttachedImage(img: MsgImage, api: PiduxApi, onDecoded: (ImageBitmap) -> Unit
                         inJustDecodeBounds = true
                     }
                     android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
-                    // decode at ~2x the largest display size we offer
-                    val target = 1600
+                    // decode at ~2x the display size (thumbnails stay cheap)
+                    val target = maxOf(w.value, h.value).toInt() * 2
                     var sample = 1
                     while (opts.outWidth / (sample * 2) > target && opts.outHeight / (sample * 2) > target) {
                         sample *= 2
@@ -72,14 +73,14 @@ fun AttachedImage(img: MsgImage, api: PiduxApi, onDecoded: (ImageBitmap) -> Unit
             contentDescription = "attached image",
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .widthIn(max = 240.dp)
-                .height(170.dp)
+                .widthIn(max = w)
+                .height(h)
                 .clip(RoundedCornerShape(12.dp))
                 .clickable(onClick = onClick),
         )
     } else if (failed) {
         Box(
-            Modifier.size(width = 240.dp, height = 170.dp)
+            Modifier.size(width = w, height = h)
                 .clip(RoundedCornerShape(12.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center,
@@ -88,7 +89,7 @@ fun AttachedImage(img: MsgImage, api: PiduxApi, onDecoded: (ImageBitmap) -> Unit
         }
     } else {
         Box(
-            Modifier.size(width = 240.dp, height = 170.dp)
+            Modifier.size(width = w, height = h)
                 .clip(RoundedCornerShape(12.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center,

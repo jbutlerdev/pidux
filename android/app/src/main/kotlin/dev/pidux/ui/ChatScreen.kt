@@ -899,7 +899,7 @@ fun ChatScreen(serverId: String, sessionId: String, onBack: () -> Unit,
                 items(hints.asReversed()) { h -> HintBubble(h) }
                 items(messages.asReversed(), key = { it.entryId }) { m ->
                     when (m.role) {
-                        "toolResult" -> ToolBubble(m)
+                        "toolResult" -> ToolBubble(m, api)
                         "custom", "model_change", "thinking_level_change" ->
                             CenterHint(m.text.ifBlank { m.role })
                         else -> Bubble(role = m.role, text = m.text, entry = m.entry,
@@ -1770,11 +1770,17 @@ private fun ToolCallChip(call: ToolCall) {
 
 /** Collapsible tool-result bubble with error state. */
 @Composable
-private fun ToolBubble(m: ChatMessage) {
+private fun ToolBubble(m: ChatMessage, api: PiduxApi? = null) {
     var expanded by remember(m.entryId) { mutableStateOf(false) }
     val name = toolNameOf(m.entry).ifBlank { "tool" }
     val failed = isErrorOf(m.entry)
     val preview = m.text.trim().lineSequence().firstOrNull()?.take(80) ?: ""
+    // A read tool on an image returns it as an image block (blob extracted
+    // to the daemon's attachment store). Show a small thumbnail inline so
+    // the person can actually see what the agent saw; tap opens full size.
+    val imgs = if (api != null && !failed) imagesOf(m.entry) else emptyList()
+    var viewer by remember(m.entryId) { mutableStateOf<ImageBitmap?>(null) }
+    val decoded = remember(m.entryId) { mutableMapOf<String, ImageBitmap>() }
     Row(
         Modifier.fillMaxWidth().padding(vertical = 2.dp),
         horizontalArrangement = Arrangement.Start
@@ -1826,6 +1832,19 @@ private fun ToolBubble(m: ChatMessage) {
                         textSizeSp = 12f,
                         monospace = true,
                     )
+                }
+                if (imgs.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        imgs.forEachIndexed { i, im ->
+                            val key = (im.url ?: "") + ":" + i
+                            AttachedImage(im, api!!,
+                                onDecoded = { decoded[key] = it },
+                                onClick = { decoded[key]?.let { viewer = it } },
+                                w = 140.dp, h = 100.dp)
+                        }
+                    }
+                    viewer?.let { v -> ImageViewer(v) { viewer = null } }
                 }
                 val clock = fmtClock(m.ts)
                 if (clock.isNotBlank()) {
