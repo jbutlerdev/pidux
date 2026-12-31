@@ -4,6 +4,7 @@ import (
 	"io"
 	"path/filepath"
 	"testing"
+	"strings"
 	"time"
 
 	"github.com/jbutlerdev/pidux/daemon/internal/db"
@@ -94,5 +95,41 @@ func TestPromptErrorDoesNotStickTheRowOnRunning(t *testing.T) {
 func TestPromptIsGivenMinutesToBeAccepted(t *testing.T) {
 	if PromptCommandTimeout < time.Minute {
 		t.Errorf("PromptCommandTimeout = %v, want at least a minute — a child that has to load a model before it reaches its read loop is not dead", PromptCommandTimeout)
+	}
+}
+
+// The steer feature regressed the compaction queue: the app sends
+// streamingBehavior:"steer" while a session is live, and both queue gates
+// only fired for plain prompts — so a message typed during compaction
+// bypassed the queue and surfaced pi's refusal as a send error.
+func TestSteerDuringCompactionIsQueued(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	sent := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		n, _ := pr.Read(buf)
+		if n > 0 {
+			sent <- buf[:n]
+		}
+	}()
+	p := &Proc{SessionID: "s1", stdin: pw, pending: map[string]chan *Response{}, alive: true}
+	m := &Manager{procs: map[string]*Proc{"s1": p},
+		queued: map[string][]*queuedPrompt{}, compacting: map[string]bool{"s1": true}}
+
+	resp, err := m.Prompt("s1", "queued while compacting", "steer")
+	if err != nil || resp == nil || !resp.Success {
+		t.Fatalf("Prompt() = %+v, %v; want a successful (queued) response", resp, err)
+	}
+	if !strings.Contains(string(resp.Data), `"queued"`) {
+		t.Fatalf("disposition: %s", resp.Data)
+	}
+	if len(m.queued["s1"]) != 1 {
+		t.Fatalf("nothing parked in the queue: %+v", m.queued)
+	}
+	select {
+	case b := <-sent:
+		t.Fatalf("prompt reached the child during compaction: %s", b)
+	case <-time.After(200 * time.Millisecond):
 	}
 }

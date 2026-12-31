@@ -691,7 +691,12 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 	// (the 30s timeout used to surface as a plain send failure), so we do
 	// not depend on pi's refusal string here. The string match below stays
 	// as the backstop for pi's own auto-compactions.
-	if deliverAs == "" && m.IsCompacting(id) {
+	if m.IsCompacting(id) {
+		// A "steer" during compaction is meaningless (there is no run to
+		// steer — the loop is summarising), so queued prompts included,
+		// everything waits for the flush. Without this, the app's
+		// live-session steer path bypassed the queue and surfaced pi's
+		// refusal as a send error.
 		return m.enqueue(id, text, images, "compaction in flight"), nil
 	}
 	// Mark the session running BEFORE the command goes out. pi writes event
@@ -707,7 +712,7 @@ func (m *Manager) Prompt(id, text, deliverAs string, images ...ImageContent) (*R
 		// while compaction is in progress"). Remote clients should not have to
 		// babysit retries for an LLM call they cannot see: hold the message
 		// here and deliver it when the session frees up.
-		if deliverAs == "" && strings.Contains(err.Error(), "compaction is in progress") {
+		if strings.Contains(err.Error(), "compaction is in progress") {
 			// The turn never started; the row must not sit on "running".
 			m.setStatus(id, "idle")
 			return m.enqueue(id, text, images, "pi refused during compaction"), nil
